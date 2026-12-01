@@ -98,7 +98,13 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     /// Setup OpenGL
     {
       std::lock_guard ctx_lock(g_texture_context_mutex);
-      m_registrar->texture_registrar()->TextureMakeCurrent();
+      // Without a current context the shader would be built against nothing
+      // and the texture could not be registered.
+      if (!m_registrar->texture_registrar()->TextureMakeCurrent()) {
+        ihs::log::error("[VideoPlayer] No texture context; cannot set up GL");
+        m_valid = false;
+        return;
+      }
       // Double-buffer can be enabled via env var for flicker-sensitive cases.
       const bool double_buf =
           std::getenv("VIDEO_PLAYER_DOUBLE_BUFFER") != nullptr;
@@ -381,9 +387,16 @@ void VideoPlayer::Dispose() {
     std::lock_guard gst_lock(gst_mutex_);
     if (shader_) {
       std::lock_guard ctx_lock(g_texture_context_mutex);
-      m_registrar->texture_registrar()->TextureMakeCurrent();
-      shader_.reset();
-      m_registrar->texture_registrar()->TextureClearCurrent();
+      if (m_registrar->texture_registrar()->TextureMakeCurrent()) {
+        shader_.reset();
+        m_registrar->texture_registrar()->TextureClearCurrent();
+      } else {
+        // No context (the shell is shutting down): skip the GL deletes; the
+        // objects go with the context.  Release the Shader without running
+        // its destructor, which would issue them anyway; its few bytes leak
+        // once, at shutdown.
+        [[maybe_unused]] const nv12::Shader* abandoned = shader_.release();
+      }
     }
   }
 
@@ -1040,7 +1053,11 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
   if (gst_video_frame_map(&frame, &obj->info_, buffer, GST_MAP_READ)) {
     {
       std::lock_guard ctx_lock(g_texture_context_mutex);
-      obj->m_registrar->texture_registrar()->TextureMakeCurrent();
+      if (!obj->m_registrar->texture_registrar()->TextureMakeCurrent()) {
+        // No context (the shell is shutting down): drop the frame.
+        gst_video_frame_unmap(&frame);
+        return;
+      }
       glBindVertexArray(obj->shader_->vertex_arr_id_);
 
       if (const guint n_planes = GST_VIDEO_INFO_N_PLANES(&obj->info_);
