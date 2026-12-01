@@ -33,8 +33,6 @@
 #include <cstring>
 #include <thread>
 
-extern char** environ;
-
 namespace url_launcher_linux {
 
 // static
