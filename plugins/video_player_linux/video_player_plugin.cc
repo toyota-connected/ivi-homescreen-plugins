@@ -148,6 +148,11 @@ ErrorOr<int64_t> VideoPlayerPlugin::Create(
     return FlutterError("uri_load_failed", e.what());
   }
 
+  if (!player->IsValid()) {
+    return FlutterError("player_init_failed",
+                        "Video player could not be initialized");
+  }
+
   player->Init(registrar_->messenger());
 
   auto texture_id = player->GetTextureId();
