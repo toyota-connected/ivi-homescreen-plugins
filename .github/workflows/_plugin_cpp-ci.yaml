@@ -29,7 +29,7 @@ on:
 
 jobs:
   install:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -48,7 +48,7 @@ jobs:
           apt-packages: ${{ inputs.apt-packages }}
 
   format:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -99,7 +99,7 @@ jobs:
           path: "${{ github.workspace }}/plugins_source/plugins/clang-format-*"
 
   tidy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: install
 
     steps:
@@ -155,7 +155,7 @@ jobs:
       contents: read
       pull-requests: write
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v6
@@ -192,7 +192,7 @@ jobs:
     #   - https://gh.io/supported-runners-and-hardware-resources
     #   - https://gh.io/using-larger-runners (GitHub.com only)
     # Consider using larger runners or machines with greater resources for possible analysis time improvements.
-    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-24.04' }}
     # skip if repository is private
     if: github.event.repository.visibility == 'public'
     needs: install
