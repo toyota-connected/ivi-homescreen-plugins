@@ -153,6 +153,7 @@ class VideoPlayer {
   GstElement* playbin_{};
   GstElement* pipeline_{};
   GstElement* sink_{};
+  GstElement* hw_convert_{};
   GstElement* video_convert_{};
   GstElement* video_scale_{};
   GstVideoInfo info_{};
@@ -272,6 +273,10 @@ class VideoPlayer {
    * @relation
    * flutter
    */
+  static GstPadProbeReturn OnSinkCaps(GstPad* pad,
+                                      GstPadProbeInfo* info,
+                                      gpointer user_data);
+
   static void handoff_handler(GstElement* fakesink,
                               GstBuffer* buffer,
                               GstPad* pad,

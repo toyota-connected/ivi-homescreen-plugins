@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include <gst/audio/audio.h>
 #include <gst/tag/tag.h>
@@ -255,6 +256,16 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
                                         "NV12", nullptr);
 
+    // A V4L2 memory-to-memory converter (the ISP on a Raspberry Pi, for one)
+    // converts to NV12 in hardware.  Without it videoconvert does the
+    // conversion on the CPU: 720p I420 tops out near 34 fps on a Pi 4.
+    // Whether it stays in the path is decided on the first caps; see
+    // OnSinkCaps.  VIDEO_PLAYER_HW_CONVERT=0 leaves it out.
+    const char* hw_env = std::getenv("VIDEO_PLAYER_HW_CONVERT");
+    if (!hw_env || std::string_view(hw_env) != "0") {
+      hw_convert_ = gst_element_factory_make("v4l2convert", nullptr);
+    }
+
     video_scale_ = gst_element_factory_make("videoscale", nullptr);
     if (!video_scale_) {
       ihs::log::error("[VideoPlayer] Failed to create videoscale element");
@@ -283,6 +294,19 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     gst_bin_add_many(GST_BIN(pipeline_), video_convert_, video_scale_, sink_,
                      nullptr);
 
+    GstElement* head = video_convert_;
+    if (hw_convert_) {
+      gst_bin_add(GST_BIN(pipeline_), hw_convert_);
+      if (gst_element_link_filtered(hw_convert_, video_convert_, caps)) {
+        head = hw_convert_;
+      } else {
+        ihs::log::warn(
+            "[VideoPlayer] Failed to link v4l2convert; converting on the CPU");
+        gst_bin_remove(GST_BIN(pipeline_), hw_convert_);
+        hw_convert_ = nullptr;
+      }
+    }
+
     if (!gst_element_link_filtered(video_convert_, video_scale_, caps)) {
       ihs::log::error(
           "[VideoPlayer] Failed to link videoconvert with videoscale");
@@ -295,11 +319,15 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     gst_caps_unref(scale);
 
     // Ghost pad so playbin can link its decoded output into this bin
-    GstPad* pad = gst_element_get_static_pad(video_convert_, "sink");
+    GstPad* pad = gst_element_get_static_pad(head, "sink");
     GstPad* ghost_pad = gst_ghost_pad_new("sink", pad);
     gst_pad_set_active(ghost_pad, TRUE);
     gst_element_add_pad(pipeline_, ghost_pad);
     gst_object_unref(pad);
+    if (hw_convert_) {
+      gst_pad_add_probe(ghost_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                        OnSinkCaps, this, nullptr);
+    }
 
     g_object_set(playbin_, "video-sink", pipeline_, nullptr);
   }
@@ -935,6 +963,64 @@ void VideoPlayer::OnTag(const GstTagList* list,
       ihs::log::debug("[VideoPlayer] bitrate: {}", value);
     }
   }
+}
+
+// Runs on the first CAPS event into the video sink bin, before any buffer.
+// v4l2convert stays in the path only when it has work to do and can do it:
+// the decoder's output is not NV12 already, and the converter accepts the
+// caps.  Otherwise the bin's input is pointed straight at videoconvert,
+// which is the path without a converter.
+GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
+                                          GstPadProbeInfo* info,
+                                          gpointer user_data) {
+  GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
+  if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) {
+    return GST_PAD_PROBE_OK;
+  }
+  const auto obj = static_cast<VideoPlayer*>(user_data);
+  GstCaps* caps = nullptr;
+  gst_event_parse_caps(event, &caps);
+
+  const GstStructure* st = gst_caps_get_structure(caps, 0);
+  const gchar* format = gst_structure_get_string(st, "format");
+  // dma-buf caps carry the pixel format in drm-format, as "NV12" or
+  // "NV12:<modifier>".
+  if (format && std::string_view(format) == "DMA_DRM") {
+    format = gst_structure_get_string(st, "drm-format");
+  }
+  const bool already_nv12 =
+      format && std::string_view(format).substr(0, 4) == "NV12" &&
+      (std::string_view(format).size() == 4 || format[4] == ':');
+
+  // Negotiation ran against v4l2convert's sink, so the caps may only suit
+  // it (dma-buf).  Bypass only to a videoconvert that accepts them too.
+  GstPad* hw_sink = gst_element_get_static_pad(obj->hw_convert_, "sink");
+  const bool hw_ok = gst_pad_query_accept_caps(hw_sink, caps);
+  gst_object_unref(hw_sink);
+  GstPad* vc_sink = gst_element_get_static_pad(obj->video_convert_, "sink");
+  const bool vc_ok = gst_pad_query_accept_caps(vc_sink, caps);
+
+  if (hw_ok && !(already_nv12 && vc_ok)) {
+    gst_object_unref(vc_sink);
+    ihs::log::info("[VideoPlayer] v4l2convert converts {} to NV12",
+                   format ? format : "?");
+    return GST_PAD_PROBE_REMOVE;
+  }
+  if (!vc_ok) {
+    gst_object_unref(vc_sink);
+    ihs::log::warn("[VideoPlayer] neither converter accepts {}",
+                   format ? format : "?");
+    return GST_PAD_PROBE_REMOVE;
+  }
+
+  gst_element_unlink(obj->hw_convert_, obj->video_convert_);
+  if (!gst_ghost_pad_set_target(GST_GHOST_PAD(pad), vc_sink)) {
+    ihs::log::error("[VideoPlayer] Failed to bypass v4l2convert");
+  }
+  gst_object_unref(vc_sink);
+  ihs::log::info("[VideoPlayer] v4l2convert bypassed ({})",
+                 already_nv12 ? "input is NV12" : "caps not accepted");
+  return GST_PAD_PROBE_REMOVE;
 }
 
 void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
