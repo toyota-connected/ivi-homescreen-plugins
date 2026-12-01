@@ -26,3 +26,13 @@ target_link_libraries(plugin_url_launcher PUBLIC
         flutter
         platform_homescreen
 )
+
+# file: URLs go to xdg-open, which hands the local path to whatever handler
+# is registered for that file type: any file the user can read, opened in
+# its default application.  Off by default so an IVI build cannot do that;
+# a desktop build that opens local documents can turn it on.
+option(URL_LAUNCHER_ALLOW_FILE "Let url_launcher open file: URLs" OFF)
+if (URL_LAUNCHER_ALLOW_FILE)
+    target_compile_definitions(plugin_url_launcher PRIVATE
+            URL_LAUNCHER_ALLOW_FILE=1)
+endif ()
