@@ -24,6 +24,7 @@ add_library(${PLUGIN_NAME} STATIC
         video_player_plugin_c_api.cc
         video_player_plugin.cc
         video_player.cc
+        vk_frame_ring.cc
         messages.g.cc
 )
 set_target_properties(${PLUGIN_NAME} PROPERTIES CXX_VISIBILITY_PRESET hidden)
@@ -47,6 +48,14 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 target_include_directories(${PLUGIN_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+# The Vulkan texture path (vk_frame_ring.cc): ivi-homescreen's vendored
+# Vulkan-Headers and the ihs ABI (ihs/platform_view.h, ihs_pv_vulkan_context)
+# with its generated ihs_export.h.  No libvulkan link: entry points come from
+# the shell's vkGetInstanceProcAddr.
+target_include_directories(${PLUGIN_NAME} PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include
+        ${CMAKE_SOURCE_DIR}/shared/include
+        ${CMAKE_BINARY_DIR}/shared/include)
 target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfig::GST PkgConfig::UDEV PkgConfig::GLES plugin_common_glib)
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -42,6 +42,8 @@ class Backend;
 
 namespace video_player_linux {
 
+class VkFrameRing;
+
 /// Media stream information populated by `GstDiscoverer` before player
 /// construction. Carries everything required to decide between A/V and
 /// audio-only modes and to seed the initial Flutter event payloads.
@@ -146,6 +148,15 @@ class VideoPlayer {
   int64_t m_texture_id{};
   std::atomic<bool> m_valid = true;
   std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture_;
+  // Vulkan backends: frames go to the engine as VkImage textures.  Shared
+  // so the unregistration callback can own them until the engine is done.
+  std::shared_ptr<VkFrameRing> vk_ring_;
+  std::shared_ptr<flutter::TextureVariant> vk_texture_;
+  // Set once the shell refuses Vulkan work (shutting down); under gst_mutex_.
+  bool vk_stopped_{false};
+  // The raw format the sink bin delivers: RGBA for the Vulkan path, NV12 for
+  // the GL shader.
+  const char* FrameFormat() const { return vk_ring_ ? "RGBA" : "NV12"; }
 
   GMainContext* context_;
 
