@@ -15,6 +15,7 @@
  */
 
 #include "video_player.h"
+#include "vk_frame_ring.h"
 
 #include <flutter/event_channel.h>
 #include <flutter/event_stream_handler.h>
@@ -94,7 +95,32 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
 
   std::lock_guard buffer_lock(buffer_mutex_);
 
+  // On a Vulkan backend there is no GL context; frames go to the engine as
+  // VkImage textures instead (flutter/flutter#188855).
   if (has_video_) {
+    vk_ring_ = VkFrameRing::Create(static_cast<uint32_t>(width_),
+                                   static_cast<uint32_t>(height_));
+  }
+
+  if (has_video_ && vk_ring_) {
+    vk_texture_ =
+        std::make_shared<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
+            kFlutterDesktopGpuSurfaceTypeVkImage,
+            [ring = vk_ring_.get()](size_t /* width */, size_t /* height */)
+                -> const FlutterDesktopGpuSurfaceDescriptor* {
+              return ring->Acquire();
+            }));
+    // The registrar keeps a pointer into the variant and calls back on every
+    // frame, so it stays alive until unregistration completes (Dispose).
+    m_texture_id =
+        m_registrar->texture_registrar()->RegisterTexture(vk_texture_.get());
+    if (m_texture_id < 0) {
+      ihs::log::error("[VideoPlayer] Vulkan texture registration failed");
+      m_valid = false;
+      return;
+    }
+    IHS_DEBUG("[VideoPlayer] Registered Vulkan texture_id={}", m_texture_id);
+  } else if (has_video_) {
     /// Setup OpenGL
     {
       std::lock_guard ctx_lock(g_texture_context_mutex);
@@ -260,7 +286,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     }
 
     GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
-                                        "NV12", nullptr);
+                                        FrameFormat(), nullptr);
 
     // A V4L2 memory-to-memory converter (the ISP on a Raspberry Pi, for one)
     // converts to NV12 in hardware.  Without it videoconvert does the
@@ -400,7 +426,21 @@ void VideoPlayer::Dispose() {
     }
   }
 
-  if (has_video_ && m_texture_id != 0) {
+  if (has_video_ && vk_texture_) {
+    // No handoff may be using the ring while it is handed off.
+    std::lock_guard gst_lock(gst_mutex_);
+    // The engine may still be sampling an image.  The completion runs once
+    // it has released every frame; the ring and the variant stay alive until
+    // then, owned by the callback.
+    IHS_DEBUG("[VideoPlayer] Unregistering Vulkan texture_id={}", m_texture_id);
+    m_registrar->texture_registrar()->UnregisterTexture(
+        m_texture_id, [ring = std::move(vk_ring_),
+                       texture = std::move(vk_texture_)]() mutable {
+          ring.reset();
+          texture.reset();
+        });
+    m_texture_id = 0;
+  } else if (has_video_ && m_texture_id != 0) {
     IHS_DEBUG("[VideoPlayer] Unregistering texture_id={}", m_texture_id);
     m_registrar->texture_registrar()->UnregisterTexture(m_texture_id);
     m_texture_id = 0;
@@ -996,13 +1036,15 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
 
   const GstStructure* st = gst_caps_get_structure(caps, 0);
   const gchar* format = gst_structure_get_string(st, "format");
-  // dma-buf caps carry the pixel format in drm-format, as "NV12" or
-  // "NV12:<modifier>".
+  // dma-buf caps carry the pixel format as a DRM fourcc in drm-format, with
+  // an optional ":<modifier>": NV12 is "NV12", GStreamer's RGBA is "AB24".
+  std::string_view want = obj->FrameFormat();
   if (format && std::string_view(format) == "DMA_DRM") {
     format = gst_structure_get_string(st, "drm-format");
+    want = obj->vk_ring_ ? "AB24" : "NV12";
   }
   const bool already_nv12 =
-      format && std::string_view(format).substr(0, 4) == "NV12" &&
+      format && std::string_view(format).substr(0, 4) == want &&
       (std::string_view(format).size() == 4 || format[4] == ':');
 
   // Negotiation ran against v4l2convert's sink, so the caps may only suit
@@ -1015,8 +1057,8 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
 
   if (hw_ok && !(already_nv12 && vc_ok)) {
     gst_object_unref(vc_sink);
-    ihs::log::info("[VideoPlayer] v4l2convert converts {} to NV12",
-                   format ? format : "?");
+    ihs::log::info("[VideoPlayer] v4l2convert converts {} to {}",
+                   format ? format : "?", obj->FrameFormat());
     return GST_PAD_PROBE_REMOVE;
   }
   if (!vc_ok) {
@@ -1032,7 +1074,8 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
   }
   gst_object_unref(vc_sink);
   ihs::log::info("[VideoPlayer] v4l2convert bypassed ({})",
-                 already_nv12 ? "input is NV12" : "caps not accepted");
+                 already_nv12 ? "input is already the target format"
+                              : "caps not accepted");
   return GST_PAD_PROBE_REMOVE;
 }
 
@@ -1046,7 +1089,45 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
   }
 
   std::lock_guard lock(obj->gst_mutex_);
-  if (obj->info_.finfo == nullptr || !obj->shader_) {
+  if (obj->info_.finfo == nullptr) {
+    return;
+  }
+  if (obj->vk_ring_) {
+    if (obj->vk_stopped_) {
+      return;
+    }
+    // The upload records and submits on the shell's VkDevice.  BeginWork
+    // keeps the shell from destroying the device until EndWork; it refuses
+    // once the shell has begun shutting down, and the registrar is freed
+    // soon after, so stop touching it from then on.
+    auto* registrar = obj->m_registrar->texture_registrar();
+    if (!registrar->TextureBeginWork()) {
+      obj->vk_stopped_ = true;
+      return;
+    }
+    GstVideoFrame frame;
+    bool uploaded = false;
+    if (gst_video_frame_map(&frame, &obj->info_, buffer, GST_MAP_READ)) {
+      uploaded = obj->vk_ring_->Upload(
+          static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0)),
+          static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
+      gst_video_frame_unmap(&frame);
+    } else {
+      ihs::log::error("[VideoPlayer] Cannot read video frame out from buffer");
+    }
+    // Not uploaded: every image is still in use (the frame is dropped), or
+    // the upload failed.
+    if (uploaded) {
+      if (!obj->sent_initialized_) {
+        obj->sent_initialized_ = true;
+        obj->SendInitialized();
+      }
+      registrar->MarkTextureFrameAvailable(obj->m_texture_id);
+    }
+    registrar->TextureEndWork();
+    return;
+  }
+  if (!obj->shader_) {
     return;
   }
   GstVideoFrame frame;
@@ -1372,12 +1453,15 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
   gst_caps_unref(caps);
   IHS_DEBUG("[VideoPlayer] original video width: {}, height: {}",
             user_data->info_.width, user_data->info_.height);
-  // set to the target
-  if (!gst_video_info_set_format(&user_data->info_, GST_VIDEO_FORMAT_NV12,
+  // Set to what the sink bin delivers: RGBA for the Vulkan path, NV12 for
+  // the GL shader.
+  const GstVideoFormat target =
+      user_data->vk_ring_ ? GST_VIDEO_FORMAT_RGBA : GST_VIDEO_FORMAT_NV12;
+  if (!gst_video_info_set_format(&user_data->info_, target,
                                  static_cast<guint>(user_data->width_),
                                  static_cast<guint>(user_data->height_))) {
-    ihs::log::error(
-        "[VideoPlayer] Failed to set the video info to target NV12");
+    ihs::log::error("[VideoPlayer] Failed to set the video info to target {}",
+                    user_data->FrameFormat());
   }
 }
 
@@ -2045,10 +2129,10 @@ void VideoPlayer::SetVideoBalance(double brightness,
 
     gst_element_unlink(video_convert_, video_scale_);
     gst_bin_add(GST_BIN(pipeline_), vb);
-    // Preserve the NV12 caps the original chain depended on so the
-    // downstream fakesink's handoff_handler still receives NV12 frames.
+    // Preserve the caps the original chain depended on so the downstream
+    // fakesink's handoff_handler still receives the format it expects.
     GstCaps* nv12 = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
-                                        "NV12", nullptr);
+                                        FrameFormat(), nullptr);
     const bool ok = gst_element_link(video_convert_, vb) &&
                     gst_element_link_filtered(vb, video_scale_, nv12);
     gst_caps_unref(nv12);
@@ -2058,8 +2142,8 @@ void VideoPlayer::SetVideoBalance(double brightness,
       gst_element_unlink(vb, video_scale_);
       gst_bin_remove(GST_BIN(pipeline_), vb);
       // Restore the original direct link.
-      GstCaps* restore = gst_caps_new_simple("video/x-raw", "format",
-                                             G_TYPE_STRING, "NV12", nullptr);
+      GstCaps* restore = gst_caps_new_simple(
+          "video/x-raw", "format", G_TYPE_STRING, FrameFormat(), nullptr);
       gst_element_link_filtered(video_convert_, video_scale_, restore);
       gst_caps_unref(restore);
       if (playbin_)
