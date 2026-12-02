@@ -62,9 +62,15 @@ bool HasAllowedScheme(const std::string& url) {
     return false;
   }
 
+#if defined(URL_LAUNCHER_ALLOW_FILE)
+  // Opt-in at build time (URL_LAUNCHER_ALLOW_FILE); see CMakeLists.txt.
+  if (url.rfind("file:", 0) == 0) {
+    return true;
+  }
+#endif
   return url.rfind("https:", 0) == 0 || url.rfind("http:", 0) == 0 ||
-         url.rfind("ftp:", 0) == 0 || url.rfind("file:", 0) == 0 ||
-         url.rfind("mailto:", 0) == 0 || url.rfind("tel:", 0) == 0;
+         url.rfind("ftp:", 0) == 0 || url.rfind("mailto:", 0) == 0 ||
+         url.rfind("tel:", 0) == 0;
 }
 
 }  // namespace
