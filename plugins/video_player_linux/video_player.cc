@@ -109,6 +109,13 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       const bool double_buf =
           std::getenv("VIDEO_PLAYER_DOUBLE_BUFFER") != nullptr;
       shader_ = std::make_unique<nv12::Shader>(width_, height_, double_buf);
+      if (!shader_->valid()) {
+        // Neither the GLSL ES 3.00 nor the 1.00 program built (logged).
+        shader_.reset();
+        m_registrar->texture_registrar()->TextureClearCurrent();
+        m_valid = false;
+        return;
+      }
       m_texture_id = shader_->textureId;
       m_registrar->texture_registrar()->TextureClearCurrent();
     }
@@ -1058,7 +1065,7 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
         gst_video_frame_unmap(&frame);
         return;
       }
-      glBindVertexArray(obj->shader_->vertex_arr_id_);
+      obj->shader_->bind_vertex_array();
 
       if (const guint n_planes = GST_VIDEO_INFO_N_PLANES(&obj->info_);
           n_planes == 2) {

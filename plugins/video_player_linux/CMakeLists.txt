@@ -49,6 +49,14 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 target_include_directories(${PLUGIN_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfig::GST PkgConfig::UDEV PkgConfig::GLES plugin_common_glib)
 
+# The GLES 2 renderer must not import GLES 3 entry points; see
+# cmake/check_gles2_imports.cmake.
+add_custom_command(TARGET ${PLUGIN_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM}
+                -DLIB=$<TARGET_FILE:${PLUGIN_NAME}>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_gles2_imports.cmake
+        VERBATIM)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Optional Pigeon regeneration target.
 #

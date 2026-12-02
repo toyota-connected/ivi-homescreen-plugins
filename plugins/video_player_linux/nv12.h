@@ -17,15 +17,96 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
+#include <vector>
 
-#include <GLES3/gl3.h>
+// GLES 2.0 headers only, on purpose.  The renderer runs on GLES 2.0-only GPUs
+// (the Vivante GC NanoUltra in an i.MX8M Mini, for one), whose libGLESv2 may
+// not export any GLES 3 entry point; a direct call to one would keep the
+// whole process from loading.  The GLES 3 path reaches its functions through
+// eglGetProcAddress (Gles3 below), and with only these headers a direct GLES 3
+// call does not compile.
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
 #include <glib.h>
 
 #include <plugins/common/common.h>
 
 namespace video_player_linux::nv12 {
 
+// GLES 3.0 tokens the GLES 3 path uses (values from the Khronos registry).
+namespace gles3 {
+constexpr GLenum kPixelUnpackBuffer = 0x88EC;
+constexpr GLenum kStreamDraw = 0x88E0;
+constexpr GLenum kRed = 0x1903;
+constexpr GLenum kR8 = 0x8229;
+constexpr GLenum kRg = 0x8227;
+constexpr GLenum kRg8 = 0x822B;
+constexpr GLenum kUnpackRowLength = 0x0CF2;
+constexpr GLenum kReadFramebuffer = 0x8CA8;
+constexpr GLenum kDrawFramebuffer = 0x8CA9;
+constexpr GLbitfield kMapWriteBit = 0x0002;
+constexpr GLbitfield kMapInvalidateBufferBit = 0x0008;
+}  // namespace gles3
+
+// The GLES 3 entry points the GLES 3 path calls, resolved at run time.
+struct Gles3 {
+  using GenVertexArrays = void (*)(GLsizei, GLuint*);
+  using BindVertexArray = void (*)(GLuint);
+  using DeleteVertexArrays = void (*)(GLsizei, const GLuint*);
+  using MapBufferRange = void* (*)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+  using UnmapBuffer = GLboolean (*)(GLenum);
+  using BlitFramebuffer = void (*)(GLint,
+                                   GLint,
+                                   GLint,
+                                   GLint,
+                                   GLint,
+                                   GLint,
+                                   GLint,
+                                   GLint,
+                                   GLbitfield,
+                                   GLenum);
+
+  GenVertexArrays gen_vertex_arrays{};
+  BindVertexArray bind_vertex_array{};
+  DeleteVertexArrays delete_vertex_arrays{};
+  MapBufferRange map_buffer_range{};
+  UnmapBuffer unmap_buffer{};
+  BlitFramebuffer blit_framebuffer{};
+
+  // True when the current context is OpenGL ES 3.0 or later and every entry
+  // point above resolved.
+  bool Load() {
+    const auto* version =
+        reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    // "OpenGL ES <major>.<minor> ..." on every GLES implementation.
+    constexpr std::string_view kPrefix = "OpenGL ES ";
+    if (version == nullptr ||
+        std::string_view(version).substr(0, kPrefix.size()) != kPrefix ||
+        version[kPrefix.size()] < '3' || version[kPrefix.size()] > '9') {
+      return false;
+    }
+    gen_vertex_arrays = reinterpret_cast<GenVertexArrays>(
+        eglGetProcAddress("glGenVertexArrays"));
+    bind_vertex_array = reinterpret_cast<BindVertexArray>(
+        eglGetProcAddress("glBindVertexArray"));
+    delete_vertex_arrays = reinterpret_cast<DeleteVertexArrays>(
+        eglGetProcAddress("glDeleteVertexArrays"));
+    map_buffer_range =
+        reinterpret_cast<MapBufferRange>(eglGetProcAddress("glMapBufferRange"));
+    unmap_buffer =
+        reinterpret_cast<UnmapBuffer>(eglGetProcAddress("glUnmapBuffer"));
+    blit_framebuffer = reinterpret_cast<BlitFramebuffer>(
+        eglGetProcAddress("glBlitFramebuffer"));
+    return gen_vertex_arrays && bind_vertex_array && delete_vertex_arrays &&
+           map_buffer_range && unmap_buffer && blit_framebuffer;
+  }
+};
+
+// GLSL ES 3.00 (the GLES 3 path).
 static const GLchar* kVertexSource = R"glsl(#version 300 es
   precision highp float;
 
@@ -59,6 +140,42 @@ static const GLchar* kFragmentSource = R"glsl(#version 300 es
   }
 )glsl";
 
+// GLSL ES 1.00 (the GLES 2 path; also the fallback when the 3.00 program does
+// not build).  Y is a GL_LUMINANCE texture, read from .r; the interleaved UV
+// plane is GL_LUMINANCE_ALPHA, so U is .r and V is .a.
+static const GLchar* kVertexSource100 = R"glsl(#version 100
+  attribute vec3 vertexPosition_modelspace;
+  attribute vec2 texcoord;
+  varying vec2 Texcoord;
+  void main()
+  {
+    Texcoord = texcoord;
+    gl_Position = vec4(vertexPosition_modelspace, 1.0);
+  }
+)glsl";
+
+static const GLchar* kFragmentSource100 = R"glsl(#version 100
+  #ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+  #else
+  precision mediump float;
+  #endif
+  varying vec2 Texcoord;
+  uniform sampler2D textureY;
+  uniform sampler2D textureUV;
+  void main() {
+    float r, g, b, y, u, v;
+    vec2 coord = vec2(Texcoord.x, 1.0 - Texcoord.y);
+    y = texture2D(textureY, coord).r - 0.0625;
+    u = texture2D(textureUV, coord).r - 0.5;
+    v = texture2D(textureUV, coord).a - 0.5;
+    r = clamp(y + 1.370705 * v, 0.0, 1.0);
+    g = clamp(y - 0.337633 * u - 0.698001 * v, 0.0, 1.0);
+    b = clamp(y + 1.732446 * u, 0.0, 1.0);
+    gl_FragColor = vec4(r, g, b, 1.0);
+  }
+)glsl";
+
 class Shader {
  public:
   GLuint textureId{};
@@ -67,18 +184,52 @@ class Shader {
   GLuint backFramebuffer{};
   GLuint program{};
   GLsizei width{}, height{};
-  GLuint vertex_arr_id_{};
   bool double_buffer{};
 
+  /// Must be called with the texture context current.  Check valid()
+  /// afterwards: false when no shader program could be built.
   Shader(GLsizei _width, GLsizei _height, bool _double_buffer = false)
-      : width(_width), height(_height), double_buffer(_double_buffer) {
+      : width(_width), height(_height) {
+    // The GLES 3 path when the context and its entry points allow it; the
+    // GLES 2 path otherwise, or when VIDEO_PLAYER_FORCE_GLES2 is set (to test
+    // that path on a GLES 3 GPU).
+    const char* force = std::getenv("VIDEO_PLAYER_FORCE_GLES2");
+    const bool forced_gles2 =
+        force != nullptr && *force != '\0' && std::string_view(force) != "0";
+    gles3_ = !forced_gles2 && gl3_.Load();
+
+    if (gles3_) {
+      program = load_shaders(kVertexSource, kFragmentSource);
+      if (program == 0) {
+        ihs::log::warn(
+            "[VideoPlayer] GLSL ES 3.00 program did not build; "
+            "using the GLES 2 path");
+        gles3_ = false;
+      }
+    }
+    if (!gles3_) {
+      program = load_shaders(kVertexSource100, kFragmentSource100);
+    }
+    if (program == 0) {
+      return;  // valid() is false; the caller fails the player
+    }
+    ihs::log::info("[VideoPlayer] NV12 renderer: {}",
+                   gles3_ ? "GLES 3 (PBO upload)" : "GLES 2");
+    // The back-to-front copy needs glBlitFramebuffer, which is GLES 3.
+    double_buffer = _double_buffer && gles3_;
+    if (_double_buffer && !double_buffer) {
+      ihs::log::warn(
+          "[VideoPlayer] double buffering needs GLES 3; single-buffered");
+    }
+
     glGenFramebuffers(1, &framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
 
-    glGenVertexArrays(1, &vertex_arr_id_);
-    glBindVertexArray(vertex_arr_id_);
+    if (gles3_) {
+      gl3_.gen_vertex_arrays(1, &vertex_arr_id_);
+      gl3_.bind_vertex_array(vertex_arr_id_);
+    }
 
-    program = load_shaders();
     texY = glGetUniformLocation(program, "textureY");
     texUV = glGetUniformLocation(program, "textureUV");
     glUseProgram(program);
@@ -168,28 +319,50 @@ class Shader {
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    // Create PBOs for async pixel upload (double-buffered ping-pong)
-    glGenBuffers(2, pbo_y_);
-    glGenBuffers(2, pbo_uv_);
-    const auto y_size =
-        static_cast<GLsizeiptr>(width) * static_cast<GLsizeiptr>(height);
-    const auto uv_size = static_cast<GLsizeiptr>(width / 2) *
-                         static_cast<GLsizeiptr>(height / 2) * 2;
-    for (int i = 0; i < 2; ++i) {
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_y_[i]);
-      glBufferData(GL_PIXEL_UNPACK_BUFFER, y_size, nullptr, GL_STREAM_DRAW);
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_uv_[i]);
-      glBufferData(GL_PIXEL_UNPACK_BUFFER, uv_size, nullptr, GL_STREAM_DRAW);
+    if (gles3_) {
+      // Create PBOs for async pixel upload (double-buffered ping-pong)
+      glGenBuffers(2, pbo_y_);
+      glGenBuffers(2, pbo_uv_);
+      const auto y_size =
+          static_cast<GLsizeiptr>(width) * static_cast<GLsizeiptr>(height);
+      const auto uv_size = static_cast<GLsizeiptr>(width / 2) *
+                           static_cast<GLsizeiptr>(height / 2) * 2;
+      for (int i = 0; i < 2; ++i) {
+        glBindBuffer(gles3::kPixelUnpackBuffer, pbo_y_[i]);
+        glBufferData(gles3::kPixelUnpackBuffer, y_size, nullptr,
+                     gles3::kStreamDraw);
+        glBindBuffer(gles3::kPixelUnpackBuffer, pbo_uv_[i]);
+        glBufferData(gles3::kPixelUnpackBuffer, uv_size, nullptr,
+                     gles3::kStreamDraw);
+      }
+      glBindBuffer(gles3::kPixelUnpackBuffer, 0);
+    } else {
+      // Allocate the plane textures once; each frame updates them in place.
+      uv_width_ = (width + 1) / 2;
+      uv_height_ = (height + 1) / 2;
+      glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
+      set_plane_sampling();
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, width, height, 0,
+                   GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+      glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
+      set_plane_sampling();
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, uv_width_, uv_height_,
+                   0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, nullptr);
+      glBindTexture(GL_TEXTURE_2D, 0);
     }
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
   }
 
   ~Shader() {
-    glDeleteBuffers(2, pbo_uv_);
-    glDeleteBuffers(2, pbo_y_);
+    if (program == 0) {
+      return;  // nothing past the program was created
+    }
+    if (gles3_) {
+      glDeleteBuffers(2, pbo_uv_);
+      glDeleteBuffers(2, pbo_y_);
+      gl3_.delete_vertex_arrays(1, &vertex_arr_id_);
+    }
     glDeleteBuffers(1, &coord_buffer_);
     glDeleteBuffers(1, &vertex_buffer_);
-    glDeleteVertexArrays(1, &vertex_arr_id_);
     glDeleteProgram(program);
     if (double_buffer) {
       glDeleteTextures(1, &backTextureId);
@@ -201,24 +374,36 @@ class Shader {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
   }
 
+  /// False when neither the GLSL ES 3.00 nor the 1.00 program could be built.
+  [[nodiscard]] bool valid() const { return program != 0; }
+
+  /// Bind the vertex array state before drawing; a no-op on the GLES 2 path,
+  /// which sets its attributes on every draw.
+  void bind_vertex_array() const {
+    if (gles3_) {
+      gl3_.bind_vertex_array(vertex_arr_id_);
+    }
+  }
+
   void blit_to_front() const {
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, backFramebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
-    glBlitFramebuffer(0, 0, width, height, 0, 0, width, height,
-                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    // double_buffer is only ever true on the GLES 3 path.
+    glBindFramebuffer(gles3::kReadFramebuffer, backFramebuffer);
+    glBindFramebuffer(gles3::kDrawFramebuffer, framebuffer);
+    gl3_.blit_framebuffer(0, 0, width, height, 0, 0, width, height,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(gles3::kReadFramebuffer, 0);
+    glBindFramebuffer(gles3::kDrawFramebuffer, 0);
     glFlush();
   }
 
   /// @brief Return the framebuffer to render into — back when double-buffered,
   ///        front (Flutter texture) when single-buffered.
-  GLuint render_target() const {
+  [[nodiscard]] GLuint render_target() const {
     return double_buffer ? backFramebuffer : framebuffer;
   }
 
   /**
-   * @brief Load NV12 pixels via PBO for async DMA upload.
+   * @brief Load NV12 pixels: through PBOs on GLES 3, directly on GLES 2.
    * @param[in] y_buf  Pointer to Y plane data
    * @param[in] uv_buf Pointer to UV plane data
    * @param[in] y_p_s  Y pixel stride (unused)
@@ -239,66 +424,11 @@ class Shader {
     const GLuint target_fb = render_target();
     glBindFramebuffer(GL_FRAMEBUFFER, target_fb);
 
-    const auto y_plane_size =
-        static_cast<GLsizeiptr>(y_s) * static_cast<GLsizeiptr>(height);
-    const auto uv_plane_size =
-        static_cast<GLsizeiptr>(uv_s) * static_cast<GLsizeiptr>(height / 2);
-
-    // --- Y plane: upload via PBO ---
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_y_[pbo_index_]);
-    // Orphan the old buffer so the driver can start DMA immediately
-    glBufferData(GL_PIXEL_UNPACK_BUFFER, y_plane_size, nullptr, GL_STREAM_DRAW);
-    void* y_mapped =
-        glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, y_plane_size,
-                         GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
-    if (y_mapped) {
-      std::memcpy(y_mapped, y_buf, static_cast<size_t>(y_plane_size));
-      glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+    if (gles3_) {
+      load_pixels_gles3(y_buf, uv_buf, y_s, uv_s);
+    } else {
+      load_pixels_gles2(y_buf, uv_buf, y_s, uv_s);
     }
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    glUniform1i(texY, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, y_s);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    // Upload from PBO (offset 0) — GPU DMA, non-blocking
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, width, height, 0, GL_RED,
-                 GL_UNSIGNED_BYTE, nullptr);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-    // --- UV plane: upload via PBO ---
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_uv_[pbo_index_]);
-    glBufferData(GL_PIXEL_UNPACK_BUFFER, uv_plane_size, nullptr,
-                 GL_STREAM_DRAW);
-    void* uv_mapped =
-        glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, uv_plane_size,
-                         GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
-    if (uv_mapped) {
-      std::memcpy(uv_mapped, uv_buf, static_cast<size_t>(uv_plane_size));
-      glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-    }
-
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glUniform1i(texUV, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, uv_s / 2);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, width / 2, height / 2, 0, GL_RG,
-                 GL_UNSIGNED_BYTE, nullptr);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-    // Ping-pong PBO index for next frame
-    pbo_index_ = 1 - pbo_index_;
 
     auto fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (fbo_status != GL_FRAMEBUFFER_COMPLETE)
@@ -308,8 +438,7 @@ class Shader {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
   }
 
-  GLuint load_shaders(const GLchar* vsource = kVertexSource,
-                      const GLchar* fsource = kFragmentSource) {
+  GLuint load_shaders(const GLchar* vsource, const GLchar* fsource) {
     GLint result;
     GLsizei length;
     std::array<GLchar, 1000> info{};
@@ -321,6 +450,7 @@ class Shader {
     if (result == GL_FALSE) {
       glGetShaderInfoLog(vertex_shader_, info.size(), &length, info.data());
       ihs::log::error("Failed to compile {}", std::string(info.data(), length));
+      glDeleteShader(vertex_shader_);
       return 0;
     }
 
@@ -331,18 +461,27 @@ class Shader {
     if (result == GL_FALSE) {
       glGetShaderInfoLog(fragment_shader_, info.size(), &length, info.data());
       ihs::log::error("Failed to compile {}", std::string(info.data(), length));
+      glDeleteShader(vertex_shader_);
+      glDeleteShader(fragment_shader_);
       return 0;
     }
 
     const GLuint shaderProgram = glCreateProgram();
     glAttachShader(shaderProgram, vertex_shader_);
     glAttachShader(shaderProgram, fragment_shader_);
+    // Both programs read position from slot 0 and texcoord from slot 1, which
+    // is where draw_core() points them.
+    glBindAttribLocation(shaderProgram, 0, "vertexPosition_modelspace");
+    glBindAttribLocation(shaderProgram, 1, "texcoord");
     glLinkProgram(shaderProgram);
 
     glGetProgramiv(shaderProgram, GL_LINK_STATUS, &result);
     if (result == GL_FALSE) {
       glGetProgramInfoLog(shaderProgram, info.size(), &length, info.data());
       ihs::log::error("Fail to link {}", std::string(info.data(), length));
+      glDeleteProgram(shaderProgram);
+      glDeleteShader(vertex_shader_);
+      glDeleteShader(fragment_shader_);
       return 0;
     }
 
@@ -386,15 +525,140 @@ class Shader {
 
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB,
                  GL_UNSIGNED_BYTE, data);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    GL_LINEAR_MIPMAP_LINEAR);
-    glGenerateMipmap(GL_TEXTURE_2D);
+    if (gles3_) {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                      GL_LINEAR_MIPMAP_LINEAR);
+      glGenerateMipmap(GL_TEXTURE_2D);
+    } else {
+      // GLES 2 cannot repeat or mipmap a non-power-of-two texture.
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    }
   }
 
  private:
+  void load_pixels_gles3(gpointer y_buf,
+                         gpointer uv_buf,
+                         const GLsizei y_s,
+                         const GLsizei uv_s) {
+    const auto y_plane_size =
+        static_cast<GLsizeiptr>(y_s) * static_cast<GLsizeiptr>(height);
+    const auto uv_plane_size =
+        static_cast<GLsizeiptr>(uv_s) * static_cast<GLsizeiptr>(height / 2);
+
+    // --- Y plane: upload via PBO ---
+    glBindBuffer(gles3::kPixelUnpackBuffer, pbo_y_[pbo_index_]);
+    // Orphan the old buffer so the driver can start DMA immediately
+    glBufferData(gles3::kPixelUnpackBuffer, y_plane_size, nullptr,
+                 gles3::kStreamDraw);
+    void* y_mapped = gl3_.map_buffer_range(
+        gles3::kPixelUnpackBuffer, 0, y_plane_size,
+        gles3::kMapWriteBit | gles3::kMapInvalidateBufferBit);
+    if (y_mapped) {
+      std::memcpy(y_mapped, y_buf, static_cast<size_t>(y_plane_size));
+      gl3_.unmap_buffer(gles3::kPixelUnpackBuffer);
+    }
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
+    glUniform1i(texY, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(gles3::kUnpackRowLength, y_s);
+    set_plane_sampling();
+    // Upload from PBO (offset 0) — GPU DMA, non-blocking
+    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(gles3::kR8), width,
+                 height, 0, gles3::kRed, GL_UNSIGNED_BYTE, nullptr);
+    glPixelStorei(gles3::kUnpackRowLength, 0);
+    glBindBuffer(gles3::kPixelUnpackBuffer, 0);
+
+    // --- UV plane: upload via PBO ---
+    glBindBuffer(gles3::kPixelUnpackBuffer, pbo_uv_[pbo_index_]);
+    glBufferData(gles3::kPixelUnpackBuffer, uv_plane_size, nullptr,
+                 gles3::kStreamDraw);
+    void* uv_mapped = gl3_.map_buffer_range(
+        gles3::kPixelUnpackBuffer, 0, uv_plane_size,
+        gles3::kMapWriteBit | gles3::kMapInvalidateBufferBit);
+    if (uv_mapped) {
+      std::memcpy(uv_mapped, uv_buf, static_cast<size_t>(uv_plane_size));
+      gl3_.unmap_buffer(gles3::kPixelUnpackBuffer);
+    }
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glUniform1i(texUV, 1);
+    glPixelStorei(gles3::kUnpackRowLength, uv_s / 2);
+    set_plane_sampling();
+    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(gles3::kRg8), width / 2,
+                 height / 2, 0, gles3::kRg, GL_UNSIGNED_BYTE, nullptr);
+    glPixelStorei(gles3::kUnpackRowLength, 0);
+    glBindBuffer(gles3::kPixelUnpackBuffer, 0);
+
+    // Ping-pong PBO index for next frame
+    pbo_index_ = 1 - pbo_index_;
+  }
+
+  // GLES 2 has no pixel-unpack buffers and no GL_UNPACK_ROW_LENGTH: update the
+  // textures allocated in the constructor in place, repacking a plane only
+  // when its rows are padded.
+  void load_pixels_gles2(gpointer y_buf,
+                         gpointer uv_buf,
+                         const GLsizei y_s,
+                         const GLsizei uv_s) {
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
+    glUniform1i(texY, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_LUMINANCE,
+                    GL_UNSIGNED_BYTE,
+                    packed_rows(y_buf, y_s, width, height, repack_y_));
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
+    glUniform1i(texUV, 1);
+    glTexSubImage2D(
+        GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, GL_LUMINANCE_ALPHA,
+        GL_UNSIGNED_BYTE,
+        packed_rows(uv_buf, uv_s, uv_width_ * 2, uv_height_, repack_uv_));
+  }
+
+  static void set_plane_sampling() {
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  }
+
+  /// @p src as is when its rows are @p row_bytes apart already; otherwise the
+  /// @p rows rows copied without their padding into @p scratch.
+  static const void* packed_rows(gpointer src,
+                                 const GLsizei stride,
+                                 const GLsizei row_bytes,
+                                 const GLsizei rows,
+                                 std::vector<uint8_t>& scratch) {
+    if (stride == row_bytes) {
+      return src;
+    }
+    const auto row = static_cast<size_t>(row_bytes);
+    scratch.resize(row * static_cast<size_t>(rows));
+    const auto* in = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < static_cast<size_t>(rows); ++i) {
+      std::memcpy(scratch.data() + i * row,
+                  in + i * static_cast<size_t>(stride), row);
+    }
+    return scratch.data();
+  }
+
+  bool gles3_{false};
+  Gles3 gl3_{};
+  GLuint vertex_arr_id_{};
+
   GLint texY{};
   GLint texUV{};
   GLuint innerTexture[2]{};
@@ -405,10 +669,16 @@ class Shader {
   GLuint vertex_buffer_{};
   GLuint coord_buffer_{};
 
-  // Double-buffered PBOs for async pixel upload
+  // GLES 3: double-buffered PBOs for async pixel upload
   GLuint pbo_y_[2]{};
   GLuint pbo_uv_[2]{};
   int pbo_index_{0};
+
+  // GLES 2: chroma plane size, and scratch for repacking padded rows
+  GLsizei uv_width_{};
+  GLsizei uv_height_{};
+  std::vector<uint8_t> repack_y_;
+  std::vector<uint8_t> repack_uv_;
 };
 
 }  // namespace video_player_linux::nv12
