@@ -157,6 +157,8 @@ class VideoPlayer {
   // The raw format the sink bin delivers: RGBA for the Vulkan path, NV12 for
   // the GL shader.
   const char* FrameFormat() const { return vk_ring_ ? "RGBA" : "NV12"; }
+  // True when |caps| carry the frame format, as system memory or dma-buf.
+  bool IsFrameFormat(const GstCaps* caps) const;
 
   GMainContext* context_;
 
@@ -287,6 +289,12 @@ class VideoPlayer {
   static GstPadProbeReturn OnSinkCaps(GstPad* pad,
                                       GstPadProbeInfo* info,
                                       gpointer user_data);
+
+  // Lists the frame format first in the bin's answer to a caps query, so a
+  // decoder that can produce it picks it over a format only v4l2convert takes.
+  static GstPadProbeReturn OnSinkCapsQuery(GstPad* pad,
+                                           GstPadProbeInfo* info,
+                                           gpointer user_data);
 
   static void handoff_handler(GstElement* fakesink,
                               GstBuffer* buffer,

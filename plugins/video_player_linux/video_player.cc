@@ -364,6 +364,11 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     gst_element_add_pad(pipeline_, ghost_pad);
     gst_object_unref(pad);
     if (hw_convert_) {
+      gst_pad_add_probe(
+          ghost_pad,
+          static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM |
+                                       GST_PAD_PROBE_TYPE_PULL),
+          OnSinkCapsQuery, this, nullptr);
       gst_pad_add_probe(ghost_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
                         OnSinkCaps, this, nullptr);
     }
@@ -1030,6 +1035,88 @@ void VideoPlayer::OnTag(const GstTagList* list,
 // the decoder's output is not NV12 already, and the converter accepts the
 // caps.  Otherwise the bin's input is pointed straight at videoconvert,
 // which is the path without a converter.
+bool VideoPlayer::IsFrameFormat(const GstCaps* caps) const {
+  if (gst_caps_get_size(caps) == 0) {
+    return false;
+  }
+  const GstStructure* st = gst_caps_get_structure(caps, 0);
+  const gchar* format = gst_structure_get_string(st, "format");
+  // dma-buf caps carry the pixel format as a DRM fourcc in drm-format, with
+  // an optional ":<modifier>": NV12 is "NV12", GStreamer's RGBA is "AB24".
+  std::string_view want = FrameFormat();
+  if (format && std::string_view(format) == "DMA_DRM") {
+    format = gst_structure_get_string(st, "drm-format");
+    want = vk_ring_ ? "AB24" : "NV12";
+  }
+  if (format == nullptr) {
+    return false;
+  }
+  const std::string_view f(format);
+  return f.substr(0, 4) == want && (f.size() == 4 || f[4] == ':');
+}
+
+GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
+                                               GstPadProbeInfo* info,
+                                               gpointer user_data) {
+  GstQuery* query = GST_PAD_PROBE_INFO_QUERY(info);
+  const auto obj = static_cast<VideoPlayer*>(user_data);
+  if (GST_QUERY_TYPE(query) == GST_QUERY_ACCEPT_CAPS) {
+    // Accept what the caps answer below offers first even when v4l2convert
+    // does not: OnSinkCaps routes it around v4l2convert to videoconvert.
+    gboolean accepted = FALSE;
+    gst_query_parse_accept_caps_result(query, &accepted);
+    if (accepted) {
+      return GST_PAD_PROBE_OK;
+    }
+    GstCaps* caps = nullptr;
+    gst_query_parse_accept_caps(query, &caps);
+    if (caps != nullptr && obj->IsFrameFormat(caps)) {
+      GstPad* vc_sink = gst_element_get_static_pad(obj->video_convert_, "sink");
+      gst_query_set_accept_caps_result(
+          query, gst_pad_query_accept_caps(vc_sink, caps));
+      gst_object_unref(vc_sink);
+    }
+    return GST_PAD_PROBE_OK;
+  }
+  if (GST_QUERY_TYPE(query) != GST_QUERY_CAPS) {
+    return GST_PAD_PROBE_OK;
+  }
+  GstCaps* result = nullptr;
+  gst_query_parse_caps_result(query, &result);
+  // An empty answer is handled too: v4l2convert may accept nothing the
+  // decoder offers.
+  if (result == nullptr || gst_caps_is_any(result)) {
+    return GST_PAD_PROBE_OK;
+  }
+  // The answer comes from v4l2convert, which may not take the frame format
+  // at all (an i.MX ISI accepts no NV12) or lists it after others.  A decoder
+  // takes the first format it can produce, and playsink converts to the rest
+  // on the CPU: an i.MX vpudec's NV12 went to YUY2 in software and back to
+  // NV12 in the ISI, at a fraction of the frame rate.  So list first what
+  // videoconvert, the bypass target, accepts in the frame format; a decoder
+  // that produces it then skips both conversions, and OnSinkCaps takes
+  // v4l2convert out of the path.
+  GstCaps* filter = nullptr;
+  gst_query_parse_caps(query, &filter);
+  GstPad* vc_sink = gst_element_get_static_pad(obj->video_convert_, "sink");
+  GstCaps* vc_caps = gst_pad_query_caps(vc_sink, filter);
+  gst_object_unref(vc_sink);
+  GstCaps* want = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
+                                      obj->FrameFormat(), nullptr);
+  GstCaps* preferred =
+      gst_caps_intersect_full(vc_caps, want, GST_CAPS_INTERSECT_FIRST);
+  gst_caps_unref(want);
+  gst_caps_unref(vc_caps);
+  if (gst_caps_is_empty(preferred)) {
+    gst_caps_unref(preferred);
+    return GST_PAD_PROBE_OK;
+  }
+  GstCaps* ordered = gst_caps_merge(preferred, gst_caps_copy(result));
+  gst_query_set_caps_result(query, ordered);
+  gst_caps_unref(ordered);
+  return GST_PAD_PROBE_OK;
+}
+
 GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
                                           GstPadProbeInfo* info,
                                           gpointer user_data) {
@@ -1043,16 +1130,10 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
 
   const GstStructure* st = gst_caps_get_structure(caps, 0);
   const gchar* format = gst_structure_get_string(st, "format");
-  // dma-buf caps carry the pixel format as a DRM fourcc in drm-format, with
-  // an optional ":<modifier>": NV12 is "NV12", GStreamer's RGBA is "AB24".
-  std::string_view want = obj->FrameFormat();
   if (format && std::string_view(format) == "DMA_DRM") {
     format = gst_structure_get_string(st, "drm-format");
-    want = obj->vk_ring_ ? "AB24" : "NV12";
   }
-  const bool already_nv12 =
-      format && std::string_view(format).substr(0, 4) == want &&
-      (std::string_view(format).size() == 4 || format[4] == ':');
+  const bool already_nv12 = obj->IsFrameFormat(caps);
 
   // Negotiation ran against v4l2convert's sink, so the caps may only suit
   // it (dma-buf).  Bypass only to a videoconvert that accepts them too.
@@ -1075,7 +1156,12 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
     return GST_PAD_PROBE_REMOVE;
   }
 
-  gst_element_unlink(obj->hw_convert_, obj->video_convert_);
+  // gst_element_link_filtered put a capsfilter between the two converters,
+  // so unlink videoconvert from whatever feeds it, not from v4l2convert.
+  if (GstPad* peer = gst_pad_get_peer(vc_sink)) {
+    gst_pad_unlink(peer, vc_sink);
+    gst_object_unref(peer);
+  }
   if (!gst_ghost_pad_set_target(GST_GHOST_PAD(pad), vc_sink)) {
     ihs::log::error("[VideoPlayer] Failed to bypass v4l2convert");
   }

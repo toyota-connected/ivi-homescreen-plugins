@@ -213,8 +213,11 @@ class Shader {
     if (program == 0) {
       return;  // valid() is false; the caller fails the player
     }
+    use_pbo_ = gles3_ && choose_pbo_upload();
     ihs::log::info("[VideoPlayer] NV12 renderer: {}",
-                   gles3_ ? "GLES 3 (PBO upload)" : "GLES 2");
+                   !gles3_    ? "GLES 2"
+                   : use_pbo_ ? "GLES 3 (PBO upload)"
+                              : "GLES 3 (direct upload)");
     // The back-to-front copy needs glBlitFramebuffer, which is GLES 3.
     double_buffer = _double_buffer && gles3_;
     if (_double_buffer && !double_buffer) {
@@ -319,36 +322,30 @@ class Shader {
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    if (gles3_) {
-      // Create PBOs for async pixel upload (double-buffered ping-pong)
+    // Allocate the plane textures once; each frame updates them in place.
+    // Re-specifying them per frame makes some drivers reallocate each time.
+    uv_width_ = (width + 1) / 2;
+    uv_height_ = (height + 1) / 2;
+    const GLint y_internal =
+        gles3_ ? static_cast<GLint>(gles3::kR8) : GL_LUMINANCE;
+    const GLenum y_format = gles3_ ? gles3::kRed : GL_LUMINANCE;
+    const GLint uv_internal =
+        gles3_ ? static_cast<GLint>(gles3::kRg8) : GL_LUMINANCE_ALPHA;
+    const GLenum uv_format = gles3_ ? gles3::kRg : GL_LUMINANCE_ALPHA;
+    glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
+    set_plane_sampling();
+    glTexImage2D(GL_TEXTURE_2D, 0, y_internal, width, height, 0, y_format,
+                 GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
+    set_plane_sampling();
+    glTexImage2D(GL_TEXTURE_2D, 0, uv_internal, uv_width_, uv_height_, 0,
+                 uv_format, GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    if (use_pbo_) {
+      // Double-buffered PBOs for asynchronous upload (ping-pong).
       glGenBuffers(2, pbo_y_);
       glGenBuffers(2, pbo_uv_);
-      const auto y_size =
-          static_cast<GLsizeiptr>(width) * static_cast<GLsizeiptr>(height);
-      const auto uv_size = static_cast<GLsizeiptr>(width / 2) *
-                           static_cast<GLsizeiptr>(height / 2) * 2;
-      for (int i = 0; i < 2; ++i) {
-        glBindBuffer(gles3::kPixelUnpackBuffer, pbo_y_[i]);
-        glBufferData(gles3::kPixelUnpackBuffer, y_size, nullptr,
-                     gles3::kStreamDraw);
-        glBindBuffer(gles3::kPixelUnpackBuffer, pbo_uv_[i]);
-        glBufferData(gles3::kPixelUnpackBuffer, uv_size, nullptr,
-                     gles3::kStreamDraw);
-      }
-      glBindBuffer(gles3::kPixelUnpackBuffer, 0);
-    } else {
-      // Allocate the plane textures once; each frame updates them in place.
-      uv_width_ = (width + 1) / 2;
-      uv_height_ = (height + 1) / 2;
-      glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-      set_plane_sampling();
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, width, height, 0,
-                   GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
-      glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-      set_plane_sampling();
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, uv_width_, uv_height_,
-                   0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, nullptr);
-      glBindTexture(GL_TEXTURE_2D, 0);
     }
   }
 
@@ -356,9 +353,11 @@ class Shader {
     if (program == 0) {
       return;  // nothing past the program was created
     }
-    if (gles3_) {
+    if (use_pbo_) {
       glDeleteBuffers(2, pbo_uv_);
       glDeleteBuffers(2, pbo_y_);
+    }
+    if (gles3_) {
       gl3_.delete_vertex_arrays(1, &vertex_arr_id_);
     }
     glDeleteBuffers(1, &coord_buffer_);
@@ -403,7 +402,8 @@ class Shader {
   }
 
   /**
-   * @brief Load NV12 pixels: through PBOs on GLES 3, directly on GLES 2.
+   * @brief Load NV12 pixels: through PBOs or directly on GLES 3, directly
+   *        on GLES 2.
    * @param[in] y_buf  Pointer to Y plane data
    * @param[in] uv_buf Pointer to UV plane data
    * @param[in] y_p_s  Y pixel stride (unused)
@@ -424,8 +424,10 @@ class Shader {
     const GLuint target_fb = render_target();
     glBindFramebuffer(GL_FRAMEBUFFER, target_fb);
 
-    if (gles3_) {
-      load_pixels_gles3(y_buf, uv_buf, y_s, uv_s);
+    if (use_pbo_) {
+      load_pixels_pbo(y_buf, uv_buf, y_s, uv_s);
+    } else if (gles3_) {
+      load_pixels_gles3_direct(y_buf, uv_buf, y_s, uv_s);
     } else {
       load_pixels_gles2(y_buf, uv_buf, y_s, uv_s);
     }
@@ -542,18 +544,41 @@ class Shader {
   }
 
  private:
-  void load_pixels_gles3(gpointer y_buf,
-                         gpointer uv_buf,
-                         const GLsizei y_s,
-                         const GLsizei uv_s) {
+  // VIDEO_PLAYER_UPLOAD=pbo or direct overrides.  Otherwise PBOs, except on
+  // Vivante: its driver serves a PBO upload far slower than a direct one (17
+  // against 60 fps for 720p on an i.MX 8M Plus).
+  static bool choose_pbo_upload() {
+    if (const char* env = std::getenv("VIDEO_PLAYER_UPLOAD")) {
+      const std::string_view mode(env);
+      if (mode == "pbo") {
+        return true;
+      }
+      if (mode == "direct") {
+        return false;
+      }
+      ihs::log::warn(
+          "[VideoPlayer] VIDEO_PLAYER_UPLOAD={}: expected pbo or "
+          "direct; ignored",
+          mode);
+    }
+    const auto* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    return vendor == nullptr ||
+           std::string_view(vendor).find("Vivante") == std::string_view::npos;
+  }
+
+  void load_pixels_pbo(gpointer y_buf,
+                       gpointer uv_buf,
+                       const GLsizei y_s,
+                       const GLsizei uv_s) {
     const auto y_plane_size =
         static_cast<GLsizeiptr>(y_s) * static_cast<GLsizeiptr>(height);
     const auto uv_plane_size =
-        static_cast<GLsizeiptr>(uv_s) * static_cast<GLsizeiptr>(height / 2);
+        static_cast<GLsizeiptr>(uv_s) * static_cast<GLsizeiptr>(uv_height_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-    // --- Y plane: upload via PBO ---
+    // --- Y plane ---
     glBindBuffer(gles3::kPixelUnpackBuffer, pbo_y_[pbo_index_]);
-    // Orphan the old buffer so the driver can start DMA immediately
+    // Orphan the old storage so the copy does not wait on the last upload.
     glBufferData(gles3::kPixelUnpackBuffer, y_plane_size, nullptr,
                  gles3::kStreamDraw);
     void* y_mapped = gl3_.map_buffer_range(
@@ -563,20 +588,14 @@ class Shader {
       std::memcpy(y_mapped, y_buf, static_cast<size_t>(y_plane_size));
       gl3_.unmap_buffer(gles3::kPixelUnpackBuffer);
     }
-
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
     glUniform1i(texY, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(gles3::kUnpackRowLength, y_s);
-    set_plane_sampling();
-    // Upload from PBO (offset 0) — GPU DMA, non-blocking
-    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(gles3::kR8), width,
-                 height, 0, gles3::kRed, GL_UNSIGNED_BYTE, nullptr);
-    glPixelStorei(gles3::kUnpackRowLength, 0);
-    glBindBuffer(gles3::kPixelUnpackBuffer, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, gles3::kRed,
+                    GL_UNSIGNED_BYTE, nullptr);
 
-    // --- UV plane: upload via PBO ---
+    // --- UV plane ---
     glBindBuffer(gles3::kPixelUnpackBuffer, pbo_uv_[pbo_index_]);
     glBufferData(gles3::kPixelUnpackBuffer, uv_plane_size, nullptr,
                  gles3::kStreamDraw);
@@ -587,20 +606,40 @@ class Shader {
       std::memcpy(uv_mapped, uv_buf, static_cast<size_t>(uv_plane_size));
       gl3_.unmap_buffer(gles3::kPixelUnpackBuffer);
     }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
+    glUniform1i(texUV, 1);
+    glPixelStorei(gles3::kUnpackRowLength, uv_s / 2);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, gles3::kRg,
+                    GL_UNSIGNED_BYTE, nullptr);
+
+    glPixelStorei(gles3::kUnpackRowLength, 0);
+    glBindBuffer(gles3::kPixelUnpackBuffer, 0);
+    pbo_index_ = 1 - pbo_index_;
+  }
+
+  // Straight from the mapped frame; GL_UNPACK_ROW_LENGTH skips row padding.
+  void load_pixels_gles3_direct(gpointer y_buf,
+                                gpointer uv_buf,
+                                const GLsizei y_s,
+                                const GLsizei uv_s) {
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
+    glUniform1i(texY, 0);
+    glPixelStorei(gles3::kUnpackRowLength, y_s);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, gles3::kRed,
+                    GL_UNSIGNED_BYTE, y_buf);
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glUniform1i(texUV, 1);
     glPixelStorei(gles3::kUnpackRowLength, uv_s / 2);
-    set_plane_sampling();
-    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(gles3::kRg8), width / 2,
-                 height / 2, 0, gles3::kRg, GL_UNSIGNED_BYTE, nullptr);
-    glPixelStorei(gles3::kUnpackRowLength, 0);
-    glBindBuffer(gles3::kPixelUnpackBuffer, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, gles3::kRg,
+                    GL_UNSIGNED_BYTE, uv_buf);
 
-    // Ping-pong PBO index for next frame
-    pbo_index_ = 1 - pbo_index_;
+    glPixelStorei(gles3::kUnpackRowLength, 0);
   }
 
   // GLES 2 has no pixel-unpack buffers and no GL_UNPACK_ROW_LENGTH: update the
@@ -656,6 +695,7 @@ class Shader {
   }
 
   bool gles3_{false};
+  bool use_pbo_{false};
   Gles3 gl3_{};
   GLuint vertex_arr_id_{};
 
@@ -669,12 +709,12 @@ class Shader {
   GLuint vertex_buffer_{};
   GLuint coord_buffer_{};
 
-  // GLES 3: double-buffered PBOs for async pixel upload
+  // PBO upload: double-buffered pixel-unpack buffers
   GLuint pbo_y_[2]{};
   GLuint pbo_uv_[2]{};
   int pbo_index_{0};
 
-  // GLES 2: chroma plane size, and scratch for repacking padded rows
+  // Chroma plane size; GLES 2: scratch for repacking padded rows
   GLsizei uv_width_{};
   GLsizei uv_height_{};
   std::vector<uint8_t> repack_y_;
