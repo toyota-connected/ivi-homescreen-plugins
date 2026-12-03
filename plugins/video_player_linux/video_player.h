@@ -30,6 +30,7 @@
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/plugin_registrar_homescreen.h>
 
+#include "dmabuf_import.h"
 #include "dmabuf_probe.h"
 #include "nv12.h"
 
@@ -158,6 +159,9 @@ class VideoPlayer {
   // The raw format the sink bin delivers: RGBA for the Vulkan path, NV12 for
   // the GL shader.
   dmabuf_probe::EglCaps dmabuf_caps_;
+  // Imports dma-buf frames in place of the upload (GL path); null when the
+  // context cannot, or VIDEO_PLAYER_DMABUF=0.  Used under the texture context.
+  std::unique_ptr<dmabuf_import::Importer> dmabuf_import_;
   // Set after dmabuf_caps_ is filled (GL setup, platform thread); read by the
   // streaming thread's probe before it reads dmabuf_caps_.
   std::atomic<bool> dmabuf_caps_ready_{false};

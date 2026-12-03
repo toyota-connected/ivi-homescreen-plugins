@@ -144,6 +144,20 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       }
       m_texture_id = shader_->textureId;
       dmabuf_caps_ = dmabuf_probe::Query();
+      {
+        const char* env = std::getenv("VIDEO_PLAYER_DMABUF");
+        const bool off = env != nullptr && std::string_view(env) == "0";
+        if (!off && dmabuf_import::Importer::Usable(dmabuf_caps_)) {
+          auto importer = std::make_unique<dmabuf_import::Importer>();
+          if (importer->Init()) {
+            dmabuf_import_ = std::move(importer);
+          }
+        }
+        ihs::log::info("[VideoPlayer] dma-buf import: {}",
+                       dmabuf_import_ ? "on (external texture)"
+                       : off          ? "off (VIDEO_PLAYER_DMABUF=0)"
+                                      : "off (not supported here)");
+      }
       dmabuf_caps_ready_.store(true, std::memory_order_release);
       m_registrar->texture_registrar()->TextureClearCurrent();
     }
@@ -430,9 +444,19 @@ void VideoPlayer::Dispose() {
     if (shader_) {
       std::lock_guard ctx_lock(g_texture_context_mutex);
       if (m_registrar->texture_registrar()->TextureMakeCurrent()) {
+        if (dmabuf_import_) {
+          dmabuf_import_->Clear();
+          dmabuf_import_.reset();
+        }
         shader_.reset();
         m_registrar->texture_registrar()->TextureClearCurrent();
       } else {
+        // As for the shader: the images go with the context.
+        if (dmabuf_import_) {
+          dmabuf_import_->Abandon();
+        }
+        [[maybe_unused]] const dmabuf_import::Importer* abandoned_import =
+            dmabuf_import_.release();
         // No context (the shell is shutting down): skip the GL deletes; the
         // objects go with the context.  Release the Shader without running
         // its destructor, which would issue them anyway; its few bytes leak
@@ -1247,6 +1271,43 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
   }
   if (!obj->shader_) {
     return;
+  }
+  // Zero copy where the context allows it: sample the decoder's dma-buf in
+  // place.  A frame that cannot be imported takes the upload path below.
+  if (obj->dmabuf_import_) {
+    bool drawn = false;
+    {
+      std::lock_guard ctx_lock(g_texture_context_mutex);
+      if (!obj->m_registrar->texture_registrar()->TextureMakeCurrent()) {
+        return;  // no context (the shell is shutting down): drop the frame
+      }
+      obj->shader_->bind_vertex_array();
+      const GLuint tex = obj->dmabuf_import_->Import(buffer, obj->info_);
+      if (tex != 0 && obj->shader_->draw_external(tex)) {
+        if (obj->shader_->double_buffer) {
+          obj->shader_->blit_to_front();
+        }
+        // Holds the buffer until the GPU is done reading it.
+        obj->dmabuf_import_->Submitted(buffer);
+        drawn = true;
+      }
+      obj->dmabuf_import_->Count(drawn);
+      if (!drawn && (tex != 0 || obj->dmabuf_import_->failures() >= 10)) {
+        ihs::log::warn("[VideoPlayer] dma-buf import disabled for this player");
+        obj->dmabuf_import_->Clear();
+        obj->dmabuf_import_.reset();
+      }
+      obj->m_registrar->texture_registrar()->TextureClearCurrent();
+    }
+    if (drawn) {
+      if (!obj->sent_initialized_) {
+        obj->sent_initialized_ = true;
+        obj->SendInitialized();
+      }
+      obj->m_registrar->texture_registrar()->MarkTextureFrameAvailable(
+          obj->m_texture_id);
+      return;
+    }
   }
   GstVideoFrame frame;
   if (gst_video_frame_map(&frame, &obj->info_, buffer, GST_MAP_READ)) {

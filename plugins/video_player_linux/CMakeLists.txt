@@ -23,6 +23,7 @@ set(PLUGIN_NAME "plugin_${PROJECT_NAME}")
 add_library(${PLUGIN_NAME} STATIC
         video_player_plugin_c_api.cc
         video_player_plugin.cc
+        dmabuf_import.cc
         dmabuf_probe.cc
         video_player.cc
         vk_frame_ring.cc
