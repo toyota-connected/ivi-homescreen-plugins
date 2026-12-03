@@ -147,16 +147,35 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       {
         const char* env = std::getenv("VIDEO_PLAYER_DMABUF");
         const bool off = env != nullptr && std::string_view(env) == "0";
-        if (!off && dmabuf_import::Importer::Usable(dmabuf_caps_)) {
+        // External first: the driver's conversion, one image a frame.
+        // VIDEO_PLAYER_DMABUF_MODE=external or planes allows only that one.
+        using dmabuf_import::Mode;
+        std::vector<Mode> modes = {Mode::kExternal, Mode::kPlanes};
+        if (const char* m = std::getenv("VIDEO_PLAYER_DMABUF_MODE")) {
+          if (std::string_view(m) == "external") {
+            modes = {Mode::kExternal};
+          } else if (std::string_view(m) == "planes") {
+            modes = {Mode::kPlanes};
+          }
+        }
+        for (const Mode mode : modes) {
+          if (off || dmabuf_import_ ||
+              !dmabuf_import::Importer::Usable(dmabuf_caps_, mode)) {
+            continue;
+          }
           auto importer = std::make_unique<dmabuf_import::Importer>();
-          if (importer->Init()) {
+          if (importer->Init(mode)) {
             dmabuf_import_ = std::move(importer);
           }
         }
-        ihs::log::info("[VideoPlayer] dma-buf import: {}",
-                       dmabuf_import_ ? "on (external texture)"
-                       : off          ? "off (VIDEO_PLAYER_DMABUF=0)"
-                                      : "off (not supported here)");
+        if (dmabuf_import_) {
+          ihs::log::info("[VideoPlayer] dma-buf import: on ({})",
+                         dmabuf_import::ModeName(dmabuf_import_->mode()));
+        } else {
+          ihs::log::info(
+              "[VideoPlayer] dma-buf import: {}",
+              off ? "off (VIDEO_PLAYER_DMABUF=0)" : "off (not supported here)");
+        }
       }
       dmabuf_caps_ready_.store(true, std::memory_order_release);
       m_registrar->texture_registrar()->TextureClearCurrent();
@@ -1282,8 +1301,23 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
         return;  // no context (the shell is shutting down): drop the frame
       }
       obj->shader_->bind_vertex_array();
-      const GLuint tex = obj->dmabuf_import_->Import(buffer, obj->info_);
-      if (tex != 0 && obj->shader_->draw_external(tex)) {
+      const dmabuf_import::Frame frame =
+          obj->dmabuf_import_->Import(buffer, obj->info_);
+      const GLuint tex = frame.tex[0];
+      bool ok = false;
+      if (tex != 0) {
+        if (obj->dmabuf_import_->mode() == dmabuf_import::Mode::kExternal) {
+          ok = obj->shader_->draw_external(tex);
+        } else {
+          std::array<float, 9> matrix{};
+          std::array<float, 3> offset{};
+          dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&obj->info_),
+                                  matrix, offset);
+          ok = obj->shader_->draw_planes(tex, frame.tex[1], matrix.data(),
+                                         offset.data());
+        }
+      }
+      if (ok) {
         if (obj->shader_->double_buffer) {
           obj->shader_->blit_to_front();
         }
@@ -1636,11 +1670,17 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
   // the GL shader.
   const GstVideoFormat target =
       user_data->vk_ring_ ? GST_VIDEO_FORMAT_RGBA : GST_VIDEO_FORMAT_NV12;
+  // set_format resets colorimetry to a default for the size; the stream's
+  // is what the dma-buf import converts with.
+  const GstVideoColorimetry color =
+      GST_VIDEO_INFO_COLORIMETRY(&user_data->info_);
   if (!gst_video_info_set_format(&user_data->info_, target,
                                  static_cast<guint>(user_data->width_),
                                  static_cast<guint>(user_data->height_))) {
     ihs::log::error("[VideoPlayer] Failed to set the video info to target {}",
                     user_data->FrameFormat());
+  } else if (!user_data->vk_ring_) {
+    GST_VIDEO_INFO_COLORIMETRY(&user_data->info_) = color;
   }
 }
 

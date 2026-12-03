@@ -31,6 +31,15 @@ namespace video_player_linux::dmabuf_import {
 namespace {
 
 constexpr EGLint kNv12 = 0x3231564e;  // DRM_FORMAT_NV12
+constexpr EGLint kR8 = 0x20203852;    // DRM_FORMAT_R8
+constexpr EGLint kGr88 = 0x38385247;  // DRM_FORMAT_GR88
+
+bool Lists(const dmabuf_probe::EglCaps& caps, const EGLint fourcc) {
+  // An empty list: the driver did not say; let the import decide.
+  return caps.formats.empty() ||
+         std::find(caps.formats.begin(), caps.formats.end(),
+                   static_cast<uint32_t>(fourcc)) != caps.formats.end();
+}
 
 // Marks a cached image's memory as freed by the decoder.  |data| is the
 // entry's flag, owned by the memory's qdata.
@@ -64,15 +73,50 @@ EGLint RangeHint(const GstVideoColorimetry& c) {
 
 }  // namespace
 
-bool Importer::Usable(const dmabuf_probe::EglCaps& caps) {
-  const bool nv12 =
-      caps.formats.empty() ||
-      std::find(caps.formats.begin(), caps.formats.end(),
-                static_cast<uint32_t>(kNv12)) != caps.formats.end();
-  return caps.egl_import && caps.gl_image && caps.gl_external && nv12;
+const char* ModeName(const Mode mode) {
+  return mode == Mode::kExternal ? "external texture" : "per-plane R8/GR88";
 }
 
-bool Importer::Init() {
+void YuvToRgb(const GstVideoColorimetry& color,
+              std::array<float, 9>& matrix,
+              std::array<float, 3>& offset) {
+  gdouble kr = 0.299;
+  gdouble kb = 0.114;
+  if (!gst_video_color_matrix_get_Kr_Kb(color.matrix, &kr, &kb)) {
+    kr = 0.299;  // unknown or RGB: BT.601
+    kb = 0.114;
+  }
+  const double kg = 1.0 - kr - kb;
+  const bool full = color.range == GST_VIDEO_COLOR_RANGE_0_255;
+  const double ys = full ? 1.0 : 255.0 / 219.0;
+  const double cs = full ? 1.0 : 255.0 / 224.0;
+  offset = {full ? 0.0f : 16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f};
+  // Columns: the Y, U and V terms of R, G and B.
+  matrix = {
+      static_cast<float>(ys),
+      static_cast<float>(ys),
+      static_cast<float>(ys),
+      0.0f,
+      static_cast<float>(-cs * 2.0 * kb * (1.0 - kb) / kg),
+      static_cast<float>(cs * 2.0 * (1.0 - kb)),
+      static_cast<float>(cs * 2.0 * (1.0 - kr)),
+      static_cast<float>(-cs * 2.0 * kr * (1.0 - kr) / kg),
+      0.0f,
+  };
+}
+
+bool Importer::Usable(const dmabuf_probe::EglCaps& caps, const Mode mode) {
+  if (!caps.egl_import || !caps.gl_image) {
+    return false;
+  }
+  if (mode == Mode::kExternal) {
+    return caps.gl_external && Lists(caps, kNv12);
+  }
+  return Lists(caps, kR8) && Lists(caps, kGr88);
+}
+
+bool Importer::Init(const Mode mode) {
+  mode_ = mode;
   display_ = eglGetCurrentDisplay();
   create_image_ = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
       eglGetProcAddress("eglCreateImageKHR"));
@@ -100,16 +144,54 @@ bool Importer::Init() {
          destroy_image_ != nullptr && image_target_ != nullptr;
 }
 
-GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
+EGLImageKHR Importer::CreateImage(const EGLint fourcc,
+                                  const EGLint width,
+                                  const EGLint height,
+                                  const int fd,
+                                  const EGLint offset,
+                                  const EGLint pitch,
+                                  const EGLint* extra) {
+  std::array<EGLint, 32> attribs{};
+  size_t n = 0;
+  for (const EGLint v :
+       {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_LINUX_DRM_FOURCC_EXT, fourcc,
+        EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, offset,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, pitch}) {
+    attribs[n++] = v;
+  }
+  for (; extra != nullptr && *extra != EGL_NONE && n + 3 < attribs.size();
+       extra += 2) {
+    attribs[n++] = extra[0];
+    attribs[n++] = extra[1];
+  }
+  attribs[n] = EGL_NONE;
+  return create_image_(display_, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr,
+                       attribs.data());
+}
+
+GLuint Importer::BindTexture(const GLenum target, EGLImageKHR image) {
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  glBindTexture(target, tex);
+  glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  image_target_(target, image);
+  glBindTexture(target, 0);
+  return tex;
+}
+
+Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   if (GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12) {
     last_reason_ = "not NV12";
-    return 0;
+    return {};
   }
   const guint n_mem = gst_buffer_n_memory(buffer);
   for (guint i = 0; i < n_mem; ++i) {
     if (!gst_is_dmabuf_memory(gst_buffer_peek_memory(buffer, i))) {
       last_reason_ = "not a dma-buf";
-      return 0;  // system memory: the upload path's case, not a failure
+      return {};  // system memory: the upload path's case, not a failure
     }
   }
 
@@ -134,7 +216,7 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
     gsize skip = 0;
     if (!gst_buffer_find_memory(buffer, plane_offset, 1, &idx, &len, &skip)) {
       ++failures_;
-      return 0;
+      return {};
     }
     GstMemory* mem = gst_buffer_peek_memory(buffer, idx);
     if (p == 0) {
@@ -147,7 +229,7 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   struct stat st {};
   if (fstat(fd[0], &st) != 0) {
     ++failures_;
-    return 0;
+    return {};
   }
   const std::vector<uint64_t> layout = {
       static_cast<uint64_t>(offset[0]), static_cast<uint64_t>(offset[1]),
@@ -177,50 +259,52 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
         e.ino == static_cast<uint64_t>(st.st_ino) && e.layout == layout) {
       e.last_used = ++tick_;
       failures_ = 0;
-      return e.texture;
+      return e.frame;
     }
   }
 
-  const GstVideoColorimetry& color = GST_VIDEO_INFO_COLORIMETRY(&info);
-  const EGLint attribs[] = {
-      EGL_WIDTH,
-      width,
-      EGL_HEIGHT,
-      height,
-      EGL_LINUX_DRM_FOURCC_EXT,
-      kNv12,
-      EGL_DMA_BUF_PLANE0_FD_EXT,
-      fd[0],
-      EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-      offset[0],
-      EGL_DMA_BUF_PLANE0_PITCH_EXT,
-      pitch[0],
-      EGL_DMA_BUF_PLANE1_FD_EXT,
-      fd[1],
-      EGL_DMA_BUF_PLANE1_OFFSET_EXT,
-      offset[1],
-      EGL_DMA_BUF_PLANE1_PITCH_EXT,
-      pitch[1],
-      EGL_YUV_COLOR_SPACE_HINT_EXT,
-      ColorSpaceHint(color),
-      EGL_SAMPLE_RANGE_HINT_EXT,
-      RangeHint(color),
-      EGL_NONE,
-  };
+  Entry e;
   last_reason_ = "eglCreateImage failed";
-  EGLImageKHR image = create_image_(display_, EGL_NO_CONTEXT,
-                                    EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
-  if (image == EGL_NO_IMAGE_KHR) {
+  if (mode_ == Mode::kExternal) {
+    const GstVideoColorimetry& color = GST_VIDEO_INFO_COLORIMETRY(&info);
+    const EGLint extra[] = {
+        EGL_DMA_BUF_PLANE1_FD_EXT,
+        fd[1],
+        EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+        offset[1],
+        EGL_DMA_BUF_PLANE1_PITCH_EXT,
+        pitch[1],
+        EGL_YUV_COLOR_SPACE_HINT_EXT,
+        ColorSpaceHint(color),
+        EGL_SAMPLE_RANGE_HINT_EXT,
+        RangeHint(color),
+        EGL_NONE,
+    };
+    e.images[0] =
+        CreateImage(kNv12, width, height, fd[0], offset[0], pitch[0], extra);
+  } else {
+    e.images[0] =
+        CreateImage(kR8, width, height, fd[0], offset[0], pitch[0], nullptr);
+    if (e.images[0] != EGL_NO_IMAGE_KHR) {
+      // 4:2:0: the UV plane is half the size, rounded up.
+      e.images[1] = CreateImage(kGr88, (width + 1) / 2, (height + 1) / 2, fd[1],
+                                offset[1], pitch[1], nullptr);
+    }
+  }
+  const bool created =
+      e.images[0] != EGL_NO_IMAGE_KHR &&
+      (mode_ == Mode::kExternal || e.images[1] != EGL_NO_IMAGE_KHR);
+  if (!created) {
     if (failures_++ == 0) {
       ihs::log::warn(
           "[VideoPlayer] dma-buf import: eglCreateImage failed "
           "(0x{:x}); uploading instead",
           eglGetError());
     }
-    return 0;
+    Destroy(e);
+    return {};
   }
 
-  Entry e;
   e.dev = static_cast<uint64_t>(st.st_dev);
   e.ino = static_cast<uint64_t>(st.st_ino);
   e.gone = std::make_shared<std::atomic<bool>>(false);
@@ -229,15 +313,12 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
                             new std::shared_ptr<std::atomic<bool>>(e.gone),
                             OnMemoryFreed);
   e.layout = layout;
-  e.image = image;
-  glGenTextures(1, &e.texture);
-  glBindTexture(GL_TEXTURE_EXTERNAL_OES, e.texture);
-  glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  image_target_(GL_TEXTURE_EXTERNAL_OES, image);
-  glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+  if (mode_ == Mode::kExternal) {
+    e.frame.tex[0] = BindTexture(GL_TEXTURE_EXTERNAL_OES, e.images[0]);
+  } else {
+    e.frame.tex[0] = BindTexture(GL_TEXTURE_2D, e.images[0]);
+    e.frame.tex[1] = BindTexture(GL_TEXTURE_2D, e.images[1]);
+  }
   e.last_used = ++tick_;
 
   ++created_;
@@ -264,7 +345,7 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   }
   cache_.push_back(std::move(e));
   failures_ = 0;
-  return cache_.back().texture;
+  return cache_.back().frame;
 }
 
 void Importer::Count(const bool imported) {
@@ -326,13 +407,17 @@ void Importer::Abandon() {
 }
 
 void Importer::Destroy(Entry& e) {
-  if (e.texture != 0) {
-    glDeleteTextures(1, &e.texture);
-    e.texture = 0;
+  for (GLuint& tex : e.frame.tex) {
+    if (tex != 0) {
+      glDeleteTextures(1, &tex);
+      tex = 0;
+    }
   }
-  if (e.image != EGL_NO_IMAGE_KHR) {
-    destroy_image_(display_, e.image);
-    e.image = EGL_NO_IMAGE_KHR;
+  for (EGLImageKHR& image : e.images) {
+    if (image != EGL_NO_IMAGE_KHR) {
+      destroy_image_(display_, image);
+      image = EGL_NO_IMAGE_KHR;
+    }
   }
 }
 

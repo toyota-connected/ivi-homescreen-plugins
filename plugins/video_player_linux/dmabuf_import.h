@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -31,19 +32,44 @@
 
 #include "dmabuf_probe.h"
 
-// Imports an NV12 frame whose planes are dma-bufs as one EGLImage, bound to a
-// GL_TEXTURE_EXTERNAL_OES texture the renderer samples in place: no CPU read,
-// no upload.  The driver converts YUV to RGB, guided by the stream's
-// colorimetry.  Every call needs the texture context current.
+// Imports an NV12 frame whose planes are dma-bufs so the renderer samples it
+// in place: no CPU read, no upload.  Two modes:
+// - external: one EGLImage of the whole frame, bound to a
+//   GL_TEXTURE_EXTERNAL_OES texture; the driver converts YUV to RGB, guided by
+//   the stream's colorimetry.
+// - per-plane: an R8 EGLImage of the Y plane and a GR88 one of the
+//   interleaved UV plane, bound to GL_TEXTURE_2D textures; the renderer
+//   converts, with the matrix YuvToRgb gives.  For a GPU that imports single
+//   planes but not NV12 as a whole.
+// Every call needs the texture context current.
 namespace video_player_linux::dmabuf_import {
+
+enum class Mode { kExternal, kPlanes };
+
+const char* ModeName(Mode mode);
+
+// The YUV to RGB conversion for |color|: rgb = matrix * (yuv - offset), with
+// |matrix| column-major (for glUniformMatrix3fv) and yuv each in [0, 1].
+// An unknown matrix is taken as BT.601, as the external mode's hint does.
+void YuvToRgb(const GstVideoColorimetry& color,
+              std::array<float, 9>& matrix,
+              std::array<float, 3>& offset);
+
+// The textures a frame was imported to: tex[0] the external texture, or the
+// Y plane's with tex[1] the UV plane's.  tex[0] is 0 when not imported.
+struct Frame {
+  std::array<GLuint, 2> tex{};
+};
 
 class Importer {
  public:
-  // Whether |caps| allow importing NV12 for an external texture.
-  static bool Usable(const dmabuf_probe::EglCaps& caps);
+  // Whether |caps| allow importing NV12 in |mode|.
+  static bool Usable(const dmabuf_probe::EglCaps& caps, Mode mode);
 
   // Resolves the entry points.  False if one is missing.
-  bool Init();
+  bool Init(Mode mode);
+
+  [[nodiscard]] Mode mode() const { return mode_; }
 
   // Call once the frame |buffer| was imported for has been drawn.  The buffer
   // stays referenced until the GPU is done reading it: behind an EGL fence,
@@ -51,10 +77,10 @@ class Importer {
   // this waits for the draw (glFinish) and holds nothing.
   void Submitted(GstBuffer* buffer);
 
-  // The external texture holding |buffer|, or 0 when it cannot be imported
-  // (not all dma-buf, not NV12, or the driver refused); the caller then takes
-  // the upload path for this frame.
-  GLuint Import(GstBuffer* buffer, const GstVideoInfo& info);
+  // The textures holding |buffer|; tex[0] is 0 when it cannot be imported
+  // (not all dma-buf, not NV12, or the driver refused), and the caller then
+  // takes the upload path for this frame.
+  Frame Import(GstBuffer* buffer, const GstVideoInfo& info);
 
   // Counts the frame's outcome and logs the totals every 300 frames:
   // imported, or uploaded because the buffer was not a dma-buf / not NV12
@@ -76,8 +102,8 @@ class Importer {
     uint64_t dev{0};
     uint64_t ino{0};
     std::vector<uint64_t> layout;  // offsets, strides, width, height
-    EGLImageKHR image{EGL_NO_IMAGE_KHR};
-    GLuint texture{0};
+    std::array<EGLImageKHR, 2> images{EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR};
+    Frame frame;
     uint64_t last_used{0};
     // Set when the decoder frees the memory the image was made from (any
     // thread); the entry is destroyed on the next import.
@@ -85,6 +111,17 @@ class Importer {
   };
 
   void Destroy(Entry& e);
+  // An EGLImage of one dma-buf region, or EGL_NO_IMAGE_KHR.  |extra| holds
+  // further attribute pairs (plane 1, color hints), EGL_NONE-terminated.
+  EGLImageKHR CreateImage(EGLint fourcc,
+                          EGLint width,
+                          EGLint height,
+                          int fd,
+                          EGLint offset,
+                          EGLint pitch,
+                          const EGLint* extra);
+  // A texture of |target| bound to |image|.
+  GLuint BindTexture(GLenum target, EGLImageKHR image);
   // Waits up to kFenceWaitNs for the held frame's fence, then unrefs it.
   void ReleaseHeld();
 
@@ -97,6 +134,7 @@ class Importer {
   // a stuck GPU, and holding the decoder's buffer longer would stall it.
   static constexpr EGLTimeKHR kFenceWaitNs = 100'000'000;
 
+  Mode mode_{Mode::kExternal};
   EGLDisplay display_{EGL_NO_DISPLAY};
   PFNEGLCREATEIMAGEKHRPROC create_image_{nullptr};
   PFNEGLDESTROYIMAGEKHRPROC destroy_image_{nullptr};
