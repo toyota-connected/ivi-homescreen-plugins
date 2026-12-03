@@ -16,25 +16,119 @@
 
 #include "secure_storage_plugin.h"
 
+#include <filesystem>
+
+#include <glib.h>
+
+#include "plugins/common/glib/main_loop.h"
+
 #include "messages.h"
 
 #include <flutter/plugin_registrar.h>
 
 namespace plugin_secure_storage {
 
+namespace {
+
+// The app's bundle path, from its flutter_assets folder:
+// <bundle>/data/flutter_assets.
+std::string BundlePath(const char* asset_folder) {
+  std::filesystem::path p(asset_folder != nullptr ? asset_folder : "");
+  while (!p.empty() && !p.has_filename()) {
+    p = p.parent_path();  // trailing separators
+  }
+  if (p.filename() == "flutter_assets" &&
+      p.parent_path().filename() == "data") {
+    return p.parent_path().parent_path().string();
+  }
+  return p.string();
+}
+
+// A reply waiting on the GLib main loop.  |result| is released, not owned:
+// a MethodResult destroyed without a reply sends an empty one, which must
+// not reach an engine that is gone.
+struct Reply {
+  std::shared_ptr<std::atomic<bool>> cancelled;
+  flutter::MethodResult<>* result;
+  flutter::EncodableValue value;
+};
+
+}  // namespace
+
 // static
 void SecureStoragePlugin::RegisterWithRegistrar(
     flutter::PluginRegistrar* registrar) {
-  auto plugin = std::make_unique<SecureStoragePlugin>();
+  // Replies go out from the common GLib main loop's thread.
+  plugin_common_glib::MainLoop::GetInstance();
+
+  auto plugin = std::make_unique<SecureStoragePlugin>(
+      BundlePath(registrar->flutter_asset_folder()));
 
   SetUp(registrar->messenger(), plugin.get());
 
   registrar->AddPlugin(std::move(plugin));
 }
 
-SecureStoragePlugin::SecureStoragePlugin() = default;
+SecureStoragePlugin::SecureStoragePlugin(std::string app)
+    : cancelled_(std::make_shared<std::atomic<bool>>(false)),
+      cancellable_(g_cancellable_new()),
+      keyring_(std::move(app), cancellable_),
+      worker_(&SecureStoragePlugin::Work, this) {}
 
-SecureStoragePlugin::~SecureStoragePlugin() = default;
+SecureStoragePlugin::~SecureStoragePlugin() {
+  cancelled_->store(true);
+  g_cancellable_cancel(cancellable_);  // ends a call blocked on D-Bus
+  {
+    std::lock_guard lock(mutex_);
+    stop_ = true;
+  }
+  cv_.notify_one();
+  worker_.join();
+  // Requests that never ran are dropped with their replies, as above.
+  g_object_unref(cancellable_);
+}
+
+void SecureStoragePlugin::Run(std::function<flutter::EncodableValue()> work,
+                              std::unique_ptr<flutter::MethodResult<>> result) {
+  flutter::MethodResult<>* pending = result.release();
+  {
+    std::lock_guard lock(mutex_);
+    queue_.emplace_back([this, work = std::move(work), pending] {
+      auto* reply = new Reply{cancelled_, pending, work()};
+      g_idle_add_full(
+          G_PRIORITY_DEFAULT,
+          [](gpointer data) -> gboolean {
+            auto* r = static_cast<Reply*>(data);
+            if (!r->cancelled->load()) {
+              r->result->Success(r->value);
+              delete r->result;
+            }
+            delete r;
+            return G_SOURCE_REMOVE;
+          },
+          reply, nullptr);
+    });
+  }
+  cv_.notify_one();
+}
+
+// One request at a time, in order: each is a read-modify-write of the one
+// keyring item.
+void SecureStoragePlugin::Work() {
+  for (;;) {
+    std::function<void()> task;
+    {
+      std::unique_lock lock(mutex_);
+      cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+      if (stop_) {
+        return;
+      }
+      task = std::move(queue_.front());
+      queue_.pop_front();
+    }
+    task();
+  }
+}
 
 void SecureStoragePlugin::deleteIt(const char* key) {
   keyring_.deleteItem(key);

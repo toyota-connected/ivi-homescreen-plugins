@@ -21,6 +21,15 @@
 #include <flutter/plugin_registrar.h>
 #include <libsecret/secret.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
 #include "keyring.h"
 #include "messages.h"
 
@@ -31,7 +40,8 @@ class SecureStoragePlugin final : public flutter::Plugin,
  public:
   static void RegisterWithRegistrar(flutter::PluginRegistrar* registrar);
 
-  SecureStoragePlugin();
+  // |app| names the app whose items these are (its bundle path).
+  explicit SecureStoragePlugin(std::string app);
 
   ~SecureStoragePlugin() override;
 
@@ -47,12 +57,29 @@ class SecureStoragePlugin final : public flutter::Plugin,
 
   flutter::EncodableValue containsKey(const char* key) override;
 
+  void Run(std::function<flutter::EncodableValue()> work,
+           std::unique_ptr<flutter::MethodResult<>> result) override;
+
   // Disallow copy and assign.
   SecureStoragePlugin(const SecureStoragePlugin&) = delete;
   SecureStoragePlugin& operator=(const SecureStoragePlugin&) = delete;
 
  private:
-  Keyring keyring_;
+  void Work();
+
+  // Set when the plugin goes (after the engine): replies not yet sent are
+  // dropped, not sent to an engine that is gone.  Shared with the replies
+  // posted to the GLib main loop, which can run after the plugin is freed.
+  std::shared_ptr<std::atomic<bool>> cancelled_;
+  // Cancelled with it, so a call blocked on a hung Secret Service returns.
+  GCancellable* cancellable_;
+  Keyring keyring_;  // used on the worker thread only
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> queue_;
+  bool stop_{false};
+  std::thread worker_;  // last: starts once the members above exist
 };
 
 }  // namespace plugin_secure_storage
