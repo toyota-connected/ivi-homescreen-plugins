@@ -33,6 +33,7 @@ namespace {
 constexpr EGLint kNv12 = 0x3231564e;  // DRM_FORMAT_NV12
 constexpr EGLint kR8 = 0x20203852;    // DRM_FORMAT_R8
 constexpr EGLint kGr88 = 0x38385247;  // DRM_FORMAT_GR88
+constexpr EGLint kYu12 = 0x32315559;  // DRM_FORMAT_YUV420
 
 bool Lists(const dmabuf_probe::EglCaps& caps, const EGLint fourcc) {
   // An empty list: the driver did not say; let the import decide.
@@ -74,7 +75,7 @@ EGLint RangeHint(const GstVideoColorimetry& c) {
 }  // namespace
 
 const char* ModeName(const Mode mode) {
-  return mode == Mode::kExternal ? "external texture" : "per-plane R8/GR88";
+  return mode == Mode::kExternal ? "external texture" : "per-plane";
 }
 
 void YuvToRgb(const GstVideoColorimetry& color,
@@ -115,8 +116,9 @@ bool Importer::Usable(const dmabuf_probe::EglCaps& caps, const Mode mode) {
   return Lists(caps, kR8) && Lists(caps, kGr88);
 }
 
-bool Importer::Init(const Mode mode) {
+bool Importer::Init(const Mode mode, const dmabuf_probe::EglCaps& caps) {
   mode_ = mode;
+  external_yu12_ = Lists(caps, kYu12);
   display_ = eglGetCurrentDisplay();
   create_image_ = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
       eglGetProcAddress("eglCreateImageKHR"));
@@ -183,10 +185,17 @@ GLuint Importer::BindTexture(const GLenum target, EGLImageKHR image) {
 }
 
 Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
-  if (GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12) {
-    last_reason_ = "not NV12";
+  const GstVideoFormat format = GST_VIDEO_INFO_FORMAT(&info);
+  if (format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420) {
+    last_reason_ = "not NV12 or I420";
     return {};
   }
+  const bool i420 = format == GST_VIDEO_FORMAT_I420;
+  if (i420 && mode_ == Mode::kExternal && !external_yu12_) {
+    last_reason_ = "EGL does not list YU12";
+    return {};
+  }
+  const guint n_planes = i420 ? 3 : 2;
   const guint n_mem = gst_buffer_n_memory(buffer);
   for (guint i = 0; i < n_mem; ++i) {
     if (!gst_is_dmabuf_memory(gst_buffer_peek_memory(buffer, i))) {
@@ -201,10 +210,10 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   const auto width = static_cast<EGLint>(GST_VIDEO_INFO_WIDTH(&info));
   const auto height = static_cast<EGLint>(GST_VIDEO_INFO_HEIGHT(&info));
   GstMemory* plane0_mem = nullptr;
-  std::array<int, 2> fd{};
-  std::array<EGLint, 2> offset{};
-  std::array<EGLint, 2> pitch{};
-  for (guint p = 0; p < 2; ++p) {
+  std::array<int, 3> fd{};
+  std::array<EGLint, 3> offset{};
+  std::array<EGLint, 3> pitch{};
+  for (guint p = 0; p < n_planes; ++p) {
     const gsize plane_offset = meta != nullptr
                                    ? meta->offset[p]
                                    : GST_VIDEO_INFO_PLANE_OFFSET(&info, p);
@@ -231,10 +240,13 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
     ++failures_;
     return {};
   }
+  // Width and height first: a change of either clears the cache below.
   const std::vector<uint64_t> layout = {
-      static_cast<uint64_t>(offset[0]), static_cast<uint64_t>(offset[1]),
+      static_cast<uint64_t>(width),     static_cast<uint64_t>(height),
+      static_cast<uint64_t>(format),    static_cast<uint64_t>(offset[0]),
+      static_cast<uint64_t>(offset[1]), static_cast<uint64_t>(offset[2]),
       static_cast<uint64_t>(pitch[0]),  static_cast<uint64_t>(pitch[1]),
-      static_cast<uint64_t>(width),     static_cast<uint64_t>(height)};
+      static_cast<uint64_t>(pitch[2])};
   // Images whose memory the decoder has freed (a new pool, a flush) pin
   // that memory until destroyed.
   for (auto it = cache_.begin(); it != cache_.end();) {
@@ -247,8 +259,8 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   }
   // A new frame size means a new pool: the cached images pin the old one's
   // dma-bufs, so let them go.
-  if (!cache_.empty() && (cache_.front().layout[4] != layout[4] ||
-                          cache_.front().layout[5] != layout[5])) {
+  if (!cache_.empty() && (cache_.front().layout[0] != layout[0] ||
+                          cache_.front().layout[1] != layout[1])) {
     for (auto& e : cache_) {
       Destroy(e);
     }
@@ -265,35 +277,51 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
 
   Entry e;
   last_reason_ = "eglCreateImage failed";
+  // 4:2:0: the chroma planes are half the size, rounded up.
+  const EGLint cw = (width + 1) / 2;
+  const EGLint ch = (height + 1) / 2;
   if (mode_ == Mode::kExternal) {
     const GstVideoColorimetry& color = GST_VIDEO_INFO_COLORIMETRY(&info);
-    const EGLint extra[] = {
-        EGL_DMA_BUF_PLANE1_FD_EXT,
-        fd[1],
-        EGL_DMA_BUF_PLANE1_OFFSET_EXT,
-        offset[1],
-        EGL_DMA_BUF_PLANE1_PITCH_EXT,
-        pitch[1],
-        EGL_YUV_COLOR_SPACE_HINT_EXT,
-        ColorSpaceHint(color),
-        EGL_SAMPLE_RANGE_HINT_EXT,
-        RangeHint(color),
-        EGL_NONE,
-    };
-    e.images[0] =
-        CreateImage(kNv12, width, height, fd[0], offset[0], pitch[0], extra);
+    std::array<EGLint, 19> extra{EGL_DMA_BUF_PLANE1_FD_EXT,
+                                 fd[1],
+                                 EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+                                 offset[1],
+                                 EGL_DMA_BUF_PLANE1_PITCH_EXT,
+                                 pitch[1],
+                                 EGL_YUV_COLOR_SPACE_HINT_EXT,
+                                 ColorSpaceHint(color),
+                                 EGL_SAMPLE_RANGE_HINT_EXT,
+                                 RangeHint(color),
+                                 EGL_NONE,
+                                 EGL_NONE,
+                                 EGL_NONE,
+                                 EGL_NONE,
+                                 EGL_NONE,
+                                 EGL_NONE,
+                                 EGL_NONE,
+                                 EGL_NONE,
+                                 EGL_NONE};
+    if (i420) {
+      const EGLint plane2[] = {EGL_DMA_BUF_PLANE2_FD_EXT,     fd[2],
+                               EGL_DMA_BUF_PLANE2_OFFSET_EXT, offset[2],
+                               EGL_DMA_BUF_PLANE2_PITCH_EXT,  pitch[2]};
+      std::copy(std::begin(plane2), std::end(plane2), extra.begin() + 10);
+    }
+    e.images[0] = CreateImage(i420 ? kYu12 : kNv12, width, height, fd[0],
+                              offset[0], pitch[0], extra.data());
   } else {
     e.images[0] =
         CreateImage(kR8, width, height, fd[0], offset[0], pitch[0], nullptr);
-    if (e.images[0] != EGL_NO_IMAGE_KHR) {
-      // 4:2:0: the UV plane is half the size, rounded up.
-      e.images[1] = CreateImage(kGr88, (width + 1) / 2, (height + 1) / 2, fd[1],
-                                offset[1], pitch[1], nullptr);
+    for (guint p = 1; p < n_planes && e.images[p - 1] != EGL_NO_IMAGE_KHR;
+         ++p) {
+      e.images[p] = CreateImage(i420 ? kR8 : kGr88, cw, ch, fd[p], offset[p],
+                                pitch[p], nullptr);
     }
   }
-  const bool created =
-      e.images[0] != EGL_NO_IMAGE_KHR &&
-      (mode_ == Mode::kExternal || e.images[1] != EGL_NO_IMAGE_KHR);
+  bool created = e.images[0] != EGL_NO_IMAGE_KHR;
+  for (guint p = 1; mode_ == Mode::kPlanes && p < n_planes; ++p) {
+    created = created && e.images[p] != EGL_NO_IMAGE_KHR;
+  }
   if (!created) {
     if (failures_++ == 0) {
       ihs::log::warn(
@@ -316,8 +344,9 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   if (mode_ == Mode::kExternal) {
     e.frame.tex[0] = BindTexture(GL_TEXTURE_EXTERNAL_OES, e.images[0]);
   } else {
-    e.frame.tex[0] = BindTexture(GL_TEXTURE_2D, e.images[0]);
-    e.frame.tex[1] = BindTexture(GL_TEXTURE_2D, e.images[1]);
+    for (guint p = 0; p < n_planes; ++p) {
+      e.frame.tex[p] = BindTexture(GL_TEXTURE_2D, e.images[p]);
+    }
   }
   e.last_used = ++tick_;
 

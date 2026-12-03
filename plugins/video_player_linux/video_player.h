@@ -162,6 +162,11 @@ class VideoPlayer {
   // Imports dma-buf frames in place of the upload (GL path); null when the
   // context cannot, or VIDEO_PLAYER_DMABUF=0.  Used under the texture context.
   std::unique_ptr<dmabuf_import::Importer> dmabuf_import_;
+  // Set when OnSinkCaps routes I420 straight to the sink (GL path): frames
+  // then arrive as I420, not the NV12 info_ describes.
+  std::atomic<bool> sink_i420_{false};
+  // The upload path's interleaved UV plane for an I420 frame.
+  std::vector<uint8_t> uv_scratch_;
   // Set after dmabuf_caps_ is filled (GL setup, platform thread); read by the
   // streaming thread's probe before it reads dmabuf_caps_.
   std::atomic<bool> dmabuf_caps_ready_{false};

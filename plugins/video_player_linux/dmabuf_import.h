@@ -55,10 +55,11 @@ void YuvToRgb(const GstVideoColorimetry& color,
               std::array<float, 9>& matrix,
               std::array<float, 3>& offset);
 
-// The textures a frame was imported to: tex[0] the external texture, or the
-// Y plane's with tex[1] the UV plane's.  tex[0] is 0 when not imported.
+// The textures a frame was imported to.  tex[0] is the external texture, or
+// the Y plane's; per-plane, tex[1] holds the UV plane (NV12) or the U plane
+// with tex[2] the V plane (I420).  tex[0] is 0 when not imported.
 struct Frame {
-  std::array<GLuint, 2> tex{};
+  std::array<GLuint, 3> tex{};
 };
 
 class Importer {
@@ -67,7 +68,7 @@ class Importer {
   static bool Usable(const dmabuf_probe::EglCaps& caps, Mode mode);
 
   // Resolves the entry points.  False if one is missing.
-  bool Init(Mode mode);
+  bool Init(Mode mode, const dmabuf_probe::EglCaps& caps);
 
   [[nodiscard]] Mode mode() const { return mode_; }
 
@@ -77,9 +78,9 @@ class Importer {
   // this waits for the draw (glFinish) and holds nothing.
   void Submitted(GstBuffer* buffer);
 
-  // The textures holding |buffer|; tex[0] is 0 when it cannot be imported
-  // (not all dma-buf, not NV12, or the driver refused), and the caller then
-  // takes the upload path for this frame.
+  // The textures holding |buffer|, an NV12 or I420 frame; tex[0] is 0 when
+  // it cannot be imported (not all dma-buf, another format, or the driver
+  // refused), and the caller then takes the upload path for this frame.
   Frame Import(GstBuffer* buffer, const GstVideoInfo& info);
 
   // Counts the frame's outcome and logs the totals every 300 frames:
@@ -101,8 +102,9 @@ class Importer {
   struct Entry {
     uint64_t dev{0};
     uint64_t ino{0};
-    std::vector<uint64_t> layout;  // offsets, strides, width, height
-    std::array<EGLImageKHR, 2> images{EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR};
+    std::vector<uint64_t> layout;  // size, format, offsets, strides
+    std::array<EGLImageKHR, 3> images{EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR,
+                                      EGL_NO_IMAGE_KHR};
     Frame frame;
     uint64_t last_used{0};
     // Set when the decoder frees the memory the image was made from (any
@@ -135,6 +137,8 @@ class Importer {
   static constexpr EGLTimeKHR kFenceWaitNs = 100'000'000;
 
   Mode mode_{Mode::kExternal};
+  // Whether EGL lists YU12, for an I420 frame as one external image.
+  bool external_yu12_{false};
   EGLDisplay display_{EGL_NO_DISPLAY};
   PFNEGLCREATEIMAGEKHRPROC create_image_{nullptr};
   PFNEGLDESTROYIMAGEKHRPROC destroy_image_{nullptr};

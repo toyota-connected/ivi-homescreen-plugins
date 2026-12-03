@@ -210,6 +210,23 @@ static const GLchar* kFragmentSourcePlanes = R"glsl(#version 100
   }
 )glsl";
 
+// As kFragmentSourcePlanes for I420: Y, U and V each an R8 texture.
+static const GLchar* kFragmentSourcePlanes3 = R"glsl(#version 100
+  precision mediump float;
+  varying vec2 Texcoord;
+  uniform sampler2D textureY;
+  uniform sampler2D textureU;
+  uniform sampler2D textureV;
+  uniform mat3 yuvToRgb;
+  uniform vec3 yuvOffset;
+  void main() {
+    vec2 coord = vec2(Texcoord.x, 1.0 - Texcoord.y);
+    vec3 yuv = vec3(texture2D(textureY, coord).r, texture2D(textureU, coord).r,
+                    texture2D(textureV, coord).r) - yuvOffset;
+    gl_FragColor = vec4(clamp(yuvToRgb * yuv, 0.0, 1.0), 1.0);
+  }
+)glsl";
+
 class Shader {
  public:
   GLuint textureId{};
@@ -402,6 +419,9 @@ class Shader {
     }
     if (planes_program_ != 0) {
       glDeleteProgram(planes_program_);
+    }
+    if (planes3_program_ != 0) {
+      glDeleteProgram(planes3_program_);
     }
     if (double_buffer) {
       glDeleteTextures(1, &backTextureId);
@@ -628,6 +648,43 @@ class Shader {
     return true;
   }
 
+  // As draw_planes for I420: Y, U and V in three R8 textures.
+  bool draw_planes3(GLuint tex_y,
+                    GLuint tex_u,
+                    GLuint tex_v,
+                    const GLfloat* matrix,
+                    const GLfloat* offset) {
+    if (planes3_program_ == 0) {
+      if (planes3_failed_) {
+        return false;
+      }
+      planes3_program_ = load_shaders(kVertexSource100, kFragmentSourcePlanes3);
+      if (planes3_program_ == 0) {
+        planes3_failed_ = true;
+        return false;
+      }
+    }
+    const GLuint prog = planes3_program_;
+    glBindFramebuffer(GL_FRAMEBUFFER, render_target());
+    glUseProgram(prog);
+    const GLuint tex[] = {tex_y, tex_u, tex_v};
+    const char* names[] = {"textureY", "textureU", "textureV"};
+    for (GLint i = 0; i < 3; ++i) {
+      glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
+      glBindTexture(GL_TEXTURE_2D, tex[i]);
+      glUniform1i(glGetUniformLocation(prog, names[i]), i);
+    }
+    glUniformMatrix3fv(glGetUniformLocation(prog, "yuvToRgb"), 1, GL_FALSE,
+                       matrix);
+    glUniform3fv(glGetUniformLocation(prog, "yuvOffset"), 1, offset);
+    draw_with(prog);
+    for (GLint i = 2; i >= 0; --i) {
+      glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
+      glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    return true;
+  }
+
   void load_rgb_pixels(gpointer data) const {
     IHS_DEBUG("[VideoPlayer] load_rgb_pixels");
     glActiveTexture(GL_TEXTURE0);
@@ -813,6 +870,8 @@ class Shader {
   GLint planes_matrix_{-1};
   GLint planes_offset_{-1};
   bool planes_failed_{false};
+  GLuint planes3_program_{0};
+  bool planes3_failed_{false};
   bool use_pbo_{false};
   Gles3 gl3_{};
   GLuint vertex_arr_id_{};

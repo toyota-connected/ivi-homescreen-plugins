@@ -49,7 +49,9 @@ static std::mutex g_texture_context_mutex;
 typedef enum {
   GST_PLAY_FLAG_AUDIO = 1 << 0,
   GST_PLAY_FLAG_VIDEO = 1 << 1,
-  GST_PLAY_FLAG_TEXT = 1 << 2
+  GST_PLAY_FLAG_TEXT = 1 << 2,
+  GST_PLAY_FLAG_NATIVE_VIDEO = 1 << 6,
+  GST_PLAY_FLAG_SOFT_COLORBALANCE = 1 << 10
 } GstPlayFlags;
 
 // Audio-only synthetic player IDs start at 0x7F000000 to avoid colliding
@@ -164,7 +166,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
             continue;
           }
           auto importer = std::make_unique<dmabuf_import::Importer>();
-          if (importer->Init(mode)) {
+          if (importer->Init(mode, dmabuf_caps_)) {
             dmabuf_import_ = std::move(importer);
           }
         }
@@ -264,6 +266,12 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
   // to instantiate autovideosink either.
   flags |= GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDIO;
   flags &= ~GST_PLAY_FLAG_TEXT;
+  // The video sink bin converts itself (v4l2convert, videoconvert), and it
+  // can take some formats in place (see OnSinkCaps).  playsink's own
+  // converter in front of it would convert those on the CPU first; soft
+  // colorbalance would insert it again.
+  flags |= GST_PLAY_FLAG_NATIVE_VIDEO;
+  flags &= ~GST_PLAY_FLAG_SOFT_COLORBALANCE;
   g_object_set(playbin_, "flags", flags, nullptr);
 
   // Audio-only: install a bare fakesink as video-sink so playbin never
@@ -1203,6 +1211,32 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
   }
   const bool already_nv12 = obj->IsFrameFormat(caps);
 
+  // I420 on the GL path goes straight to the sink, converted by no one: the
+  // GL setup imports it (YU12, or three R8 planes) or, failing that, the
+  // upload path interleaves it on the CPU.  A V4L2 decoder keeps the format
+  // its driver picked when the stream was set whenever downstream accepts
+  // it, and playbin always lets it (it adds the decoder's own formats to the
+  // sink's answer), so a Pi 4's YU12 cannot be steered to NV12; this spares
+  // converting every frame in the ISP.
+  const bool i420 =
+      format != nullptr && (std::string_view(format) == "I420" ||
+                            std::string_view(format).substr(0, 4) == "YU12");
+  if (i420 && !obj->vk_ring_) {
+    GstPad* sink_pad = gst_element_get_static_pad(obj->sink_, "sink");
+    if (GstPad* peer = gst_pad_get_peer(sink_pad)) {
+      gst_pad_unlink(peer, sink_pad);
+      gst_object_unref(peer);
+    }
+    if (gst_ghost_pad_set_target(GST_GHOST_PAD(pad), sink_pad)) {
+      obj->sink_i420_.store(true, std::memory_order_release);
+      ihs::log::info("[VideoPlayer] v4l2convert bypassed (I420 to the sink)");
+    } else {
+      ihs::log::error("[VideoPlayer] Failed to bypass v4l2convert");
+    }
+    gst_object_unref(sink_pad);
+    return GST_PAD_PROBE_REMOVE;
+  }
+
   // Negotiation ran against v4l2convert's sink, so the caps may only suit
   // it (dma-buf).  Bypass only to a videoconvert that accepts them too.
   GstPad* hw_sink = gst_element_get_static_pad(obj->hw_convert_, "sink");
@@ -1291,6 +1325,17 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
   if (!obj->shader_) {
     return;
   }
+  // The frame as it arrives: info_ (NV12), or I420 when OnSinkCaps routed
+  // it straight to the sink.
+  GstVideoInfo info = obj->info_;
+  if (obj->sink_i420_.load(std::memory_order_acquire)) {
+    const GstVideoColorimetry color = GST_VIDEO_INFO_COLORIMETRY(&info);
+    gst_video_info_set_format(&info, GST_VIDEO_FORMAT_I420,
+                              GST_VIDEO_INFO_WIDTH(&obj->info_),
+                              GST_VIDEO_INFO_HEIGHT(&obj->info_));
+    GST_VIDEO_INFO_COLORIMETRY(&info) = color;
+  }
+  const bool i420 = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_I420;
   // Zero copy where the context allows it: sample the decoder's dma-buf in
   // place.  A frame that cannot be imported takes the upload path below.
   if (obj->dmabuf_import_) {
@@ -1302,7 +1347,7 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
       }
       obj->shader_->bind_vertex_array();
       const dmabuf_import::Frame frame =
-          obj->dmabuf_import_->Import(buffer, obj->info_);
+          obj->dmabuf_import_->Import(buffer, info);
       const GLuint tex = frame.tex[0];
       bool ok = false;
       if (tex != 0) {
@@ -1311,10 +1356,13 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
         } else {
           std::array<float, 9> matrix{};
           std::array<float, 3> offset{};
-          dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&obj->info_),
-                                  matrix, offset);
-          ok = obj->shader_->draw_planes(tex, frame.tex[1], matrix.data(),
-                                         offset.data());
+          dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&info), matrix,
+                                  offset);
+          ok = i420
+                   ? obj->shader_->draw_planes3(tex, frame.tex[1], frame.tex[2],
+                                                matrix.data(), offset.data())
+                   : obj->shader_->draw_planes(tex, frame.tex[1], matrix.data(),
+                                               offset.data());
         }
       }
       if (ok) {
@@ -1344,7 +1392,35 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
     }
   }
   GstVideoFrame frame;
-  if (gst_video_frame_map(&frame, &obj->info_, buffer, GST_MAP_READ)) {
+  if (gst_video_frame_map(&frame, &info, buffer, GST_MAP_READ)) {
+    // An I420 frame that was not imported: interleave U and V into the NV12
+    // the upload path takes, on the CPU.
+    const guint8* uv = nullptr;
+    GLsizei uv_stride = 0;
+    if (i420) {
+      const auto cw =
+          static_cast<size_t>(GST_VIDEO_FRAME_COMP_WIDTH(&frame, 1));
+      const auto ch =
+          static_cast<size_t>(GST_VIDEO_FRAME_COMP_HEIGHT(&frame, 1));
+      obj->uv_scratch_.resize(cw * ch * 2);
+      const auto* u =
+          static_cast<const guint8*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
+      const auto* v =
+          static_cast<const guint8*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 2));
+      const auto us =
+          static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1));
+      const auto vs =
+          static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 2));
+      for (size_t y = 0; y < ch; ++y) {
+        guint8* out = obj->uv_scratch_.data() + y * cw * 2;
+        for (size_t x = 0; x < cw; ++x) {
+          out[2 * x] = u[y * us + x];
+          out[2 * x + 1] = v[y * vs + x];
+        }
+      }
+      uv = obj->uv_scratch_.data();
+      uv_stride = static_cast<GLsizei>(cw * 2);
+    }
     {
       std::lock_guard ctx_lock(g_texture_context_mutex);
       if (!obj->m_registrar->texture_registrar()->TextureMakeCurrent()) {
@@ -1354,8 +1430,12 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
       }
       obj->shader_->bind_vertex_array();
 
-      if (const guint n_planes = GST_VIDEO_INFO_N_PLANES(&obj->info_);
-          n_planes == 2) {
+      if (i420) {
+        obj->shader_->load_pixels(
+            GST_VIDEO_FRAME_PLANE_DATA(&frame, 0), const_cast<guint8*>(uv), 1,
+            GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0), 2, uv_stride);
+      } else if (const guint n_planes = GST_VIDEO_INFO_N_PLANES(&info);
+                 n_planes == 2) {
         // Assume NV12
         obj->shader_->load_pixels(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0),
                                   GST_VIDEO_FRAME_PLANE_DATA(&frame, 1),
