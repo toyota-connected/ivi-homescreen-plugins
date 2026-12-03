@@ -31,6 +31,7 @@
 // call does not compile.
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <glib.h>
 
 #include <plugins/common/common.h>
@@ -173,6 +174,19 @@ static const GLchar* kFragmentSource100 = R"glsl(#version 100
     g = clamp(y - 0.337633 * u - 0.698001 * v, 0.0, 1.0);
     b = clamp(y + 1.732446 * u, 0.0, 1.0);
     gl_FragColor = vec4(r, g, b, 1.0);
+  }
+)glsl";
+
+// An imported dma-buf, sampled as an external texture: the driver converts
+// YUV to RGB.  GLSL ES 1.00, which both GLES 2 and 3 contexts accept.
+static const GLchar* kFragmentSourceExternal = R"glsl(#version 100
+  #extension GL_OES_EGL_image_external : require
+  precision mediump float;
+  varying vec2 Texcoord;
+  uniform samplerExternalOES textureExt;
+  void main() {
+    vec2 coord = vec2(Texcoord.x, 1.0 - Texcoord.y);
+    gl_FragColor = vec4(texture2D(textureExt, coord).rgb, 1.0);
   }
 )glsl";
 
@@ -363,6 +377,9 @@ class Shader {
     glDeleteBuffers(1, &coord_buffer_);
     glDeleteBuffers(1, &vertex_buffer_);
     glDeleteProgram(program);
+    if (external_program_ != 0) {
+      glDeleteProgram(external_program_);
+    }
     if (double_buffer) {
       glDeleteTextures(1, &backTextureId);
       glDeleteFramebuffers(1, &backFramebuffer);
@@ -494,12 +511,16 @@ class Shader {
     return shaderProgram;
   }
 
-  void draw_core() const {
+  void draw_core() const { draw_with(program); }
+
+  // Draws the full-screen quad with |prog|, which reads position from slot 0
+  // and texcoord from slot 1.
+  void draw_with(GLuint prog) const {
     IHS_TRACE("[VideoPlayer] draw_core");
     glViewport(0, 0, width, height);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glUseProgram(program);
+    glUseProgram(prog);
 
     glEnableVertexAttribArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_);
@@ -517,6 +538,32 @@ class Shader {
     // glFlush submits commands without blocking — glFinish would stall the
     // CPU until the GPU is done, destroying any pipeline overlap.
     glFlush();
+  }
+
+  // Draws external texture |tex| (an imported dma-buf) into the render
+  // target.  False if the external program cannot be built; the caller then
+  // stops importing.
+  bool draw_external(GLuint tex) {
+    if (external_program_ == 0) {
+      if (external_failed_) {
+        return false;
+      }
+      external_program_ =
+          load_shaders(kVertexSource100, kFragmentSourceExternal);
+      if (external_program_ == 0) {
+        external_failed_ = true;
+        return false;
+      }
+      external_sampler_ = glGetUniformLocation(external_program_, "textureExt");
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, render_target());
+    glUseProgram(external_program_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
+    glUniform1i(external_sampler_, 0);
+    draw_with(external_program_);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    return true;
   }
 
   void load_rgb_pixels(gpointer data) const {
@@ -695,6 +742,9 @@ class Shader {
   }
 
   bool gles3_{false};
+  GLuint external_program_{0};
+  GLint external_sampler_{-1};
+  bool external_failed_{false};
   bool use_pbo_{false};
   Gles3 gl3_{};
   GLuint vertex_arr_id_{};
