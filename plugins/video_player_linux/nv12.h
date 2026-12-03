@@ -190,6 +190,26 @@ static const GLchar* kFragmentSourceExternal = R"glsl(#version 100
   }
 )glsl";
 
+// An imported dma-buf as separate planes: Y an R8 texture, the interleaved
+// UV plane a GR88 one (U in red, V in green).  The conversion comes in as a
+// uniform, chosen from the stream's colorimetry.  mediump is ample for 8-bit
+// planes and cheaper on some GPUs.  GLSL ES 1.00, which both GLES 2 and 3
+// contexts accept.
+static const GLchar* kFragmentSourcePlanes = R"glsl(#version 100
+  precision mediump float;
+  varying vec2 Texcoord;
+  uniform sampler2D textureY;
+  uniform sampler2D textureUV;
+  uniform mat3 yuvToRgb;
+  uniform vec3 yuvOffset;
+  void main() {
+    vec2 coord = vec2(Texcoord.x, 1.0 - Texcoord.y);
+    vec3 yuv = vec3(texture2D(textureY, coord).r,
+                    texture2D(textureUV, coord).rg) - yuvOffset;
+    gl_FragColor = vec4(clamp(yuvToRgb * yuv, 0.0, 1.0), 1.0);
+  }
+)glsl";
+
 class Shader {
  public:
   GLuint textureId{};
@@ -380,6 +400,9 @@ class Shader {
     if (external_program_ != 0) {
       glDeleteProgram(external_program_);
     }
+    if (planes_program_ != 0) {
+      glDeleteProgram(planes_program_);
+    }
     if (double_buffer) {
       glDeleteTextures(1, &backTextureId);
       glDeleteFramebuffers(1, &backFramebuffer);
@@ -567,6 +590,44 @@ class Shader {
     return true;
   }
 
+  // Draws an imported frame's Y (R8) and UV (GR88) textures into the render
+  // target, converting with |matrix| (column-major) and |offset|.  False if
+  // the program cannot be built; the caller then stops importing.
+  bool draw_planes(GLuint tex_y,
+                   GLuint tex_uv,
+                   const GLfloat* matrix,
+                   const GLfloat* offset) {
+    if (planes_program_ == 0) {
+      if (planes_failed_) {
+        return false;
+      }
+      planes_program_ = load_shaders(kVertexSource100, kFragmentSourcePlanes);
+      if (planes_program_ == 0) {
+        planes_failed_ = true;
+        return false;
+      }
+      planes_y_ = glGetUniformLocation(planes_program_, "textureY");
+      planes_uv_ = glGetUniformLocation(planes_program_, "textureUV");
+      planes_matrix_ = glGetUniformLocation(planes_program_, "yuvToRgb");
+      planes_offset_ = glGetUniformLocation(planes_program_, "yuvOffset");
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, render_target());
+    glUseProgram(planes_program_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex_y);
+    glUniform1i(planes_y_, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex_uv);
+    glUniform1i(planes_uv_, 1);
+    glUniformMatrix3fv(planes_matrix_, 1, GL_FALSE, matrix);
+    glUniform3fv(planes_offset_, 1, offset);
+    draw_with(planes_program_);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return true;
+  }
+
   void load_rgb_pixels(gpointer data) const {
     IHS_DEBUG("[VideoPlayer] load_rgb_pixels");
     glActiveTexture(GL_TEXTURE0);
@@ -746,6 +807,12 @@ class Shader {
   GLuint external_program_{0};
   GLint external_sampler_{-1};
   bool external_failed_{false};
+  GLuint planes_program_{0};
+  GLint planes_y_{-1};
+  GLint planes_uv_{-1};
+  GLint planes_matrix_{-1};
+  GLint planes_offset_{-1};
+  bool planes_failed_{false};
   bool use_pbo_{false};
   Gles3 gl3_{};
   GLuint vertex_arr_id_{};
