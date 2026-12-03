@@ -16,10 +16,7 @@
 
 #pragma once
 
-#include <memory>
-
 #include <libsecret/secret.h>
-#include <cstring>
 
 #include "rapidjson/rapidjson.h"
 
@@ -46,8 +43,12 @@ class Keyring {
   }
 
   bool addItem(const char* key, const char* value) {
-    rapidjson::Document root = readFromKeyring();
-    if (root.IsObject() && root.HasMember(key) && root[key].IsString()) {
+    bool ok = false;
+    rapidjson::Document root = readFromKeyring(&ok);
+    if (!ok) {
+      return false;  // storing would replace every item with this one
+    }
+    if (root.HasMember(key) && root[key].IsString()) {
       root.RemoveMember(key);
     }
     rapidjson::Value k(key, root.GetAllocator());
@@ -65,7 +66,11 @@ class Keyring {
   }
 
   void deleteItem(const char* key) {
-    rapidjson::Document root = readFromKeyring();
+    bool ok = false;
+    rapidjson::Document root = readFromKeyring(&ok);
+    if (!ok) {
+      return;  // storing would erase every item
+    }
     if (root.HasMember(key)) {
       root.RemoveMember(key);
     }
@@ -79,48 +84,66 @@ class Keyring {
   }
 
   bool storeToKeyring(rapidjson::Document& d) {
-    std::unique_ptr<GError> err = nullptr;
-    GError* errPtr = err.get();
+    GError* err = nullptr;
 
     rapidjson::StringBuffer buffer;
     buffer.Clear();
     rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
     d.Accept(writer);
 
-    auto res = (bool)secret_password_storev_sync(
-        &schema_, attributes_.getGHashTable(), nullptr, label_.c_str(),
-        buffer.GetString(), nullptr, &errPtr);
-
-    auto result = static_cast<bool>(res);
+    const bool result =
+        secret_password_storev_sync(&schema_, attributes_.getGHashTable(),
+                                    nullptr, label_.c_str(), buffer.GetString(),
+                                    nullptr, &err) != FALSE;
 
     if (err) {
-      throw std::runtime_error(err->message);
+      ihs::log::error("[Keyring] storeToKeyring failed: {}", err->message);
+      g_clear_error(&err);
     }
 
     return result;
   }
 
-  rapidjson::Document readFromKeyring() {
+  // The stored items, always as an object.  |ok|, when given, is false when
+  // the keyring could not be read: the object is then empty but the keyring
+  // is not, and must not be stored over.
+  rapidjson::Document readFromKeyring(bool* ok = nullptr) {
     rapidjson::Document d;
-    std::unique_ptr<GError> err = nullptr;
-    GError* errPtr = err.get();
-
-    const gchar* result = secret_password_lookupv_sync(
-        &schema_, attributes_.getGHashTable(), nullptr, &errPtr);
-
-    if (err) {
-      throw std::runtime_error(err->message);
+    GError* err = nullptr;
+    if (ok != nullptr) {
+      *ok = false;
     }
 
-    if (result != nullptr && strcmp(result, "") != 0 &&
-        !d.Parse(result).HasParseError()) {
-      if (strcmp(result, "null") == 0) {
-        const char* json = "{}";
-        d.Parse(json);
-      }
+    gchar* result = secret_password_lookupv_sync(
+        &schema_, attributes_.getGHashTable(), nullptr, &err);
+
+    if (err) {
+      // The keyring is locked, or no Secret Service answered.  Report an
+      // empty object without storing it: that would overwrite what the
+      // keyring holds.
+      ihs::log::error("[Keyring] readFromKeyring failed: {}", err->message);
+      g_clear_error(&err);
+      secret_password_free(result);
+      d.SetObject();
       return d;
     }
 
+    if (ok != nullptr) {
+      *ok = true;
+    }
+    // Parse copies the string, so the secret can be wiped and freed now.
+    const bool parsed = result != nullptr && result[0] != '\0' &&
+                        !d.Parse(result).HasParseError();
+    secret_password_free(result);
+    if (parsed && d.IsNull()) {
+      d.SetObject();  // "null": stored on first use by earlier versions
+    }
+    if (parsed && d.IsObject()) {
+      return d;
+    }
+
+    // No entry yet, or one that is not a JSON object: start an empty one.
+    d.SetObject();
     this->storeToKeyring(d);
     return d;
   }
