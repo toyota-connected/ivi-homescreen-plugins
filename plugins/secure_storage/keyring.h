@@ -17,7 +17,6 @@
 #pragma once
 
 #include <libsecret/secret.h>
-#include <cstring>
 
 #include "rapidjson/rapidjson.h"
 
@@ -84,11 +83,10 @@ class Keyring {
     rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
     d.Accept(writer);
 
-    auto res = (bool)secret_password_storev_sync(
-        &schema_, attributes_.getGHashTable(), nullptr, label_.c_str(),
-        buffer.GetString(), nullptr, &err);
-
-    auto result = static_cast<bool>(res);
+    const bool result =
+        secret_password_storev_sync(&schema_, attributes_.getGHashTable(),
+                                    nullptr, label_.c_str(), buffer.GetString(),
+                                    nullptr, &err) != FALSE;
 
     if (err) {
       ihs::log::error("[Keyring] storeToKeyring failed: {}", err->message);
@@ -102,23 +100,33 @@ class Keyring {
     rapidjson::Document d;
     GError* err = nullptr;
 
-    const gchar* result = secret_password_lookupv_sync(
+    gchar* result = secret_password_lookupv_sync(
         &schema_, attributes_.getGHashTable(), nullptr, &err);
 
     if (err) {
+      // The keyring is locked, or no Secret Service answered.  Report an
+      // empty object without storing it: that would overwrite what the
+      // keyring holds.  Callers treat the empty object as no items.
       ihs::log::error("[Keyring] readFromKeyring failed: {}", err->message);
       g_clear_error(&err);
+      secret_password_free(result);
+      d.SetObject();
+      return d;
     }
 
-    if (result != nullptr && strcmp(result, "") != 0 &&
-        !d.Parse(result).HasParseError()) {
-      if (strcmp(result, "null") == 0) {
-        const char* json = "{}";
-        d.Parse(json);
+    // Parse copies the string, so the secret can be wiped and freed now.
+    const bool parsed = result != nullptr && result[0] != '\0' &&
+                        !d.Parse(result).HasParseError();
+    secret_password_free(result);
+    if (parsed) {
+      if (d.IsNull()) {
+        d.SetObject();  // "null": stored on first use by earlier versions
       }
       return d;
     }
 
+    // No entry yet, or an unparsable one: start an empty object.
+    d.SetObject();
     this->storeToKeyring(d);
     return d;
   }
