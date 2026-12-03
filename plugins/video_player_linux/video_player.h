@@ -30,6 +30,7 @@
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/plugin_registrar_homescreen.h>
 
+#include "dmabuf_probe.h"
 #include "nv12.h"
 
 #include <gst/gst.h>
@@ -156,6 +157,11 @@ class VideoPlayer {
   bool vk_stopped_{false};
   // The raw format the sink bin delivers: RGBA for the Vulkan path, NV12 for
   // the GL shader.
+  dmabuf_probe::EglCaps dmabuf_caps_;
+  // Set after dmabuf_caps_ is filled (GL setup, platform thread); read by the
+  // streaming thread's probe before it reads dmabuf_caps_.
+  std::atomic<bool> dmabuf_caps_ready_{false};
+
   const char* FrameFormat() const { return vk_ring_ ? "RGBA" : "NV12"; }
   // True when |caps| carry the frame format, as system memory or dma-buf.
   bool IsFrameFormat(const GstCaps* caps) const;
@@ -286,6 +292,12 @@ class VideoPlayer {
    * @relation
    * flutter
    */
+  // Logs whether the decoder's first frame could be imported as a dma-buf
+  // (GL path; see dmabuf_probe.h).  Removes itself once it has reported.
+  static GstPadProbeReturn OnFirstBuffer(GstPad* pad,
+                                         GstPadProbeInfo* info,
+                                         gpointer user_data);
+
   static GstPadProbeReturn OnSinkCaps(GstPad* pad,
                                       GstPadProbeInfo* info,
                                       gpointer user_data);
