@@ -32,6 +32,8 @@ namespace {
 // inside TextureBeginWork/EndWork, and shutdown waits at most 500 ms for open
 // work, so stay well below that.
 constexpr uint64_t kUploadTimeoutNs = 200'000'000;
+// How long teardown waits for an upload that timed out.
+constexpr uint64_t kTeardownWaitNs = 1'000'000'000;
 
 }  // namespace
 
@@ -64,6 +66,7 @@ struct VkFrameRing::Fn {
   PFN_vkDestroyFence DestroyFence;
   PFN_vkResetFences ResetFences;
   PFN_vkWaitForFences WaitForFences;
+  PFN_vkGetFenceStatus GetFenceStatus;
   PFN_vkQueueSubmit QueueSubmit;
 };
 
@@ -143,6 +146,7 @@ bool VkFrameRing::Init() {
   IHS_VP_DEVICE_FN(DestroyFence);
   IHS_VP_DEVICE_FN(ResetFences);
   IHS_VP_DEVICE_FN(WaitForFences);
+  IHS_VP_DEVICE_FN(GetFenceStatus);
   IHS_VP_DEVICE_FN(QueueSubmit);
 #undef IHS_VP_DEVICE_FN
   if (!ok) {
@@ -307,10 +311,18 @@ VkFrameRing::~VkFrameRing() {
   if (device_ == VK_NULL_HANDLE) {
     return;
   }
+  // The engine released every frame before the texture's unregistration
+  // completed, which is what destroys this ring.  An upload whose wait timed
+  // out may still be running: give it a bounded wait, and if it has not
+  // finished, leave its objects (and the pool its command buffer came from)
+  // allocated rather than free memory the GPU may still write.
+  bool leaked = false;
   for (auto& slot : slots_) {
-    // Any upload was waited on before Upload returned, so no submit is
-    // pending; the engine released every frame before the texture's
-    // unregistration completed, which is what destroys this ring.
+    if (slot.in_flight && f.WaitForFences(device_, 1, &slot.fence, VK_TRUE,
+                                          kTeardownWaitNs) != VK_SUCCESS) {
+      leaked = true;
+      continue;
+    }
     if (slot.fence != VK_NULL_HANDLE) {
       f.DestroyFence(device_, slot.fence, nullptr);
     }
@@ -327,6 +339,12 @@ VkFrameRing::~VkFrameRing() {
       f.FreeMemory(device_, slot.image_memory, nullptr);
     }
   }
+  if (leaked) {
+    ihs::log::error(
+        "[VideoPlayer] Vulkan upload still running at teardown; its buffers "
+        "are left allocated");
+    return;
+  }
   if (pool_ != VK_NULL_HANDLE) {
     f.DestroyCommandPool(device_, pool_, nullptr);  // frees the buffers
   }
@@ -341,13 +359,23 @@ bool VkFrameRing::Upload(const uint8_t* rgba, const size_t stride) {
   {
     std::scoped_lock lock(mutex_);
     for (int i = 0; i < static_cast<int>(kSlots); ++i) {
-      if (i != current_ && slots_[i].engine_refs == 0) {
-        index = i;
-        break;
+      Slot& candidate = slots_[static_cast<size_t>(i)];
+      if (i == current_ || candidate.engine_refs != 0) {
+        continue;
       }
+      // An upload that timed out is reusable once its fence has signaled;
+      // until then its staging buffer and command buffer are the GPU's.
+      if (candidate.in_flight) {
+        if (fn_->GetFenceStatus(device_, candidate.fence) != VK_SUCCESS) {
+          continue;
+        }
+        candidate.in_flight = false;
+      }
+      index = i;
+      break;
     }
     if (index < 0) {
-      return false;  // the engine holds every other image: drop this frame
+      return false;  // every other image is held or still uploading: drop it
     }
   }
   Slot& slot = slots_[static_cast<size_t>(index)];
@@ -425,13 +453,21 @@ bool VkFrameRing::RecordAndSubmit(Slot& slot) {
     ihs::log::error("[VideoPlayer] vkQueueSubmit failed");
     return false;
   }
+  {
+    std::scoped_lock lock(mutex_);
+    slot.in_flight = true;
+  }
   // The engine samples with no further synchronization, so the copy must be
   // complete before the frame is marked available.
   if (f.WaitForFences(device_, 1, &slot.fence, VK_TRUE, kUploadTimeoutNs) !=
       VK_SUCCESS) {
+    // Left in flight: Upload will not reuse this slot until its fence
+    // signals, and teardown waits for it.
     ihs::log::error("[VideoPlayer] Vulkan upload did not complete");
     return false;
   }
+  std::scoped_lock lock(mutex_);
+  slot.in_flight = false;
   return true;
 }
 
