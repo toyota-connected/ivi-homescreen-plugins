@@ -66,6 +66,9 @@ class VkFrameRing {
     FlutterDesktopVulkanImage vk_image{};
     FlutterDesktopGpuSurfaceDescriptor descriptor{};
     int engine_refs{0};  // under VkFrameRing::mutex_
+    // A submit whose fence wait timed out: the GPU may still be copying into
+    // the image or reading the staging buffer.  Under VkFrameRing::mutex_.
+    bool in_flight{false};
     VkFrameRing* ring{nullptr};
   };
 
