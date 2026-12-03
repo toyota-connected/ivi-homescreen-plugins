@@ -61,6 +61,9 @@ flutter::EncodableValue SecureStoragePlugin::readAll() {
   if (auto document = keyring_.readFromKeyring(); document.IsObject()) {
     for (rapidjson::Value::ConstMemberIterator itr = document.MemberBegin();
          itr != document.MemberEnd(); ++itr) {
+      if (!itr->value.IsString()) {
+        continue;  // written only as strings; skip anything else
+      }
       result.emplace(flutter::EncodableValue(itr->name.GetString()),
                      flutter::EncodableValue(itr->value.GetString()));
     }

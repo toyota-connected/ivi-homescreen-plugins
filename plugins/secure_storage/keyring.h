@@ -43,8 +43,12 @@ class Keyring {
   }
 
   bool addItem(const char* key, const char* value) {
-    rapidjson::Document root = readFromKeyring();
-    if (root.IsObject() && root.HasMember(key) && root[key].IsString()) {
+    bool ok = false;
+    rapidjson::Document root = readFromKeyring(&ok);
+    if (!ok) {
+      return false;  // storing would replace every item with this one
+    }
+    if (root.HasMember(key) && root[key].IsString()) {
       root.RemoveMember(key);
     }
     rapidjson::Value k(key, root.GetAllocator());
@@ -62,7 +66,11 @@ class Keyring {
   }
 
   void deleteItem(const char* key) {
-    rapidjson::Document root = readFromKeyring();
+    bool ok = false;
+    rapidjson::Document root = readFromKeyring(&ok);
+    if (!ok) {
+      return;  // storing would erase every item
+    }
     if (root.HasMember(key)) {
       root.RemoveMember(key);
     }
@@ -96,9 +104,15 @@ class Keyring {
     return result;
   }
 
-  rapidjson::Document readFromKeyring() {
+  // The stored items, always as an object.  |ok|, when given, is false when
+  // the keyring could not be read: the object is then empty but the keyring
+  // is not, and must not be stored over.
+  rapidjson::Document readFromKeyring(bool* ok = nullptr) {
     rapidjson::Document d;
     GError* err = nullptr;
+    if (ok != nullptr) {
+      *ok = false;
+    }
 
     gchar* result = secret_password_lookupv_sync(
         &schema_, attributes_.getGHashTable(), nullptr, &err);
@@ -106,7 +120,7 @@ class Keyring {
     if (err) {
       // The keyring is locked, or no Secret Service answered.  Report an
       // empty object without storing it: that would overwrite what the
-      // keyring holds.  Callers treat the empty object as no items.
+      // keyring holds.
       ihs::log::error("[Keyring] readFromKeyring failed: {}", err->message);
       g_clear_error(&err);
       secret_password_free(result);
@@ -114,18 +128,21 @@ class Keyring {
       return d;
     }
 
+    if (ok != nullptr) {
+      *ok = true;
+    }
     // Parse copies the string, so the secret can be wiped and freed now.
     const bool parsed = result != nullptr && result[0] != '\0' &&
                         !d.Parse(result).HasParseError();
     secret_password_free(result);
-    if (parsed) {
-      if (d.IsNull()) {
-        d.SetObject();  // "null": stored on first use by earlier versions
-      }
+    if (parsed && d.IsNull()) {
+      d.SetObject();  // "null": stored on first use by earlier versions
+    }
+    if (parsed && d.IsObject()) {
       return d;
     }
 
-    // No entry yet, or an unparsable one: start an empty object.
+    // No entry yet, or one that is not a JSON object: start an empty one.
     d.SetObject();
     this->storeToKeyring(d);
     return d;
