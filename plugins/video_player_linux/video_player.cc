@@ -143,6 +143,8 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
         return;
       }
       m_texture_id = shader_->textureId;
+      dmabuf_caps_ = dmabuf_probe::Query();
+      dmabuf_caps_ready_.store(true, std::memory_order_release);
       m_registrar->texture_registrar()->TextureClearCurrent();
     }
 
@@ -362,6 +364,8 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     GstPad* ghost_pad = gst_ghost_pad_new("sink", pad);
     gst_pad_set_active(ghost_pad, TRUE);
     gst_element_add_pad(pipeline_, ghost_pad);
+    gst_pad_add_probe(ghost_pad, GST_PAD_PROBE_TYPE_BUFFER, OnFirstBuffer, this,
+                      nullptr);
     gst_object_unref(pad);
     if (hw_convert_) {
       gst_pad_add_probe(
@@ -1053,6 +1057,27 @@ bool VideoPlayer::IsFrameFormat(const GstCaps* caps) const {
   }
   const std::string_view f(format);
   return f.substr(0, 4) == want && (f.size() == 4 || f[4] == ':');
+}
+
+GstPadProbeReturn VideoPlayer::OnFirstBuffer(GstPad* pad,
+                                             GstPadProbeInfo* info,
+                                             gpointer user_data) {
+  const auto obj = static_cast<VideoPlayer*>(user_data);
+  if (obj->vk_ring_) {
+    return GST_PAD_PROBE_REMOVE;  // Vulkan path: nothing to report
+  }
+  if (!obj->dmabuf_caps_ready_.load(std::memory_order_acquire)) {
+    // The pipeline prerolls before the GL setup queries the context; report
+    // the first buffer after it has.
+    return GST_PAD_PROBE_OK;
+  }
+  GstCaps* caps = gst_pad_get_current_caps(pad);
+  dmabuf_probe::LogBuffer(GST_PAD_PROBE_INFO_BUFFER(info), caps,
+                          obj->dmabuf_caps_);
+  if (caps != nullptr) {
+    gst_caps_unref(caps);
+  }
+  return GST_PAD_PROBE_REMOVE;
 }
 
 GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
