@@ -44,17 +44,15 @@ void SecureStorageApi::SetUp(flutter::BinaryMessenger* binary_messenger,
     if (api != nullptr) {
       channel->SetMethodCallHandler(
           [api](const flutter::MethodCall<>& call,
-                const std::unique_ptr<flutter::MethodResult<>>& result) {
+                std::unique_ptr<flutter::MethodResult<>> result) {
             IHS_DEBUG("[secure_storage] {}", call.method_name());
             auto args = std::get_if<EncodableMap>(call.arguments());
             if (!args) {
               result->Error("argument_error", "Expected map arguments");
               return;
             }
-
             std::string key;
             std::string value;
-
             for (const auto& [fst, snd] : *args) {
               if (std::holds_alternative<std::string>(fst) &&
                   std::holds_alternative<std::string>(snd)) {
@@ -65,32 +63,36 @@ void SecureStorageApi::SetUp(flutter::BinaryMessenger* binary_messenger,
                 }
               }
             }
-
-            if (call.method_name() == "write") {
-              IHS_DEBUG("secure_storage: [Write] key: {}", key);
-              api->write(key.c_str(), value.c_str());
-              result->Success(flutter::EncodableValue(true));
-            } else if (call.method_name() == "read") {
-              IHS_DEBUG("secure_storage: [Read] key: {}", key);
-              result->Success(api->read(key.c_str()));
-            } else if (call.method_name() == "readAll") {
-              IHS_DEBUG("secure_storage: [ReadAll]");
-              result->Success(api->readAll());
-            } else if (call.method_name() == "delete") {
-              IHS_DEBUG("secure_storage: [Delete]");
-              api->deleteIt(key.c_str());
-              result->Success(flutter::EncodableValue(true));
-            } else if (call.method_name() == "deleteAll") {
-              IHS_DEBUG("secure_storage: [DeleteAll]");
-              api->deleteAll();
-              result->Success(flutter::EncodableValue(true));
-            } else if (call.method_name() == "containsKey") {
-              IHS_DEBUG("secure_storage: [ContainsKey]");
-              auto val = api->containsKey(key.c_str());
-              result->Success(EncodableValue(val));
+            // The keyring calls block on D-Bus: run them off the platform
+            // thread and reply when they finish.
+            const std::string& method = call.method_name();
+            std::function<EncodableValue()> work;
+            if (method == "write") {
+              work = [api, key, value] {
+                api->write(key.c_str(), value.c_str());
+                return EncodableValue(true);
+              };
+            } else if (method == "read") {
+              work = [api, key] { return api->read(key.c_str()); };
+            } else if (method == "readAll") {
+              work = [api] { return api->readAll(); };
+            } else if (method == "delete") {
+              work = [api, key] {
+                api->deleteIt(key.c_str());
+                return EncodableValue(true);
+              };
+            } else if (method == "deleteAll") {
+              work = [api] {
+                api->deleteAll();
+                return EncodableValue(true);
+              };
+            } else if (method == "containsKey") {
+              work = [api, key] { return api->containsKey(key.c_str()); };
             } else {
               result->NotImplemented();
+              return;
             }
+            api->Run(std::move(work), std::move(result));
           });
     } else {
       channel->SetMethodCallHandler(nullptr);

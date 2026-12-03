@@ -27,5 +27,7 @@ target_include_directories(plugin_secure_storage PRIVATE include)
 target_link_libraries(plugin_secure_storage PUBLIC
         flutter
         platform_homescreen
+        plugin_common
+        plugin_common_glib
         PkgConfig::SECRET
 )

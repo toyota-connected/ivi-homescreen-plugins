@@ -10,7 +10,9 @@
 #include <flutter/encodable_value.h>
 #include <flutter/standard_method_codec.h>
 
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -74,6 +76,10 @@ class SecureStorageApi {
   virtual flutter::EncodableValue read(const char* key) = 0;
   virtual flutter::EncodableValue readAll() = 0;
   virtual flutter::EncodableValue containsKey(const char* key) = 0;
+  // Runs |work| off the platform thread, then replies to |result| with what
+  // it returns.  The calls above run only inside |work|.
+  virtual void Run(std::function<flutter::EncodableValue()> work,
+                   std::unique_ptr<flutter::MethodResult<>> result) = 0;
 
   // The codec used by SecureStorageApi.
   static const flutter::StandardMethodCodec& GetCodec();
