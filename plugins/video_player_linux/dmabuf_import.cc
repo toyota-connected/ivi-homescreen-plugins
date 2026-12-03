@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <string>
 
 #include <gst/allocators/gstdmabuf.h>
@@ -30,6 +31,20 @@ namespace video_player_linux::dmabuf_import {
 namespace {
 
 constexpr EGLint kNv12 = 0x3231564e;  // DRM_FORMAT_NV12
+
+// Marks a cached image's memory as freed by the decoder.  |data| is the
+// entry's flag, owned by the memory's qdata.
+void OnMemoryFreed(gpointer data) {
+  auto* gone = static_cast<std::shared_ptr<std::atomic<bool>>*>(data);
+  (*gone)->store(true);
+  delete gone;
+}
+
+GQuark ImageQuark() {
+  static const GQuark quark =
+      g_quark_from_static_string("video-player-dmabuf-image");
+  return quark;
+}
 
 EGLint ColorSpaceHint(const GstVideoColorimetry& c) {
   switch (c.matrix) {
@@ -65,6 +80,22 @@ bool Importer::Init() {
       eglGetProcAddress("eglDestroyImageKHR"));
   image_target_ = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
       eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+  // Optional: without a fence each frame waits for its draw instead.
+  if (const char* ext = eglQueryString(display_, EGL_EXTENSIONS);
+      ext != nullptr && std::strstr(ext, "EGL_KHR_fence_sync") != nullptr) {
+    create_sync_ = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(
+        eglGetProcAddress("eglCreateSyncKHR"));
+    destroy_sync_ = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(
+        eglGetProcAddress("eglDestroySyncKHR"));
+    client_wait_sync_ = reinterpret_cast<PFNEGLCLIENTWAITSYNCKHRPROC>(
+        eglGetProcAddress("eglClientWaitSyncKHR"));
+    if (create_sync_ == nullptr || destroy_sync_ == nullptr ||
+        client_wait_sync_ == nullptr) {
+      create_sync_ = nullptr;
+    }
+  }
+  ihs::log::info("[VideoPlayer] dma-buf import: frame release {}",
+                 create_sync_ != nullptr ? "by EGL fence" : "by glFinish");
   return display_ != EGL_NO_DISPLAY && create_image_ != nullptr &&
          destroy_image_ != nullptr && image_target_ != nullptr;
 }
@@ -87,6 +118,7 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
   const auto width = static_cast<EGLint>(GST_VIDEO_INFO_WIDTH(&info));
   const auto height = static_cast<EGLint>(GST_VIDEO_INFO_HEIGHT(&info));
+  GstMemory* plane0_mem = nullptr;
   std::array<int, 2> fd{};
   std::array<EGLint, 2> offset{};
   std::array<EGLint, 2> pitch{};
@@ -105,6 +137,9 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
       return 0;
     }
     GstMemory* mem = gst_buffer_peek_memory(buffer, idx);
+    if (p == 0) {
+      plane0_mem = mem;
+    }
     fd[p] = gst_dmabuf_memory_get_fd(mem);
     offset[p] = static_cast<EGLint>(mem->offset + skip);
   }
@@ -118,6 +153,25 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
       static_cast<uint64_t>(offset[0]), static_cast<uint64_t>(offset[1]),
       static_cast<uint64_t>(pitch[0]),  static_cast<uint64_t>(pitch[1]),
       static_cast<uint64_t>(width),     static_cast<uint64_t>(height)};
+  // Images whose memory the decoder has freed (a new pool, a flush) pin
+  // that memory until destroyed.
+  for (auto it = cache_.begin(); it != cache_.end();) {
+    if (it->gone->load()) {
+      Destroy(*it);
+      it = cache_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // A new frame size means a new pool: the cached images pin the old one's
+  // dma-bufs, so let them go.
+  if (!cache_.empty() && (cache_.front().layout[4] != layout[4] ||
+                          cache_.front().layout[5] != layout[5])) {
+    for (auto& e : cache_) {
+      Destroy(e);
+    }
+    cache_.clear();
+  }
   for (auto& e : cache_) {
     if (e.dev == static_cast<uint64_t>(st.st_dev) &&
         e.ino == static_cast<uint64_t>(st.st_ino) && e.layout == layout) {
@@ -169,6 +223,11 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   Entry e;
   e.dev = static_cast<uint64_t>(st.st_dev);
   e.ino = static_cast<uint64_t>(st.st_ino);
+  e.gone = std::make_shared<std::atomic<bool>>(false);
+  // Replaces (and so marks gone) an older entry for the same memory.
+  gst_mini_object_set_qdata(GST_MINI_OBJECT_CAST(plane0_mem), ImageQuark(),
+                            new std::shared_ptr<std::atomic<bool>>(e.gone),
+                            OnMemoryFreed);
   e.layout = layout;
   e.image = image;
   glGenTextures(1, &e.texture);
@@ -181,7 +240,21 @@ GLuint Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
   e.last_used = ++tick_;
 
-  if (cache_.size() >= kMaxEntries) {
+  ++created_;
+  if (cache_.size() >= capacity_) {
+    auto oldest = std::min_element(cache_.begin(), cache_.end(),
+                                   [](const Entry& a, const Entry& b) {
+                                     return a.last_used < b.last_used;
+                                   });
+    // Used within the last |capacity_| frames: still in the pool's rotation,
+    // so the pool is larger than the cache.  Grow instead of thrashing.
+    if (tick_ - oldest->last_used <= capacity_ && capacity_ < kMaxEntries) {
+      capacity_ = std::min(capacity_ * 2, kMaxEntries);
+      ihs::log::info("[VideoPlayer] dma-buf import: image cache grown to {}",
+                     capacity_);
+    }
+  }
+  if (cache_.size() >= capacity_) {
     auto oldest = std::min_element(cache_.begin(), cache_.end(),
                                    [](const Entry& a, const Entry& b) {
                                      return a.last_used < b.last_used;
@@ -198,10 +271,57 @@ void Importer::Count(const bool imported) {
   (imported ? imported_ : uploaded_)++;
   if ((imported_ + uploaded_) % 300 == 0) {
     ihs::log::info(
-        "[VideoPlayer] dma-buf import: {} frames imported, {} uploaded{}",
-        imported_, uploaded_,
+        "[VideoPlayer] dma-buf import: {} frames imported ({} images "
+        "created, cache {}), {} uploaded{}",
+        imported_, created_, capacity_, uploaded_,
         uploaded_ == 0 ? ""
                        : std::string(" (last reason: ") + last_reason_ + ")");
+  }
+}
+
+void Importer::Submitted(GstBuffer* buffer) {
+  if (create_sync_ == nullptr) {
+    glFinish();
+    return;
+  }
+  EGLSyncKHR sync = create_sync_(display_, EGL_SYNC_FENCE_KHR, nullptr);
+  if (sync == EGL_NO_SYNC_KHR) {
+    glFinish();
+    ReleaseHeld();
+    return;
+  }
+  // Submit the draw and the fence; the wait need not flush.
+  glFlush();
+  // The previous frame was drawn a frame period ago; its fence has normally
+  // signaled by now.
+  ReleaseHeld();
+  held_ = gst_buffer_ref(buffer);
+  held_sync_ = sync;
+}
+
+void Importer::ReleaseHeld() {
+  if (held_sync_ != EGL_NO_SYNC_KHR) {
+    if (client_wait_sync_(display_, held_sync_, 0, kFenceWaitNs) !=
+        EGL_CONDITION_SATISFIED_KHR) {
+      ihs::log::warn(
+          "[VideoPlayer] dma-buf import: frame fence not signaled in {} ms; "
+          "releasing the frame anyway",
+          kFenceWaitNs / 1'000'000);
+    }
+    destroy_sync_(display_, held_sync_);
+    held_sync_ = EGL_NO_SYNC_KHR;
+  }
+  if (held_ != nullptr) {
+    gst_buffer_unref(held_);
+    held_ = nullptr;
+  }
+}
+
+void Importer::Abandon() {
+  held_sync_ = EGL_NO_SYNC_KHR;  // goes with the context
+  if (held_ != nullptr) {
+    gst_buffer_unref(held_);
+    held_ = nullptr;
   }
 }
 
@@ -217,6 +337,7 @@ void Importer::Destroy(Entry& e) {
 }
 
 void Importer::Clear() {
+  ReleaseHeld();
   for (auto& e : cache_) {
     Destroy(e);
   }

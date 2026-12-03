@@ -518,8 +518,9 @@ class Shader {
   void draw_with(GLuint prog) const {
     IHS_TRACE("[VideoPlayer] draw_core");
     glViewport(0, 0, width, height);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // No clear: the quad covers the target with opaque pixels, and the
+    // engine may sample this texture from its own context mid-draw (a
+    // single-buffered target); a clear would show it a transparent frame.
     glUseProgram(prog);
 
     glEnableVertexAttribArray(0);

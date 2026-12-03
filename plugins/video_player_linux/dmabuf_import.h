@@ -16,7 +16,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include <EGL/egl.h>
@@ -43,6 +45,12 @@ class Importer {
   // Resolves the entry points.  False if one is missing.
   bool Init();
 
+  // Call once the frame |buffer| was imported for has been drawn.  The buffer
+  // stays referenced until the GPU is done reading it: behind an EGL fence,
+  // released when the next frame is submitted.  Without EGL_KHR_fence_sync
+  // this waits for the draw (glFinish) and holds nothing.
+  void Submitted(GstBuffer* buffer);
+
   // The external texture holding |buffer|, or 0 when it cannot be imported
   // (not all dma-buf, not NV12, or the driver refused); the caller then takes
   // the upload path for this frame.
@@ -56,8 +64,12 @@ class Importer {
   // Consecutive failed imports; the caller gives up past a limit.
   [[nodiscard]] int failures() const { return failures_; }
 
-  // Destroys every cached image and texture.
+  // Releases the held frame and destroys every cached image and texture.
   void Clear();
+
+  // For teardown without a context: drops the held frame's reference (the
+  // GPU is gone with the context) and leaves the GL and EGL objects to it.
+  void Abandon();
 
  private:
   struct Entry {
@@ -67,17 +79,37 @@ class Importer {
     EGLImageKHR image{EGL_NO_IMAGE_KHR};
     GLuint texture{0};
     uint64_t last_used{0};
+    // Set when the decoder frees the memory the image was made from (any
+    // thread); the entry is destroyed on the next import.
+    std::shared_ptr<std::atomic<bool>> gone;
   };
 
   void Destroy(Entry& e);
+  // Waits up to kFenceWaitNs for the held frame's fence, then unrefs it.
+  void ReleaseHeld();
 
-  static constexpr size_t kMaxEntries = 8;
+  // Starting cache size, and the cap it may grow to when the decoder's pool
+  // is larger: an image evicted while still in rotation means the pool did
+  // not fit.
+  static constexpr size_t kInitialEntries = 8;
+  static constexpr size_t kMaxEntries = 32;
+  // A frame period is at most ~40 ms; a fence still unsignaled past this is
+  // a stuck GPU, and holding the decoder's buffer longer would stall it.
+  static constexpr EGLTimeKHR kFenceWaitNs = 100'000'000;
 
   EGLDisplay display_{EGL_NO_DISPLAY};
   PFNEGLCREATEIMAGEKHRPROC create_image_{nullptr};
   PFNEGLDESTROYIMAGEKHRPROC destroy_image_{nullptr};
   PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_{nullptr};
+  PFNEGLCREATESYNCKHRPROC create_sync_{nullptr};
+  PFNEGLDESTROYSYNCKHRPROC destroy_sync_{nullptr};
+  PFNEGLCLIENTWAITSYNCKHRPROC client_wait_sync_{nullptr};
+  // The last frame drawn, and the fence its draw signals.
+  GstBuffer* held_{nullptr};
+  EGLSyncKHR held_sync_{EGL_NO_SYNC_KHR};
   std::vector<Entry> cache_;
+  size_t capacity_{kInitialEntries};
+  uint64_t created_{0};
   uint64_t tick_{0};
   int failures_{0};
   uint64_t imported_{0};

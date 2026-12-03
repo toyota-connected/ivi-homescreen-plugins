@@ -452,6 +452,9 @@ void VideoPlayer::Dispose() {
         m_registrar->texture_registrar()->TextureClearCurrent();
       } else {
         // As for the shader: the images go with the context.
+        if (dmabuf_import_) {
+          dmabuf_import_->Abandon();
+        }
         [[maybe_unused]] const dmabuf_import::Importer* abandoned_import =
             dmabuf_import_.release();
         // No context (the shell is shutting down): skip the GL deletes; the
@@ -1284,9 +1287,8 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
         if (obj->shader_->double_buffer) {
           obj->shader_->blit_to_front();
         }
-        // The buffer returns to the decoder when this returns, and the GPU
-        // must be done reading it by then.
-        glFinish();
+        // Holds the buffer until the GPU is done reading it.
+        obj->dmabuf_import_->Submitted(buffer);
         drawn = true;
       }
       obj->dmabuf_import_->Count(drawn);
