@@ -34,7 +34,7 @@ runs:
   steps:
   # Fetch repos
   - name: Fetch `ivi-homescreen`
-    uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+    uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     with:
       repository: toyota-connected/ivi-homescreen
       path: ivi-homescreen
@@ -43,7 +43,7 @@ runs:
       submodules: true
       persist-credentials: false
   - name: Fetch `ivi-homescreen-plugins`
-    uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+    uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     if: ${{ github.event.repository.name != 'ivi-homescreen-plugins' }}
     with:
       repository: toyota-connected/ivi-homescreen-plugins
@@ -53,7 +53,7 @@ runs:
       submodules: true
       persist-credentials: false
   - name: Fetch source
-    uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+    uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     with:
       path: plugins_source
       submodules: 'true'
@@ -196,7 +196,7 @@ runs:
   - name: Cache restore - libcamera
     id: cache-libcamera
     if: ${{ inputs.libcamera-enable == 'true' }}
-    uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       key: ${{ runner.os }}-libcamera-${{ inputs.libcamera-version }}-buildscript_${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml') }}-llvm${{ inputs.clang-version }}
       path: |
@@ -217,7 +217,7 @@ runs:
       ls -laR $LIBCAMERA_STAGING
   - name: Cache save - libcamera
     if: ${{ inputs.libcamera-enable == 'true' && steps.cache-libcamera.outputs.cache-hit != 'true' }}
-    uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       key: ${{ steps.cache-libcamera.outputs.cache-primary-key }}
       path: |
@@ -225,7 +225,7 @@ runs:
 
   # ivi-homescreen config
   - name: Cache restore - config
-    uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     id: cache-config
     with:
       key: ${{ runner.os }}-config-${{ inputs.name }}-${{ steps.check-hashes.outputs.total_hash }}-buildscript_${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml') }}-llvm${{ inputs.clang-version }}
@@ -277,7 +277,7 @@ runs:
         -D CMAKE_EXPORT_COMPILE_COMMANDS=ON
   - name: Cache save - config
     if: steps.cache-config.outputs.cache-hit != 'true'
-    uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       key: ${{ steps.cache-config.outputs.cache-primary-key }}
       path: |
