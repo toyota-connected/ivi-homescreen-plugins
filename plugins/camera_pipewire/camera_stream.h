@@ -76,8 +76,9 @@ class camera_stream {
   [[nodiscard]] std::string camera_id() const { return camera_id_; }
   [[nodiscard]] int camera_width() const { return width_; }
   [[nodiscard]] int camera_height() const { return height_; }
-  static std::optional<std::string> GetFilePathForPicture();
-  [[nodiscard]] std::string takePicture() const;
+  // Saves the current frame as a JPEG in the user's Pictures directory and
+  // returns its path, or nullopt, after logging, if it could not be saved.
+  [[nodiscard]] std::optional<std::string> takePicture() const;
 
   std::function<void(const uint8_t* y,
                      int y_stride,

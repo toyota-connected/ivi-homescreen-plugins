@@ -16,6 +16,8 @@
 
 #include "camera_stream.h"
 
+#include <cerrno>
+#include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,10 +35,28 @@
 #include <spa/param/video/raw.h>
 #include <spa/pod/builder.h>
 
+#include "glib/user_files.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
 
 static constexpr char kPictureCaptureExtension[] = "jpeg";
+
+// libjpeg's own error_exit calls exit(), so a corrupt camera frame or a failed
+// write would end the whole shell.  This one jumps back to the caller, which
+// keeps no C++ objects alive across the jump.
+struct JpegError {
+  jpeg_error_mgr mgr;
+  jmp_buf jump;
+  char message[JMSG_LENGTH_MAX];
+};
+
+[[noreturn]] static void jpeg_error_exit(j_common_ptr cinfo) {
+  auto* error = reinterpret_cast<JpegError*>(cinfo->err);
+  (*cinfo->err->format_message)(cinfo, error->message);
+  // libjpeg's documented recovery; a C++ throw would have to unwind through
+  // libjpeg's C frames.
+  longjmp(error->jump, 1);  // NOLINT(cert-err52-cpp)
+}
 
 //------------------------------------------------------------------------------
 // A helper function for MJPEG decoding
@@ -47,8 +67,14 @@ static int decode_mjpeg(const uint8_t* input,
                         int out_width,
                         int out_height) {
   jpeg_decompress_struct cinfo{};
-  jpeg_error_mgr jerr{};
-  cinfo.err = jpeg_std_error(&jerr);
+  JpegError error{};
+  cinfo.err = jpeg_std_error(&error.mgr);
+  error.mgr.error_exit = jpeg_error_exit;
+  if (setjmp(error.jump)) {  // NOLINT(cert-err52-cpp)
+    ihs::log::error("[decode_mjpeg] {}", error.message);
+    jpeg_destroy_decompress(&cinfo);
+    return -1;
+  }
   jpeg_create_decompress(&cinfo);
 
   jpeg_mem_src(&cinfo, input, input_size);
@@ -63,7 +89,8 @@ static int decode_mjpeg(const uint8_t* input,
       static_cast<int>(cinfo.output_height) != out_height ||
       cinfo.output_components != 3) {
     ihs::log::error("[decode_mjpeg] unexpected size.");
-    jpeg_finish_decompress(&cinfo);
+    // Not jpeg_finish_decompress: with scanlines unread that is an error.
+    jpeg_abort_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
     return -1;
   }
@@ -359,53 +386,42 @@ void camera_stream::Stop() {
   pw_thread_loop_unlock(loop);
 }
 
-void save_image_to_jpeg(const std::string& filename,
-                        const unsigned char* image_data,
-                        const int width,
-                        const int height,
-                        const int channels,
-                        const int quality) {
+// Writes |image_data|, |width| x |height| RGB, to |file| as a JPEG.
+// Returns false, after logging, on any libjpeg error, a failed write included.
+static bool write_jpeg(FILE* file,
+                       const unsigned char* image_data,
+                       const int width,
+                       const int height,
+                       const int quality) {
   jpeg_compress_struct cinfo{};
-  jpeg_error_mgr jerr{};
-
-  // Setup error handling
-  cinfo.err = jpeg_std_error(&jerr);
-  jpeg_create_compress(&cinfo);
-
-  // Open a file for writing
-  FILE* outfile = fopen(filename.c_str(), "wb");
-  if (!outfile) {
-    ihs::log::error("error: unable to open {} for writing", filename);
-    return;
+  JpegError error{};
+  cinfo.err = jpeg_std_error(&error.mgr);
+  error.mgr.error_exit = jpeg_error_exit;
+  if (setjmp(error.jump)) {  // NOLINT(cert-err52-cpp)
+    ihs::log::error("[camera_stream] JPEG write failed: {}", error.message);
+    jpeg_destroy_compress(&cinfo);
+    return false;
   }
+  jpeg_create_compress(&cinfo);
+  jpeg_stdio_dest(&cinfo, file);
 
-  jpeg_stdio_dest(&cinfo, outfile);
-
-  // Set image properties
   cinfo.image_width = width;
   cinfo.image_height = height;
-  cinfo.input_components = channels;
+  cinfo.input_components = 3;
   cinfo.in_color_space = JCS_RGB;
-
   jpeg_set_defaults(&cinfo);
   jpeg_set_quality(&cinfo, quality, TRUE);
 
-  // Start compression
   jpeg_start_compress(&cinfo, TRUE);
-
-  // Write scan lines
-  JSAMPROW row_pointer;
   while (cinfo.next_scanline < cinfo.image_height) {
-    row_pointer = const_cast<JSAMPROW>(
-        &image_data[cinfo.next_scanline * width * channels]);
-    jpeg_write_scanlines(&cinfo, &row_pointer, 1);
+    auto row = const_cast<JSAMPROW>(
+        &image_data[static_cast<size_t>(cinfo.next_scanline) * width * 3]);
+    jpeg_write_scanlines(&cinfo, &row, 1);
   }
-
-  // Finish compression
+  // Flushes the file and fails, through error_exit, if the write did.
   jpeg_finish_compress(&cinfo);
-  fclose(outfile);
   jpeg_destroy_compress(&cinfo);
-  ihs::log::debug("image saved to {}", filename);
+  return true;
 }
 
 static void YUY2ToI420Planes(const uint8_t* src,
@@ -629,25 +645,43 @@ void camera_stream::ResumeStream() const {
   { pw_stream_set_active(pw_stream_, true); }
   pw_thread_loop_unlock(loop);
 }
-std::optional<std::string> camera_stream::GetFilePathForPicture() {
-  std::ostringstream oss;
-  oss << "xdg-user-dir PICTURES";
-  std::string picture_path;
-  if (!plugin_common::Command::Execute(oss.str().c_str(), picture_path)) {
+std::optional<std::string> camera_stream::takePicture() const {
+  if (!decoded_buffer_) {
+    ihs::log::error("[camera_stream] takePicture: no frame yet");
     return std::nullopt;
   }
-  std::filesystem::path path(
-      plugin_common::StringTools::trim(picture_path, "\n"));
 
-  path /= "PhotoCapture_" + plugin_common::TimeTools::GetCurrentTimeString() +
-          "." + kPictureCaptureExtension;
-  return path;
-}
+  const auto directory =
+      plugin_common_glib::UserDirectory(G_USER_DIRECTORY_PICTURES);
+  std::error_code error;
+  auto file = plugin_common_glib::CreateUserFile(
+      directory,
+      "PhotoCapture_" + plugin_common::TimeTools::GetCurrentTimeString(),
+      kPictureCaptureExtension, error);
+  if (!file) {
+    ihs::log::error(
+        "[camera_stream] takePicture: cannot create a file in {}: {}",
+        directory.string(), error.message());
+    return std::nullopt;
+  }
 
-std::string camera_stream::takePicture() const {
-  auto filename = GetFilePathForPicture();
-  save_image_to_jpeg(filename.value(), decoded_buffer_.get(), width_, height_,
-                     3, 90);
+  FILE* out = fdopen(file->fd(), "wb");
+  if (!out) {
+    ihs::log::error("[camera_stream] takePicture: fdopen: {}",
+                    std::strerror(errno));
+    file->Discard();
+    return std::nullopt;
+  }
+  file->Release();  // |out| owns the descriptor now
 
-  return filename.value();
+  bool saved = write_jpeg(out, decoded_buffer_.get(), width_, height_, 90);
+  if (fclose(out) != 0) {
+    saved = false;
+  }
+  if (!saved) {
+    file->Discard();
+    return std::nullopt;
+  }
+  ihs::log::debug("[camera_stream] picture saved to {}", file->path().string());
+  return file->path().string();
 }

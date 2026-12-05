@@ -35,6 +35,7 @@ target_link_libraries(plugin_camera PUBLIC
         flutter
         platform_homescreen
         plugin_common
+        plugin_common_glib
 )
 
 if (JPEG_FOUND)

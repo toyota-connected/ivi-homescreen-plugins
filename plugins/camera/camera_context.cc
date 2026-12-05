@@ -30,6 +30,8 @@
 
 #include <plugins/common/common.h>
 
+#include "glib/user_files.h"
+
 namespace camera_plugin {
 
 static constexpr char kPictureCaptureExtension[] = "jpeg";
@@ -201,27 +203,17 @@ std::string CameraContext::Initialize(
   return channel_name;
 }
 
+// These name the file a capture would go to.  This plugin does not write
+// captures yet, so nothing is created here.
 std::optional<std::string> CameraContext::GetFilePathForPicture() {
-  std::ostringstream oss;
-  oss << "xdg-user-dir PICTURES";
-  std::string picture_path;
-  if (!Command::Execute(oss.str().c_str(), picture_path)) {
-    return std::nullopt;
-  }
-  std::filesystem::path path(StringTools::trim(picture_path, "\n"));
+  auto path = plugin_common_glib::UserDirectory(G_USER_DIRECTORY_PICTURES);
   path /= "PhotoCapture_" + TimeTools::GetCurrentTimeString() + "." +
           kPictureCaptureExtension;
   return path;
 }
 
 std::optional<std::string> CameraContext::GetFilePathForVideo() {
-  std::ostringstream oss;
-  oss << "xdg-user-dir VIDEOS";
-  std::string video_path;
-  if (!Command::Execute(oss.str().c_str(), video_path)) {
-    return std::nullopt;
-  }
-  std::filesystem::path path(StringTools::trim(video_path, "\n"));
+  auto path = plugin_common_glib::UserDirectory(G_USER_DIRECTORY_VIDEOS);
   path /= "VideoCapture_" + TimeTools::GetCurrentTimeString() + "." +
           kVideoCaptureExtension;
   return path;
