@@ -192,105 +192,6 @@ void CameraPlugin::Create(
                   texture_id);
   result(ErrorOr<int64_t>(texture_id));
 }
-/******************************************************************************
- * decode_mjpeg
- ******************************************************************************/
-int decode_mjpeg(const uint8_t* input,
-                 size_t input_size,
-                 uint8_t* output,
-                 int out_width,
-                 int out_height) {
-  jpeg_decompress_struct cinfo{};
-  jpeg_error_mgr jerr{};
-
-  cinfo.err = jpeg_std_error(&jerr);
-  jpeg_create_decompress(&cinfo);
-
-  jpeg_mem_src(&cinfo, input, input_size);
-  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-    ihs::log::error("[decode_mjpeg] failed to read JPEG header.");
-    jpeg_destroy_decompress(&cinfo);
-    return -1;
-  }
-
-  jpeg_start_decompress(&cinfo);
-  if (cinfo.output_width != static_cast<uint32_t>(out_width) ||
-      cinfo.output_height != static_cast<uint32_t>(out_height) ||
-      cinfo.output_components != 3) {
-    ihs::log::error("[decode_mjpeg] unexpected size/components.");
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
-    return -1;
-  }
-
-  const unsigned int row_stride = cinfo.output_width * cinfo.output_components;
-  while (cinfo.output_scanline < cinfo.output_height) {
-    JSAMPROW row[1];
-    row[0] = &output[cinfo.output_scanline * row_stride];
-    jpeg_read_scanlines(&cinfo, row, 1);
-  }
-
-  jpeg_finish_decompress(&cinfo);
-  jpeg_destroy_decompress(&cinfo);
-  return 0;
-}
-/******************************************************************************
- * parse_props_param: Dump all properties from an SPA_TYPE_OBJECT_Props param
- *
- * This function attempts to read each property key (like SPA_PROP_brightness)
- * from the param, then prints its value type. Real code might do more detailed
- * checks or convert to a known range.
- ******************************************************************************/
-
-void save_image_to_jpeg(const std::string& filename,
-                        const unsigned char* image_data,
-                        const int width,
-                        const int height,
-                        const int channels,
-                        const int quality) {
-  jpeg_compress_struct cinfo{};
-  jpeg_error_mgr jerr{};
-
-  // Setup error handling
-  cinfo.err = jpeg_std_error(&jerr);
-  jpeg_create_compress(&cinfo);
-
-  // Open a file for writing
-  FILE* outfile = fopen(filename.c_str(), "wb");
-  if (!outfile) {
-    ihs::log::error("error: unable to open file {} for writing!", filename);
-    return;
-  }
-
-  jpeg_stdio_dest(&cinfo, outfile);
-
-  // Set image properties
-  cinfo.image_width = width;
-  cinfo.image_height = height;
-  cinfo.input_components = channels;
-  cinfo.in_color_space = JCS_RGB;
-
-  jpeg_set_defaults(&cinfo);
-  jpeg_set_quality(&cinfo, quality, TRUE);
-
-  // Start compression
-  jpeg_start_compress(&cinfo, TRUE);
-
-  // Write scan lines
-  JSAMPROW row_pointer;
-  while (cinfo.next_scanline < cinfo.image_height) {
-    row_pointer = const_cast<JSAMPROW>(
-        &image_data[cinfo.next_scanline * width * channels]);
-    jpeg_write_scanlines(&cinfo, &row_pointer, 1);
-  }
-
-  // Finish compression
-  jpeg_finish_compress(&cinfo);
-  fclose(outfile);
-  jpeg_destroy_compress(&cinfo);
-  ihs::log::debug("image saved to {}", filename);
-}
-
 void CameraPlugin::Initialize(
     const int64_t texture_id,
     const std::function<void(ErrorOr<PlatformSize> reply)> result) {
@@ -333,8 +234,11 @@ void CameraPlugin::blit_fb(uint8_t const* pixels) const {
 
 std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {
   ihs::log::debug("[camera_plugin] dispose texture_id: {}", texture_id);
-  const auto camera_stream = TextureId_CameraStream[texture_id];
-  camera_stream->Stop();
+  const auto it = TextureId_CameraStream.find(texture_id);
+  if (it == TextureId_CameraStream.end() || !it->second) {
+    return FlutterError("camera_not_found", "No camera for this texture id.");
+  }
+  it->second->Stop();
   return {};
 }
 
@@ -343,8 +247,19 @@ void CameraPlugin::TakePicture(
     const std::function<void(ErrorOr<std::string> reply)> result) {
   ihs::log::debug("[camera_plugin] take picture for texture_id: {}",
                   texture_id);
-  const auto camera_stream = TextureId_CameraStream[texture_id];
-  result(ErrorOr(camera_stream->takePicture()));
+  const auto it = TextureId_CameraStream.find(texture_id);
+  if (it == TextureId_CameraStream.end() || !it->second) {
+    result(ErrorOr<std::string>(
+        FlutterError("camera_not_found", "No camera for this texture id.")));
+    return;
+  }
+  auto path = it->second->takePicture();
+  if (!path) {
+    result(ErrorOr<std::string>(
+        FlutterError("capture_failed", "Could not save the picture.")));
+    return;
+  }
+  result(ErrorOr(std::move(*path)));
 }
 
 void CameraPlugin::StartVideoRecording(

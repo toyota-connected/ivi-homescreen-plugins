@@ -27,7 +27,7 @@ endif ()
 
 pkg_check_modules(GLIB IMPORTED_TARGET glib-2.0)
 if (GLIB_FOUND)
-    add_library(plugin_common_glib STATIC glib/main_loop.cc)
+    add_library(plugin_common_glib STATIC glib/main_loop.cc glib/user_files.cc)
     target_include_directories(plugin_common_glib PUBLIC . ${PROJECT_BINARY_DIR})
     target_link_libraries(plugin_common_glib PUBLIC PkgConfig::GLIB toolchain::toolchain)
     add_sanitizers(plugin_common_glib)
