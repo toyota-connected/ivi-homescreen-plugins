@@ -3,8 +3,20 @@
 This plugin is used with the pub.dev package `video_player`
 https://pub.dev/packages/video_player
 
-In conjunction with the linux specific plugin
-https://github.com/meta-flutter/video_player_linux
+The app must also depend on the Dart side, `video_player_linux` in
+tcna-packages.  Without it `video_player` has no Linux implementation and
+`initialize()` fails with `UnimplementedError: init() has not been
+implemented`.
+
+```yaml
+dependencies:
+  video_player: ^2.8.6
+  video_player_linux:
+    git:
+      url: https://github.com/toyota-connected/tcna-packages.git
+      ref: v2.0
+      path: packages/video_player/video_player_linux
+```
 
 ## Runtime requirements
 
@@ -35,9 +47,9 @@ The Vulkan path needs:
   compositor, or a build with `BUILD_COMPOSITOR=ON`.  Without it the plugin
   cannot reach the device and falls back to GL, which fails on a Vulkan
   backend (`player_init_failed`).
-* A Dart side (`video_player_linux` in tcna-packages) that wraps texture ids
-  above the audio-only range in a `Texture`; the shell numbers VkImage
-  textures from 2^48.
+* A `video_player_linux` Dart side recent enough to wrap texture ids above
+  the audio-only range in a `Texture`; the shell numbers VkImage textures
+  from 2^48.
 
 ## GL upload
 
@@ -72,4 +84,4 @@ GST_PLUGIN_FEATURE_RANK=v4l2h264dec:NONE
 
 ## Functional test case
 
-https://github.com/meta-flutter/video_player_linux/tree/main/example
+https://github.com/toyota-connected/tcna-packages/tree/v2.0/packages/video_player/video_player_linux/example
