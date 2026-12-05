@@ -34,7 +34,7 @@ runs:
   steps:
   # Fetch repos
   - name: Fetch `ivi-homescreen`
-    uses: actions/checkout@v5
+    uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
     with:
       repository: toyota-connected/ivi-homescreen
       path: ivi-homescreen
@@ -43,7 +43,7 @@ runs:
       submodules: true
       persist-credentials: false
   - name: Fetch `ivi-homescreen-plugins`
-    uses: actions/checkout@v5
+    uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
     if: ${{ github.event.repository.name != 'ivi-homescreen-plugins' }}
     with:
       repository: toyota-connected/ivi-homescreen-plugins
@@ -53,7 +53,7 @@ runs:
       submodules: true
       persist-credentials: false
   - name: Fetch source
-    uses: actions/checkout@v5
+    uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
     with:
       path: plugins_source
       submodules: 'true'
@@ -92,6 +92,9 @@ runs:
   # TODO: cache OS dependencies!
   - name: Install OS dependencies
     shell: bash
+    env:
+      CLANG_VERSION: ${{ inputs.clang-version }}
+      APT_PACKAGES: ${{ inputs.apt-packages }}
     run: |
       # Disable man-db (massive speed-up!)
       sudo apt-get remove --purge man-db -yq
@@ -103,12 +106,23 @@ runs:
       wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
       # Add LLVM apt repo
       RELEASE_NAME=$(lsb_release -sc 2> /dev/null || echo "noble")
-      echo "deb http://apt.llvm.org/${RELEASE_NAME}/ llvm-toolchain-${RELEASE_NAME}-${{ inputs.clang-version }} main" | sudo tee /etc/apt/sources.list.d/llvm.list
+      echo "deb http://apt.llvm.org/${RELEASE_NAME}/ llvm-toolchain-${RELEASE_NAME}-${CLANG_VERSION} main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      # Extra packages from the caller, one word each, checked against what
+      # a Debian package name (with an optional =version) can contain, so
+      # the input cannot add options or commands.
+      read -r -d '' -a EXTRA_PACKAGES <<< "${APT_PACKAGES}" || true
+      for pkg in "${EXTRA_PACKAGES[@]}"; do
+        if [[ ! "${pkg}" =~ ^[a-z0-9][a-z0-9+.:~-]*(=[A-Za-z0-9+.:~-]+)?$ ]]; then
+          echo "::error::apt-packages: not a package name: ${pkg}"
+          exit 1
+        fi
+      done
 
       # Update and install dependencies
       sudo apt-get update -yq
       sudo apt-get install -yq \
-        ${{ inputs.apt-packages }} \
+        "${EXTRA_PACKAGES[@]}" \
         ninja-build \
         \
         libwayland-dev wayland-protocols libxkbcommon-dev \
@@ -170,7 +184,8 @@ runs:
   - name: Install python dependencies
     shell: bash
     run: |
-      pip3 install --user absl-py jinja2 ply meson
+      pip3 install --user --require-hashes \
+        -r "${GITHUB_ACTION_PATH}/requirements.txt"
 
   - name: Show versions
     shell: bash
@@ -183,7 +198,7 @@ runs:
   - name: Cache restore - libcamera
     id: cache-libcamera
     if: ${{ inputs.libcamera-enable == 'true' }}
-    uses: actions/cache/restore@v4
+    uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
     with:
       key: ${{ runner.os }}-libcamera-${{ inputs.libcamera-version }}-buildscript_${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml') }}-llvm${{ inputs.clang-version }}
       path: |
@@ -192,9 +207,11 @@ runs:
     if: ${{ inputs.libcamera-enable == 'true' && steps.cache-libcamera.outputs.cache-hit != 'true' }}
     working-directory: ${{github.workspace}}
     shell: bash
+    env:
+      LIBCAMERA_VERSION: ${{ inputs.libcamera-version }}
     run: |
       git clone -b master https://git.libcamera.org/libcamera/libcamera.git
-      cd libcamera && git checkout v${{ inputs.libcamera-version }}
+      cd libcamera && git checkout "v${LIBCAMERA_VERSION}"
       LIBCAMERA_STAGING=$PWD/buildDir/staging/release
       CC=/usr/bin/clang CXX=/usr/bin/clang++ \
       meson setup buildDir -Dqcam="disabled" -Dlc-compliance="disabled" -Dcam="disabled" -Dgstreamer="disabled" --prefix $LIBCAMERA_STAGING
@@ -202,7 +219,7 @@ runs:
       ls -laR $LIBCAMERA_STAGING
   - name: Cache save - libcamera
     if: ${{ inputs.libcamera-enable == 'true' && steps.cache-libcamera.outputs.cache-hit != 'true' }}
-    uses: actions/cache/save@v4
+    uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
     with:
       key: ${{ steps.cache-libcamera.outputs.cache-primary-key }}
       path: |
@@ -210,7 +227,7 @@ runs:
 
   # ivi-homescreen config
   - name: Cache restore - config
-    uses: actions/cache/restore@v3
+    uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
     id: cache-config
     with:
       key: ${{ runner.os }}-config-${{ inputs.name }}-${{ steps.check-hashes.outputs.total_hash }}-buildscript_${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml') }}-llvm${{ inputs.clang-version }}
@@ -219,6 +236,8 @@ runs:
   - name: Configure
     if: steps.cache-config.outputs.cache-hit != 'true'
     shell: bash
+    env:
+      PLUGIN_NAME: ${{ inputs.name }}
     run: |
       mkdir -p ${{github.workspace}}/build
 
@@ -231,7 +250,7 @@ runs:
         EXT_PLUGINS_DIRS=${{github.workspace}}/plugins_source/plugins
       fi
 
-      PLUGIN_NAME_UPPERCASE=$(echo "${{ inputs.name }}" | tr '[:lower:]_' '[:upper:]_')
+      PLUGIN_NAME_UPPERCASE=$(echo "${PLUGIN_NAME}" | tr '[:lower:]_' '[:upper:]_')
       PLUGIN_FLAGS="-D BUILD_PLUGIN_${PLUGIN_NAME_UPPERCASE}=ON"
 
       PKG_CONFIG_PATH=${{github.workspace}}/libcamera/buildDir/staging/release/lib/x86_64-linux-gnu/pkgconfig \
@@ -260,7 +279,7 @@ runs:
         -D CMAKE_EXPORT_COMPILE_COMMANDS=ON
   - name: Cache save - config
     if: steps.cache-config.outputs.cache-hit != 'true'
-    uses: actions/cache/save@v4
+    uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
     with:
       key: ${{ steps.cache-config.outputs.cache-primary-key }}
       path: |

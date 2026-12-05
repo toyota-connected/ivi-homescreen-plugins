@@ -31,7 +31,7 @@ jobs:
   install:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: plugins_source
           fetch-depth: 1
@@ -50,7 +50,7 @@ jobs:
   format:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: plugins_source
           fetch-depth: 1
@@ -59,6 +59,8 @@ jobs:
 
       # TODO: Cache clang18 installation
       - name: Install clang-format-18
+        env:
+          CLANG_VERSION: ${{ inputs.clang-version }}
         run: |
           # Disable man-db (massive speed-up!)
           sudo apt-get remove --purge man-db -yq
@@ -66,15 +68,17 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
           # Add LLVM apt repo
           RELEASE_NAME=$(lsb_release -sc 2> /dev/null || echo "noble")
-          echo "deb http://apt.llvm.org/${RELEASE_NAME}/ llvm-toolchain-${RELEASE_NAME}-${{ inputs.clang-version }} main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          echo "deb http://apt.llvm.org/${RELEASE_NAME}/ llvm-toolchain-${RELEASE_NAME}-${CLANG_VERSION} main" | sudo tee /etc/apt/sources.list.d/llvm.list
           # Update and install dependencies
           sudo apt-get update -yq
           sudo apt-get install -yq clang-format-18
 
       - name: find
         working-directory: "${{ github.workspace }}/plugins_source/plugins"
+        env:
+          PLUGIN_NAME: ${{ inputs.name }}
         run: |
-          find "${{ inputs.name }}" -type d -name third_party -prune -false -o -name '*.cc' -o -name '*.hpp' -o -name '*.h' > clang-format-files
+          find "${PLUGIN_NAME}" -type d -name third_party -prune -false -o -name '*.cc' -o -name '*.hpp' -o -name '*.h' > clang-format-files
           echo "Formatting files:"
           cat clang-format-files
 
@@ -93,7 +97,7 @@ jobs:
 
       - name: upload results
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: clang-format-results
           path: "${{ github.workspace }}/plugins_source/plugins/clang-format-*"
@@ -103,7 +107,7 @@ jobs:
     needs: install
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: plugins_source
           fetch-depth: 1
@@ -121,8 +125,10 @@ jobs:
 
       - name: clang-tidy
         working-directory: ${{github.workspace}}/plugins_source/plugins
+        env:
+          PLUGIN_NAME: ${{ inputs.name }}
         run: |
-          export FILE_LIST=$(find "${{ inputs.name }}" -type d -name third_party -prune -false -o -name '*.cc' -o -name '*.hpp' -o -name '*.h')
+          export FILE_LIST=$(find "${PLUGIN_NAME}" -type d -name third_party -prune -false -o -name '*.cc' -o -name '*.hpp' -o -name '*.h')
           echo $FILE_LIST
           run-clang-tidy \
             -warnings-as-errors='*,-bugprone-macro-parentheses' \
@@ -145,7 +151,7 @@ jobs:
 
       - name: Publish Report
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: clang-tidy-results
           path:  ${{github.workspace}}/plugins_source/plugins/tidy-results-*
@@ -158,7 +164,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: plugins_source
           fetch-depth: 1
@@ -181,7 +187,7 @@ jobs:
 
       # # Cache build outputs
       # - name: Cache build outputs
-      #   uses: actions/cache/save@v3
+      #   uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       #   with:
       #     path: ${{ github.workspace }}/build
       #     key: ${{ runner.os }}-build-${{ github.run_id }}
@@ -222,7 +228,7 @@ jobs:
         # If you are analyzing a compiled language, you can modify the 'build-mode' for that language to customize how
         # your codebase is analyzed, see https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/codeql-code-scanning-for-compiled-languages
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: plugins_source
           fetch-depth: 1
@@ -240,7 +246,7 @@ jobs:
 
       # Initializes the CodeQL tools for scanning.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -266,7 +272,7 @@ jobs:
           ninja -C ${{github.workspace}}/build
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:${{matrix.language}}"
           checkout_path: ${{ github.workspace }}/plugins_source/

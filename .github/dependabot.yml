@@ -1,0 +1,25 @@
+# Keeps the SHA-pinned actions and the hash-pinned Python tools of the
+# homescreen-build action current.  Each update is a PR, so CI checks it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /.github/actions/homescreen-build
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /.github/actions/homescreen-build
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
