@@ -93,10 +93,6 @@
 #include "rive_text/include/rive_text/rive_text_plugin_c_api.h"
 #endif
 
-#cmakedefine01 ENABLE_PLUGIN_FLATPAK
-#if ENABLE_PLUGIN_FLATPAK
-#include "flatpak/include/flatpak/flatpak_plugin_c_api.h"
-#endif
 
 #cmakedefine01 ENABLE_PLUGIN_WEBRTC
 #if ENABLE_PLUGIN_WEBRTC

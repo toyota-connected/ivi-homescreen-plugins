@@ -97,10 +97,6 @@ void PluginsApiRegisterPlugins(FlutterDesktopEngineRef engine) {
   WebviewFlutterPluginCApiRegisterWithRegistrar(
       FlutterDesktopGetPluginRegistrar(engine, ""));
 #endif
-#if ENABLE_PLUGIN_FLATPAK
-  FlatpakPluginCApiRegisterWithRegistrar(
-      FlutterDesktopGetPluginRegistrar(engine, ""));
-#endif
 #if ENABLE_PLUGIN_WEBRTC
   WebrtcPluginCApiRegisterWithRegistrar(
       FlutterDesktopGetPluginRegistrar(engine, ""));
