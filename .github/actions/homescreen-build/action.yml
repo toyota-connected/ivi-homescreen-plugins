@@ -148,8 +148,6 @@ runs:
         libjpeg-turbo8-dev libturbojpeg0-dev libjpeg-dev \
         libpng-dev libwebp-dev \
         \
-        libflatpak-dev libxml2-dev zlib1g-dev \
-        \
         libpipewire-0.3-dev \
         \
         clang-18 clang-tidy-18 llvm-18 lldb-18 lld-18 libc++-dev libc++abi-dev libc++1 libc++abi1

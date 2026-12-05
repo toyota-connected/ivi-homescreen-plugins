@@ -11,7 +11,6 @@ Welcome to ivi-homescreen-plugin's documentation!
    camera
    desktop_window_linux
    file_selector
-   flatpak
    go_router
    google_sign_in
    integration_test

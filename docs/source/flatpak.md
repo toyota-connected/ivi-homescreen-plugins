@@ -1,1 +1,0 @@
-../../plugins/flatpak/README.md
