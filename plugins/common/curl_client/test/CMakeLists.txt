@@ -29,6 +29,10 @@ target_link_libraries(
         gtest_main
 )
 
+# Instrumented when the build asks for a sanitizer (SANITIZE_ADDRESS,
+# SANITIZE_THREAD, ...), so a sanitizer run covers the client and the test.
+add_sanitizers(${TESTCASE_NAME})
+
 add_test(
         NAME ${TESTCASE_NAME}
         COMMAND ${TESTCASE_NAME}
