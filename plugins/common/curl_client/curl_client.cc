@@ -18,8 +18,10 @@
 #include "curl_client.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -32,8 +34,83 @@
 
 namespace plugin_common_curl {
 
+namespace {
+
+// curl_global_init is not thread-safe before libcurl 7.84, and a client may be
+// made on any thread, so it runs once for the process.  It is never undone:
+// curl_global_cleanup with a client still alive on another thread would pull
+// libcurl out from under it.
+void GlobalInit() {
+  static std::once_flag once;
+  std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
+// One share for every client in the process: connections, DNS answers and TLS
+// sessions.  A client lives for one request or a few, so without this each
+// request paid a new TCP connection and a full TLS handshake; with it, a
+// request to a host another client has used goes out on that live connection
+// (HTTP/2 streams share one).  The share is made once and never freed, so no
+// handle can outlive it at exit.
+class Share {
+ public:
+  static CURLSH* Get() {
+    static auto* const share = new Share();
+    return share->handle_;
+  }
+
+ private:
+  Share() : handle_(curl_share_init()) {
+    if (handle_ == nullptr) {
+      return;
+    }
+    curl_share_setopt(handle_, CURLSHOPT_LOCKFUNC, Lock);
+    curl_share_setopt(handle_, CURLSHOPT_UNLOCKFUNC, Unlock);
+    curl_share_setopt(handle_, CURLSHOPT_USERDATA, this);
+    curl_share_setopt(handle_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    curl_share_setopt(handle_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+#if LIBCURL_VERSION_NUM >= 0x073900  // 7.57.0
+    curl_share_setopt(handle_, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+#endif
+  }
+
+  static void Lock(CURL* /* handle */,
+                   const curl_lock_data data,
+                   curl_lock_access /* access */,
+                   void* user) {
+    static_cast<Share*>(user)->MutexFor(data).lock();
+  }
+
+  static void Unlock(CURL* /* handle */,
+                     const curl_lock_data data,
+                     void* user) {
+    static_cast<Share*>(user)->MutexFor(data).unlock();
+  }
+
+  std::mutex& MutexFor(const curl_lock_data data) {
+    const auto i = static_cast<size_t>(data);
+    return mutexes_[i < mutexes_.size() ? i : 0];
+  }
+
+  CURLSH* handle_;
+  std::array<std::mutex, CURL_LOCK_DATA_LAST> mutexes_;
+};
+
+}  // namespace
+
+bool CurlClient::SupportsHttp3() {
+#if LIBCURL_VERSION_NUM >= 0x074200  // 7.66.0: CURL_VERSION_HTTP3
+  GlobalInit();
+  const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
+  // Before 7.88 a failed HTTP/3 attempt did not fall back to HTTP/2 or 1.1.
+  return info != nullptr && (info->features & CURL_VERSION_HTTP3) != 0 &&
+         info->version_num >= 0x075800;
+#else
+  return false;
+#endif
+}
+
 CurlClient::CurlClient() : mCode(CURLE_OK) {
-  curl_global_init(CURL_GLOBAL_DEFAULT);
+  GlobalInit();
   mErrorBuffer = std::make_unique<char[]>(CURL_ERROR_SIZE);
   mErrorBuffer[0] = '\0';
 }
@@ -47,30 +124,32 @@ CurlClient::~CurlClient() {
     curl_slist_free_all(mHeadersList);
   }
 
-  curl_global_cleanup();
   mErrorBuffer.reset();
 }
 
-int CurlClient::StringWriter(const char* data,
-                             const size_t size,
-                             const size_t num_mem_block,
-                             std::string* writerData) {
+// libcurl calls these through size_t (*)(char*, size_t, size_t, void*); a
+// callback returning int leaves the upper half of that size_t undefined, and
+// a value other than the size passed in aborts the transfer.
+size_t CurlClient::StringWriter(const char* data,
+                                const size_t size,
+                                const size_t num_mem_block,
+                                std::string* writerData) {
   if (data && writerData) {
     writerData->append(data, size * num_mem_block);
   }
-  return static_cast<int>(size * num_mem_block);
+  return size * num_mem_block;
 }
 
-int CurlClient::VectorWriter(char* data,
-                             const size_t size,
-                             const size_t num_mem_block,
-                             std::vector<uint8_t>* writerData) {
+size_t CurlClient::VectorWriter(char* data,
+                                const size_t size,
+                                const size_t num_mem_block,
+                                std::vector<uint8_t>* writerData) {
   if (data && writerData) {
     auto* u_data = reinterpret_cast<uint8_t*>(data);
     writerData->insert(writerData->end(), u_data,
                        u_data + size * num_mem_block);
   }
-  return static_cast<int>(size * num_mem_block);
+  return size * num_mem_block;
 }
 
 size_t CurlClient::HeaderWriter(char* data,
@@ -90,11 +169,7 @@ void CurlClient::ResetState() {
   mPostFields.clear();
   mResponseInfo = ResponseInfo{};
   mCode = CURLE_OK;
-
-  if (mConn) {
-    curl_easy_cleanup(mConn);
-    mConn = nullptr;
-  }
+  mErrorBuffer[0] = '\0';
 
   if (mHeadersList) {
     curl_slist_free_all(mHeadersList);
@@ -122,9 +197,59 @@ void CurlClient::SetMaxRedirects(long max_redirects) {
   mMaxRedirects = max_redirects;
 }
 
+bool CurlClient::PrepareHandle() {
+  if (mConn != nullptr) {
+    // Back to defaults, but the handle keeps its connection.
+    curl_easy_reset(mConn);
+  } else {
+    mConn = curl_easy_init();
+    if (mConn == nullptr) {
+      ihs::log::error("[CurlClient] Failed to create CURL connection");
+      return false;
+    }
+  }
+  // curl_easy_reset clears these too, so they are set for every request.
+  if (CURLSH* share = Share::Get(); share != nullptr) {
+    curl_easy_setopt(mConn, CURLOPT_SHARE, share);
+  }
+  // No signals: the client is used from several threads, and libcurl's
+  // signal-based DNS timeout is not safe there.  It resolves on its own
+  // thread instead (AsynchDNS), so timeouts still apply.
+  curl_easy_setopt(mConn, CURLOPT_NOSIGNAL, 1L);
+  return true;
+}
+
 bool CurlClient::SetupCommonOptions(bool verbose) {
   if (!mConn) {
     return false;
+  }
+
+  long http_version = CURL_HTTP_VERSION_NONE;  // libcurl's default
+  switch (mHttpVersion) {
+    case HttpVersion::kDefault:
+      break;
+    case HttpVersion::kHttp1_1:
+      http_version = CURL_HTTP_VERSION_1_1;
+      break;
+    case HttpVersion::kHttp2:
+      // HTTP/2 over TLS, 1.1 in the clear (no h2c upgrade).
+      http_version = CURL_HTTP_VERSION_2TLS;
+      break;
+    case HttpVersion::kHttp3:
+#if LIBCURL_VERSION_NUM >= 0x074200  // 7.66.0
+      if (SupportsHttp3()) {
+        http_version = CURL_HTTP_VERSION_3;
+      }
+#endif
+      break;
+  }
+  if (http_version != CURL_HTTP_VERSION_NONE) {
+    mCode = curl_easy_setopt(mConn, CURLOPT_HTTP_VERSION, http_version);
+    if (mCode != CURLE_OK) {
+      ihs::log::error("[CurlClient] Failed to set HTTP version [{}]",
+                      mErrorBuffer.get());
+      return false;
+    }
   }
 
   mCode = curl_easy_setopt(mConn, CURLOPT_ERRORBUFFER, mErrorBuffer.get());
@@ -219,6 +344,11 @@ void CurlClient::ExtractResponseInfo() {
 
   curl_easy_getinfo(mConn, CURLINFO_REDIRECT_COUNT,
                     &mResponseInfo.redirect_count);
+#if LIBCURL_VERSION_NUM >= 0x073200  // 7.50.0
+  curl_easy_getinfo(mConn, CURLINFO_HTTP_VERSION, &mResponseInfo.http_version);
+#endif
+  curl_easy_getinfo(mConn, CURLINFO_NUM_CONNECTS,
+                    &mResponseInfo.new_connections);
 
   char* effective_url = nullptr;
   curl_easy_getinfo(mConn, CURLINFO_EFFECTIVE_URL, &effective_url);
@@ -306,10 +436,7 @@ bool CurlClient::Init(
   }
 
   ResetState();
-
-  mConn = curl_easy_init();
-  if (mConn == nullptr) {
-    ihs::log::error("[CurlClient] Failed to create CURL connection");
+  if (!PrepareHandle()) {
     return false;
   }
 
@@ -375,7 +502,8 @@ bool CurlClient::Init(
 
   mCode = curl_easy_setopt(mConn, CURLOPT_VERBOSE, verbose ? 1L : 0L);
   if (mCode != CURLE_OK) {
-    ihs::log::error("[CurlClient] Failed to set verbose", mErrorBuffer.get());
+    ihs::log::error("[CurlClient] Failed to set verbose [{}]",
+                    mErrorBuffer.get());
     return false;
   }
 
@@ -411,10 +539,7 @@ std::string CurlClient::Put(
   }
 
   ResetState();
-
-  mConn = curl_easy_init();
-  if (!mConn) {
-    ihs::log::error("[CurlClient] Failed to create CURL connection");
+  if (!PrepareHandle()) {
     return "";
   }
 
@@ -476,10 +601,7 @@ std::string CurlClient::Delete(
   }
 
   ResetState();
-
-  mConn = curl_easy_init();
-  if (!mConn) {
-    ihs::log::error("[CurlClient] Failed to create CURL connection");
+  if (!PrepareHandle()) {
     return "";
   }
 

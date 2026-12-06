@@ -41,13 +41,34 @@ struct ResponseInfo {
   double upload_size = 0.0;
 #endif
   long redirect_count = 0;
+  // The HTTP version the response came over: CURL_HTTP_VERSION_1_0, _1_1,
+  // _2_0 or _3, or 0 when unknown (libcurl before 7.50).
+  long http_version = 0;
+  // New connections this request opened; 0 when it reused one.
+  long new_connections = 0;
   std::string effective_url;
   std::string content_type;
   std::map<std::string, std::string> headers;
 };
 
+// Which HTTP version a client asks for.
+enum class HttpVersion {
+  // libcurl's default: HTTP/2 over TLS where the server offers it, else 1.1.
+  kDefault,
+  kHttp1_1,
+  kHttp2,
+  // HTTP/3 where both libcurl and the server support it, falling back to
+  // HTTP/2 or 1.1 otherwise.  Needs libcurl 7.88 or later built with HTTP/3;
+  // without that it is kDefault.
+  kHttp3,
+};
+
 class CurlClient {
  public:
+  // Whether this libcurl can speak HTTP/3 (built with it, and 7.88 or later
+  // so that a failed HTTP/3 attempt falls back).
+  static bool SupportsHttp3();
+
   CurlClient();
   ~CurlClient();
 
@@ -176,6 +197,12 @@ class CurlClient {
   void SetMaxRedirects(long max_redirects);
 
   /**
+   * @brief Choose the HTTP version for later requests.  The version a
+   *        response actually came over is in ResponseInfo::http_version.
+   */
+  void SetHttpVersion(HttpVersion version) { mHttpVersion = version; }
+
+  /**
    * @brief Function sets the bearer token for the OAuth 2.0 authentication.
    * @param token The authentication token.
    * @relation
@@ -244,6 +271,16 @@ class CurlClient {
   long mTimeout{30};
   long mConnectionTimeout{10};
   long mMaxRedirects{5};
+  HttpVersion mHttpVersion{HttpVersion::kDefault};
+
+  /**
+   * @brief The easy handle for a new request: the client's own, reset to
+   *        defaults, or a new one.  Keeping the handle keeps its connection,
+   *        and every client shares connections, DNS and TLS sessions through
+   *        one process-wide share, so a later request -- from this client or
+   *        another -- reuses a live connection instead of opening one.
+   */
+  bool PrepareHandle();
 
   /**
    * @brief Callback function for curl client
@@ -251,15 +288,15 @@ class CurlClient {
    * @param size length of buffer
    * @param num_mem_block number of memory blocks
    * @param writerData user pointer
-   * @return int
+   * @return size_t
    * @retval returns back to curl size of write
    * @relation
    * google_sign_in
    */
-  static int StringWriter(const char* data,
-                          size_t size,
-                          size_t num_mem_block,
-                          std::string* writerData);
+  static size_t StringWriter(const char* data,
+                             size_t size,
+                             size_t num_mem_block,
+                             std::string* writerData);
 
   /**
    * @brief Callback function for curl client
@@ -267,15 +304,15 @@ class CurlClient {
    * @param size length of buffer
    * @param num_mem_block number of memory blocks
    * @param writerData user pointer
-   * @return int
+   * @return size_t
    * @retval returns back to curl size of write
    * @relation
    * google_sign_in
    */
-  static int VectorWriter(char* data,
-                          size_t size,
-                          size_t num_mem_block,
-                          std::vector<uint8_t>* writerData);
+  static size_t VectorWriter(char* data,
+                             size_t size,
+                             size_t num_mem_block,
+                             std::vector<uint8_t>* writerData);
 
   /**
    * @brief Callback function for curl client header content

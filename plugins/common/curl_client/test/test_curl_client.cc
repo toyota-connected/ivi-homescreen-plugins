@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -32,30 +33,40 @@
 #include "gtest/gtest.h"
 
 #include "../curl_client.h"
+#include "local_http_server.h"
+#include "logging/logger.hpp"
 
 using namespace plugin_common_curl;
 using namespace testing;
 
+// Every test but the HTTP/3 one runs against a server on 127.0.0.1, so none
+// of them needs the network or depends on a public service being up.
 class CurlClientTest : public Test {
  protected:
-  void SetUp() override {
-    curl_global_init(CURL_GLOBAL_DEFAULT);
+  static void SetUpTestSuite() { server_ = new LocalHttpServer(); }
 
-    valid_url = "https://httpbin.org/get";
-    post_url = "https://httpbin.org/post";
-    put_url = "https://httpbin.org/put";
-    delete_url = "https://httpbin.org/delete";
-    redirect_url = "https://httpbin.org/redirect/3";
-    timeout_url = "https://httpbin.org/delay/5";
-    invalid_url = "https://nonexistent-domain-12345.com";
-    large_data_url = "https://httpbin.org/bytes/102400";  // 100KB
-    auth_url = "https://httpbin.org/bearer";
-    headers_url = "https://httpbin.org/headers";
-    status_404_url = "https://httpbin.org/status/404";
-    status_500_url = "https://httpbin.org/status/500";
+  static void TearDownTestSuite() {
+    delete server_;
+    server_ = nullptr;
   }
 
-  void TearDown() override { curl_global_cleanup(); }
+  void SetUp() override {
+    valid_url = server_->Url("/get");
+    post_url = server_->Url("/post");
+    put_url = server_->Url("/put");
+    delete_url = server_->Url("/delete");
+    redirect_url = server_->Url("/redirect/3");
+    timeout_url = server_->Url("/delay/5");
+    // .invalid never resolves (RFC 2606).
+    invalid_url = "http://nonexistent-domain-12345.invalid/";
+    large_data_url = server_->Url("/bytes/102400");  // 100KB
+    auth_url = server_->Url("/bearer");
+    headers_url = server_->Url("/headers");
+    status_404_url = server_->Url("/status/404");
+    status_500_url = server_->Url("/status/500");
+  }
+
+  static LocalHttpServer* server_;
 
   std::string valid_url;
   std::string post_url;
@@ -96,6 +107,8 @@ class CurlClientTest : public Test {
     return form_data;
   }
 };
+
+LocalHttpServer* CurlClientTest::server_ = nullptr;
 
 TEST_F(CurlClientTest, BasicGETRequest) {
   CurlClient client;
@@ -394,7 +407,75 @@ TEST_F(CurlClientTest, StressTestAllMethods) {
   }
 }
 
+// A second request from the same client goes out on its first connection.
+TEST_F(CurlClientTest, ReusesItsConnection) {
+  CurlClient client;
+  client.Get(valid_url);
+  ASSERT_TRUE(client.IsSuccess());
+  const int before = server_->Connections();
+
+  client.Get(valid_url);
+  ASSERT_TRUE(client.IsSuccess());
+  EXPECT_EQ(client.GetResponseInfo().new_connections, 0);
+  EXPECT_EQ(server_->Connections(), before);
+}
+
+// So does one from another client: they share a connection cache.
+TEST_F(CurlClientTest, ClientsShareConnections) {
+  {
+    CurlClient first;
+    first.Get(valid_url);
+    ASSERT_TRUE(first.IsSuccess());
+  }
+  const int before = server_->Connections();
+
+  CurlClient second;
+  second.Post(post_url, GenerateFormData(2));
+  ASSERT_TRUE(second.IsSuccess());
+  EXPECT_EQ(second.GetResponseInfo().new_connections, 0);
+  EXPECT_EQ(server_->Connections(), before);
+}
+
+// The version a response came over is reported, and asking for HTTP/1.1 gets
+// it.  The local server speaks only HTTP/1.1, which every request falls back
+// to.
+TEST_F(CurlClientTest, ReportsTheHttpVersion) {
+  CurlClient client;
+  client.SetHttpVersion(HttpVersion::kHttp1_1);
+  client.Get(valid_url);
+  ASSERT_TRUE(client.IsSuccess());
+  EXPECT_EQ(client.GetResponseInfo().http_version, CURL_HTTP_VERSION_1_1);
+
+  // Asking for HTTP/3 on a server without it falls back rather than failing.
+  client.SetHttpVersion(HttpVersion::kHttp3);
+  client.Get(valid_url);
+  EXPECT_TRUE(client.IsSuccess());
+}
+
+// Against a public HTTP/3 server, to confirm HTTP/3 is actually negotiated
+// (#147).  It needs the network and a libcurl built with HTTP/3, so it runs
+// only with CURL_CLIENT_NETWORK_TESTS set and skips without HTTP/3.
+TEST_F(CurlClientTest, NegotiatesHttp3WhenAvailable) {
+  if (std::getenv("CURL_CLIENT_NETWORK_TESTS") == nullptr) {
+    GTEST_SKIP() << "set CURL_CLIENT_NETWORK_TESTS=1 to run network tests";
+  }
+  if (!CurlClient::SupportsHttp3()) {
+    GTEST_SKIP() << "this libcurl has no HTTP/3 (or is older than 7.88)";
+  }
+  CurlClient client;
+  client.SetHttpVersion(HttpVersion::kHttp3);
+  client.Get("https://cloudflare-quic.com/");
+  ASSERT_TRUE(client.IsSuccess());
+  EXPECT_EQ(client.GetResponseInfo().http_version, CURL_HTTP_VERSION_3);
+}
+
 int main(int argc, char** argv) {
   InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
+  // As the shell's main() does: logging starts before any thread logs.  The
+  // client logs from the concurrent tests' threads, and its default context
+  // is only safe to share once it is open.
+  IHS_LOGGING_START("TEST", "curl client test");
+  const int result = RUN_ALL_TESTS();
+  IHS_LOGGING_STOP();
+  return result;
 }
