@@ -79,9 +79,18 @@ class VideoPlayer {
               std::string uri,
               std::map<std::string, std::string> http_headers,
               const MediaInfo& info);
+  // Releases whatever the player still holds.  Dispose() has normally done
+  // this already; a player whose constructor failed has had no Dispose().
   ~VideoPlayer();
 
-  void Dispose();
+  // Takes |player| from its owner and tears it down.  The parts the platform
+  // thread owns (the texture, the GL objects, the event channel) go now, on
+  // the calling platform thread.  The pipeline goes on the GLib context its
+  // bus watch and audio monitor run on, which then deletes the player: a bus
+  // message or audio callback already running there finishes first, and none
+  // runs after.  The platform thread never waits for that context, whose
+  // callbacks may themselves be waiting for the platform thread.
+  static void Dispose(std::unique_ptr<VideoPlayer> player);
   void SetLooping(bool isLooping);
   void SetVolume(double volume);
   void SetPlaybackSpeed(double playbackSpeed);
@@ -232,6 +241,15 @@ class VideoPlayer {
   std::atomic<bool> is_initialized_{false};
   std::atomic<bool> sent_initialized_{false};
   void SetBuffering(bool buffering);
+
+  // Dispose's two halves; each runs once, and the destructor runs whichever
+  // is left.  ReleaseOnPlatform runs on the platform thread, ReleasePipeline
+  // on context_ (or on the platform thread for a player that never got a bus
+  // watch).
+  void ReleaseOnPlatform();
+  void ReleasePipeline();
+  bool released_on_platform_{false};
+  bool released_pipeline_{false};
 
   // udev monitor for audio device hotplug
   struct udev* udev_{};

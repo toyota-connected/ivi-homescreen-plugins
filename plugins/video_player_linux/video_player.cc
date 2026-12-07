@@ -442,31 +442,65 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
 }
 
 VideoPlayer::~VideoPlayer() {
-  if (m_valid) {
-    Dispose();
-  }
+  ReleaseOnPlatform();
+  ReleasePipeline();
 }
 
-void VideoPlayer::Dispose() {
+void VideoPlayer::Dispose(std::unique_ptr<VideoPlayer> player) {
+  if (!player) {
+    return;
+  }
   IHS_DEBUG("[VideoPlayer] Dispose");
+  player->ReleaseOnPlatform();
+  if (player->bus_source_ == nullptr) {
+    // No bus watch, so nothing of this player runs on context_.
+    return;
+  }
+  // g_source_remove() and g_signal_handler_disconnect() do not wait for a
+  // callback already running, so the pipeline is released where the bus watch
+  // and the audio monitor run: once this runs, none of them is running, and
+  // releasing them here keeps any from starting.  Called with context_ free,
+  // GLib may run it at once on this thread, which is as safe: the context is
+  // held for it.
+  GMainContext* context = player->context_;
+  g_main_context_invoke_full(
+      context, G_PRIORITY_DEFAULT,
+      [](gpointer data) -> gboolean {
+        delete static_cast<VideoPlayer*>(data);
+        return G_SOURCE_REMOVE;
+      },
+      player.release(), nullptr);
+}
+
+void VideoPlayer::ReleaseOnPlatform() {
   m_valid = false;
   is_initialized_ = false;
-  StopAudioMonitor();
+  if (released_on_platform_) {
+    return;
+  }
+  released_on_platform_ = true;
+
+  // The stream handler's callbacks use this player; a listen or cancel from
+  // Dart after it is gone must find no handler.
+  if (event_channel_) {
+    event_channel_->SetStreamHandler(nullptr);
+    event_channel_ = nullptr;
+  }
 
   std::lock_guard buffer_lock(buffer_mutex_);
 
-  if (bus_ && on_bus_msg_id_) {
-    g_signal_handler_disconnect(G_OBJECT(bus_), on_bus_msg_id_);
-    on_bus_msg_id_ = 0;
-  }
   if (sink_ && handoff_handler_id_) {
     g_signal_handler_disconnect(G_OBJECT(sink_), handoff_handler_id_);
+    handoff_handler_id_ = 0;
   }
   if (playbin_ && source_setup_id_) {
     g_signal_handler_disconnect(G_OBJECT(playbin_), source_setup_id_);
     source_setup_id_ = 0;
   }
 
+  // Stops the streaming threads, so no handoff is using the shader or the
+  // ring below.  A bus message still being handled may set the state again;
+  // ReleasePipeline stops it for good.
   if (playbin_) {
     gst_element_set_state(playbin_, GST_STATE_NULL);
   }
@@ -499,7 +533,13 @@ void VideoPlayer::Dispose() {
     }
   }
 
-  if (has_video_ && vk_texture_) {
+  if (has_video_ && vk_texture_ && m_texture_id < 0) {
+    // Registration failed (a constructor that returned early): the engine
+    // never had the texture.
+    std::lock_guard gst_lock(gst_mutex_);
+    vk_texture_.reset();
+    vk_ring_.reset();
+  } else if (has_video_ && vk_texture_) {
     // No handoff may be using the ring while it is handed off.
     std::lock_guard gst_lock(gst_mutex_);
     // The engine may still be sampling an image.  The completion runs once
@@ -518,6 +558,15 @@ void VideoPlayer::Dispose() {
     m_registrar->texture_registrar()->UnregisterTexture(m_texture_id);
     m_texture_id = 0;
   }
+}
+
+void VideoPlayer::ReleasePipeline() {
+  if (released_pipeline_) {
+    return;
+  }
+  released_pipeline_ = true;
+
+  StopAudioMonitor();
 
   // Release the pipeline. The bus watch attached to the (long-lived) main
   // context held the bus, and nothing released playbin_ at all: every
@@ -529,19 +578,38 @@ void VideoPlayer::Dispose() {
     bus_source_ = nullptr;
   }
   if (bus_) {
+    if (on_bus_msg_id_) {
+      g_signal_handler_disconnect(G_OBJECT(bus_), on_bus_msg_id_);
+      on_bus_msg_id_ = 0;
+    }
     gst_object_unref(bus_);
     bus_ = nullptr;
   }
+  // A constructor that failed part way leaves the video elements it had made
+  // but not yet handed on still floating: no bin, and so nothing else, will
+  // release them.  Checked before the pipeline goes, since an element it owns
+  // goes with it.  The children go first, then the bin holding the rest.
+  for (GstElement** e :
+       {&sink_, &hw_convert_, &video_convert_, &video_scale_, &pipeline_}) {
+    if (*e != nullptr && g_object_is_floating(*e)) {
+      gst_object_unref(*e);
+      *e = nullptr;
+    }
+  }
   if (playbin_) {
+    gst_element_set_state(playbin_, GST_STATE_NULL);
     gst_object_unref(playbin_);
     playbin_ = nullptr;
   }
+  // The rest went with the pipeline that owned them.
+  sink_ = hw_convert_ = video_convert_ = video_scale_ = pipeline_ = nullptr;
+  audio_bin_ = audio_convert_ = audio_resample_ = audio_scaletempo_ = nullptr;
+  audio_capsfilter_ = equalizer_ = videobalance_ = nullptr;
 
   {
     std::lock_guard event_lock(event_mutex_);
     event_sink_ = nullptr;
   }
-  event_channel_ = nullptr;
 }
 
 void VideoPlayer::SetLooping(const bool isLooping) {
@@ -1315,7 +1383,10 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj,
                             GstBuffer* buffer,
                             bool* first_frame) {
   std::lock_guard lock(obj->gst_mutex_);
-  if (obj->info_.finfo == nullptr) {
+  // Checked again under the lock Dispose releases the shader and the ring
+  // under: a frame that got past the first check as Dispose began must not
+  // use them.
+  if (!obj->m_valid || obj->info_.finfo == nullptr) {
     return;
   }
   if (obj->vk_ring_) {
@@ -1511,6 +1582,10 @@ gboolean VideoPlayer::OnBusMessage(GstBus* /* bus */,
                                    GstMessage* msg,
                                    void* user_data) {
   auto obj = static_cast<VideoPlayer*>(user_data);
+  if (!obj->m_valid) {
+    // Disposed: the pipeline is on its way out, and nothing more is reported.
+    return TRUE;
+  }
   switch (GST_MESSAGE_TYPE(msg)) {
     case GST_MESSAGE_ERROR:
       obj->OnMediaError(msg);
