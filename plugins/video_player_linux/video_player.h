@@ -291,7 +291,18 @@ class VideoPlayer {
 
   // The internal Flutter event sink instance, used to send events to the Dart
   // side.
-  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink_;
+  // Shared so a send can run without event_mutex_: a send from a GStreamer or
+  // GLib thread waits for the platform thread, which takes event_mutex_ to
+  // attach or drop the sink.  A sink replaced meanwhile lives until that send
+  // is done with it.
+  std::shared_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink_;
+
+  // The current sink, or null; taken under event_mutex_, used without it.
+  std::shared_ptr<flutter::EventSink<flutter::EncodableValue>>
+  CurrentEventSink() {
+    std::lock_guard event_lock(event_mutex_);
+    return event_sink_;
+  }
 
   /**
    * @brief Callback called when fakesink receives new frame data
@@ -323,6 +334,10 @@ class VideoPlayer {
                               GstBuffer* buffer,
                               GstPad* pad,
                               void* user_data);
+
+  // handoff_handler's work, under gst_mutex_.  Sets |first_frame| when this is
+  // the first frame shown, for the caller to report once the lock is released.
+  static void DrawFrame(VideoPlayer* obj, GstBuffer* buffer, bool* first_frame);
 
   static gboolean OnBusMessage(GstBus* bus, GstMessage* msg, void* user_data);
 

@@ -592,9 +592,9 @@ void VideoPlayer::Pause() {
     const GstStateChangeReturn ret =
         gst_element_set_state(playbin_, GST_STATE_PAUSED);
     if (ret == GST_STATE_CHANGE_FAILURE) {
-      std::lock_guard event_lock(event_mutex_);
-      if (event_sink_) {
-        event_sink_->Error("[VideoPlayer] Unable to Pause Transport.");
+      const auto sink = CurrentEventSink();
+      if (sink) {
+        sink->Error("[VideoPlayer] Unable to Pause Transport.");
       }
       return;
     }
@@ -613,8 +613,8 @@ int64_t VideoPlayer::GetPosition() {
 }
 
 void VideoPlayer::SendBufferingUpdate() {
-  std::lock_guard event_lock(event_mutex_);
-  if (!event_sink_) {
+  const auto sink = CurrentEventSink();
+  if (!sink) {
     return;
   }
   auto values = flutter::EncodableList();
@@ -643,7 +643,7 @@ void VideoPlayer::SendBufferingUpdate() {
        {flutter::EncodableValue("values"),
         flutter::EncodableValue(std::in_place_type<flutter::EncodableList>,
                                 std::move(values))}});
-  event_sink_->Success(flutter::EncodableValue(
+  sink->Success(flutter::EncodableValue(
       std::in_place_type<flutter::EncodableMap>, std::move(res)));
 }
 
@@ -725,14 +725,14 @@ void VideoPlayer::Init(flutter::BinaryMessenger* messenger) {
 }
 
 void VideoPlayer::SetBuffering(const bool buffering) {
-  std::lock_guard event_lock(event_mutex_);
-  if (event_sink_) {
+  const auto sink = CurrentEventSink();
+  if (sink) {
     IHS_DEBUG("[VideoPlayer] SetBuffering: {}", buffering);
     auto res = flutter::EncodableMap(
         {{flutter::EncodableValue("event"),
           flutter::EncodableValue(buffering ? "bufferingStart"
                                             : "bufferingEnd")}});
-    event_sink_->Success(flutter::EncodableValue(
+    sink->Success(flutter::EncodableValue(
         std::in_place_type<flutter::EncodableMap>, std::move(res)));
   }
 }
@@ -963,12 +963,12 @@ void VideoPlayer::OnPlaybackEnded() {
     gst_element_set_state(playbin_, GST_STATE_PLAYING);
     return;
   }
-  std::lock_guard event_lock(event_mutex_);
-  if (event_sink_) {
+  const auto sink = CurrentEventSink();
+  if (sink) {
     IHS_DEBUG("[VideoPlayer] OnPlaybackEnded");
     auto res = flutter::EncodableMap({{flutter::EncodableValue("event"),
                                        flutter::EncodableValue("completed")}});
-    event_sink_->Success(flutter::EncodableValue(
+    sink->Success(flutter::EncodableValue(
         std::in_place_type<flutter::EncodableMap>, std::move(res)));
   }
 }
@@ -1029,9 +1029,9 @@ void VideoPlayer::OnMediaError(GstMessage* msg) {
   }
   g_clear_error(&err);
 
-  std::lock_guard event_lock(event_mutex_);
-  if (event_sink_) {
-    event_sink_->Error("VideoPlayerError", error_msg);
+  const auto sink = CurrentEventSink();
+  if (sink) {
+    sink->Error("VideoPlayerError", error_msg);
   }
 }
 
@@ -1044,8 +1044,8 @@ void VideoPlayer::OnMediaDurationChange() {
 }
 
 void VideoPlayer::SendInitialized() {
-  std::lock_guard event_lock(event_mutex_);
-  if (!event_sink_) {
+  const auto sink = CurrentEventSink();
+  if (!sink) {
     return;
   }
   auto event = flutter::EncodableMap(
@@ -1065,7 +1065,7 @@ void VideoPlayer::SendInitialized() {
   event.insert({flutter::EncodableValue("isAudioOnly"),
                 flutter::EncodableValue(!has_video_)});
 
-  event_sink_->Success(flutter::EncodableValue(
+  sink->Success(flutter::EncodableValue(
       std::in_place_type<flutter::EncodableMap>, std::move(event)));
 }
 
@@ -1302,6 +1302,18 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
     return;
   }
 
+  // Sent once gst_mutex_ is released: a send from this thread waits for the
+  // platform thread, and Dispose takes gst_mutex_ there.
+  bool first_frame = false;
+  DrawFrame(obj, buffer, &first_frame);
+  if (first_frame) {
+    obj->SendInitialized();
+  }
+}
+
+void VideoPlayer::DrawFrame(VideoPlayer* obj,
+                            GstBuffer* buffer,
+                            bool* first_frame) {
   std::lock_guard lock(obj->gst_mutex_);
   if (obj->info_.finfo == nullptr) {
     return;
@@ -1334,7 +1346,7 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
     if (uploaded) {
       if (!obj->sent_initialized_) {
         obj->sent_initialized_ = true;
-        obj->SendInitialized();
+        *first_frame = true;
       }
       registrar->MarkTextureFrameAvailable(obj->m_texture_id);
     }
@@ -1403,7 +1415,7 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
     if (drawn) {
       if (!obj->sent_initialized_) {
         obj->sent_initialized_ = true;
-        obj->SendInitialized();
+        *first_frame = true;
       }
       obj->m_registrar->texture_registrar()->MarkTextureFrameAvailable(
           obj->m_texture_id);
@@ -1484,7 +1496,7 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
     // doesn't display stale GL content before real video arrives.
     if (!obj->sent_initialized_) {
       obj->sent_initialized_ = true;
-      obj->SendInitialized();
+      *first_frame = true;
     }
 
     obj->m_registrar->texture_registrar()->MarkTextureFrameAvailable(
@@ -2046,21 +2058,21 @@ void VideoPlayer::HandleAlbumArt(GstSample* sample) {
 
 void VideoPlayer::SendAlbumArt(const std::vector<uint8_t>& bytes,
                                const std::string& mime) {
-  std::lock_guard event_lock(event_mutex_);
-  if (!event_sink_)
+  const auto sink = CurrentEventSink();
+  if (!sink)
     return;
   auto map = flutter::EncodableMap{
       {flutter::EncodableValue("event"), flutter::EncodableValue("albumArt")},
       {flutter::EncodableValue("mimeType"), flutter::EncodableValue(mime)},
       {flutter::EncodableValue("data"), flutter::EncodableValue(bytes)},
   };
-  event_sink_->Success(flutter::EncodableValue(
+  sink->Success(flutter::EncodableValue(
       std::in_place_type<flutter::EncodableMap>, std::move(map)));
 }
 
 void VideoPlayer::SendMediaMetadata() {
-  std::lock_guard event_lock(event_mutex_);
-  if (!event_sink_)
+  const auto sink = CurrentEventSink();
+  if (!sink)
     return;
   auto map = flutter::EncodableMap{
       {flutter::EncodableValue("event"),
@@ -2074,13 +2086,13 @@ void VideoPlayer::SendMediaMetadata() {
       {flutter::EncodableValue("trackNumber"),
        flutter::EncodableValue(track_number_)},
   };
-  event_sink_->Success(flutter::EncodableValue(
+  sink->Success(flutter::EncodableValue(
       std::in_place_type<flutter::EncodableMap>, std::move(map)));
 }
 
 void VideoPlayer::SendAudioInfo() {
-  std::lock_guard event_lock(event_mutex_);
-  if (!event_sink_)
+  const auto sink = CurrentEventSink();
+  if (!sink)
     return;
   auto map = flutter::EncodableMap{
       {flutter::EncodableValue("event"), flutter::EncodableValue("audioInfo")},
@@ -2090,7 +2102,7 @@ void VideoPlayer::SendAudioInfo() {
       {flutter::EncodableValue("sampleRate"),
        flutter::EncodableValue(audio_sample_rate_)},
   };
-  event_sink_->Success(flutter::EncodableValue(
+  sink->Success(flutter::EncodableValue(
       std::in_place_type<flutter::EncodableMap>, std::move(map)));
 }
 
