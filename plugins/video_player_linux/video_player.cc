@@ -220,6 +220,8 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     m_valid = false;
     return;
   }
+  // Owned by this player (released in Dispose), not floating.
+  gst_object_ref_sink(playbin_);
   g_object_set(playbin_, "uri", uri_.c_str(), nullptr);
 
   if (!http_headers_.empty()) {
@@ -422,6 +424,9 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
   }
 
   bus_ = gst_element_get_bus(playbin_);
+  // Kept (bus_source_) so Dispose can destroy it: attached, the source holds
+  // the bus, and the bus its GstPoll socket pair, for as long as context_
+  // lives.
   GSource* bus_source = gst_bus_create_watch(bus_);
   // GstBus source dispatch calls the callback with (GstBus*, GstMessage*,
   // gpointer) arguments matching gst_bus_async_signal_func's signature.
@@ -431,7 +436,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
                             reinterpret_cast<void*>(gst_bus_async_signal_func)),
                         nullptr, nullptr);
   g_source_attach(bus_source, context_);
-  g_source_unref(bus_source);
+  bus_source_ = bus_source;
   on_bus_msg_id_ = g_signal_connect(
       bus_, "message", reinterpret_cast<GCallback>(OnBusMessage), this);
 }
@@ -452,6 +457,7 @@ void VideoPlayer::Dispose() {
 
   if (bus_ && on_bus_msg_id_) {
     g_signal_handler_disconnect(G_OBJECT(bus_), on_bus_msg_id_);
+    on_bus_msg_id_ = 0;
   }
   if (sink_ && handoff_handler_id_) {
     g_signal_handler_disconnect(G_OBJECT(sink_), handoff_handler_id_);
@@ -513,9 +519,22 @@ void VideoPlayer::Dispose() {
     m_texture_id = 0;
   }
 
+  // Release the pipeline. The bus watch attached to the (long-lived) main
+  // context held the bus, and nothing released playbin_ at all: every
+  // disposed player kept its whole pipeline, its bus and the bus's GstPoll
+  // socket pair.
+  if (bus_source_) {
+    g_source_destroy(bus_source_);
+    g_source_unref(bus_source_);
+    bus_source_ = nullptr;
+  }
   if (bus_) {
     gst_object_unref(bus_);
     bus_ = nullptr;
+  }
+  if (playbin_) {
+    gst_object_unref(playbin_);
+    playbin_ = nullptr;
   }
 
   {

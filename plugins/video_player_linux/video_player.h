@@ -196,6 +196,8 @@ class VideoPlayer {
   std::atomic<double> rate_{-2.0};
   std::atomic<double> pending_rate_{1.0};
   GstBus* bus_{};
+  // The bus watch attached to context_; destroyed in Dispose.
+  GSource* bus_source_{};
 
   // Custom audio sink bin elements (audioconvert → audioresample →
   // capsfilter → real sink). Owned by the bin once added.
