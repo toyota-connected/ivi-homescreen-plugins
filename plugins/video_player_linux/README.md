@@ -95,6 +95,15 @@ Environment variables:
 * `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` keeps the sink from providing the
   pipeline clock: video is paced by the system clock and the sink slaves to
   it.
+* `VIDEO_PLAYER_AUDIO_CHANNELS` sets the output channel count, 1 to 8
+  (default 2).  `audioconvert` mixes the stream up or down to it.
+* `VIDEO_PLAYER_AUDIO_REORDER_MODE` sets `audioconvert`'s
+  `input-channels-reorder-mode`: 0 never reorders (default), 1 reorders only
+  unpositioned channels, 2 always reorders.
+* `VIDEO_PLAYER_AUDIO_REORDER` sets the order such channels are taken to be
+  in (`input-channels-reorder`): 0 GStreamer, 1 SMPTE (default), 2 CINE,
+  3 AC3, 4 AAC.  Only read when `audioconvert` has these properties
+  (GStreamer 1.26 and later).
 
 With a soundtrack, playbin paces video by the audio sink's clock.  An ALSA
 dmix advances its clock a period at a time, and with long periods video
