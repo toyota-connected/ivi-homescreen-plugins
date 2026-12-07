@@ -82,6 +82,48 @@ rank primary + 1, and reading `v4l2h264dec`'s frames on the CPU runs below
 GST_PLUGIN_FEATURE_RANK=v4l2h264dec:NONE
 ```
 
+## Audio output
+
+The audio sink is the first that works of `pipewiresink`, `pulsesink`,
+`alsasink` and `autoaudiosink`, logged as `Selected audio sink: ...`.
+
+Environment variables:
+
+* `VIDEO_PLAYER_AUDIO_SINK` names a sink element to try first.
+* `VIDEO_PLAYER_AUDIO_DEVICE` sets the sink's `device` (an ALSA PCM name for
+  `alsasink`).
+* `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` keeps the sink from providing the
+  pipeline clock: video is paced by the system clock and the sink slaves to
+  it.
+* `VIDEO_PLAYER_AUDIO_CHANNELS` sets the output channel count, 1 to 8
+  (default 2).  `audioconvert` mixes the stream up or down to it.
+* `VIDEO_PLAYER_AUDIO_REORDER_MODE` sets `audioconvert`'s
+  `input-channels-reorder-mode`: 0 never reorders (default), 1 reorders only
+  unpositioned channels, 2 always reorders.
+* `VIDEO_PLAYER_AUDIO_REORDER` sets the order such channels are taken to be
+  in (`input-channels-reorder`): 0 GStreamer, 1 SMPTE (default), 2 CINE,
+  3 AC3, 4 AAC.  Only read when `audioconvert` has these properties
+  (GStreamer 1.26 and later).
+
+With a soundtrack, playbin paces video by the audio sink's clock.  An ALSA
+dmix advances its clock a period at a time, and with long periods video
+synced to it comes out in bursts.  On an i.MX 8M Mini (MAX98357A, dmix at
+48 kHz with its default 6000-frame / 125 ms periods), an 800x640 60 fps clip
+with AAC sound, intervals between rendered frames outside 8-25 ms:
+
+| Audio sink | Off the 60 fps beat | Longest gap |
+|---|---|---|
+| `alsasink` on the dmix | 96% | 123 ms |
+| `alsasink`, dmix with 1024-frame (21 ms) periods | 45% | 36 ms |
+| `alsasink`, `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` | 0% | 17 ms |
+| no audio | 0% | 17 ms |
+
+`pipewiresink` and `pulsesink` provide fine-grained clocks and do not need
+this.  The trade-off: with the system clock in charge the sink slaves by
+skew, so when the audio crystal drifts more than 40 ms against the system
+clock it drops or repeats a chunk.  At tens of ppm that is a small skip
+every ten minutes or so.
+
 ## Functional test case
 
 https://github.com/toyota-connected/tcna-packages/tree/v2.0/packages/video_player/video_player_linux/example
