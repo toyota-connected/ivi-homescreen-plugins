@@ -1820,6 +1820,18 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
       g_object_set(real_sink, "device", dev, nullptr);
     }
   }
+  // VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0: the sink does not provide the pipeline
+  // clock, so video is paced by the system clock and the sink slaves to it.
+  // An ALSA dmix with long periods advances its clock a period at a time, and
+  // video synced to it comes out in bursts (see README.md, Audio output).
+  if (const char* env = std::getenv("VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK");
+      env != nullptr && std::string_view(env) == "0") {
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(real_sink),
+                                     "provide-clock")) {
+      g_object_set(real_sink, "provide-clock", FALSE, nullptr);
+      ihs::log::info("[VideoPlayer] audio sink does not provide the clock");
+    }
+  }
 
   audio_convert_ = gst_element_factory_make("audioconvert", "audio-convert");
   audio_resample_ = gst_element_factory_make("audioresample", "audio-resample");
