@@ -41,7 +41,11 @@ void VideoPlayerPlugin::RegisterWithRegistrar(
   registrar->AddPlugin(std::move(plugin));
 }
 
-VideoPlayerPlugin::~VideoPlayerPlugin() = default;
+VideoPlayerPlugin::~VideoPlayerPlugin() {
+  for (auto& [id, player] : videoPlayers) {
+    VideoPlayer::Dispose(std::move(player));
+  }
+}
 
 VideoPlayerPlugin::VideoPlayerPlugin(flutter::PluginRegistrarDesktop* registrar)
     : registrar_(registrar) {
@@ -54,8 +58,8 @@ VideoPlayerPlugin::VideoPlayerPlugin(flutter::PluginRegistrarDesktop* registrar)
 }
 
 std::optional<FlutterError> VideoPlayerPlugin::Initialize() {
-  for (auto& [fst, snd] : videoPlayers) {
-    snd->Dispose();
+  for (auto& [id, player] : videoPlayers) {
+    VideoPlayer::Dispose(std::move(player));
   }
   videoPlayers.clear();
   return std::nullopt;
@@ -169,8 +173,8 @@ std::optional<FlutterError> VideoPlayerPlugin::Dispose(
     return FlutterError("player_not_found", "This player ID was not found");
   }
   if (searchPlayer->second->IsValid()) {
-    searchPlayer->second->Dispose();
-    videoPlayers.erase(texture_id);
+    VideoPlayer::Dispose(std::move(searchPlayer->second));
+    videoPlayers.erase(searchPlayer);
   }
 
   return {};

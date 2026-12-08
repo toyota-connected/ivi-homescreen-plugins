@@ -79,9 +79,18 @@ class VideoPlayer {
               std::string uri,
               std::map<std::string, std::string> http_headers,
               const MediaInfo& info);
+  // Releases whatever the player still holds.  Dispose() has normally done
+  // this already; a player whose constructor failed has had no Dispose().
   ~VideoPlayer();
 
-  void Dispose();
+  // Takes |player| from its owner and tears it down.  The parts the platform
+  // thread owns (the texture, the GL objects, the event channel) go now, on
+  // the calling platform thread.  The pipeline goes on the GLib context its
+  // bus watch and audio monitor run on, which then deletes the player: a bus
+  // message or audio callback already running there finishes first, and none
+  // runs after.  The platform thread never waits for that context, whose
+  // callbacks may themselves be waiting for the platform thread.
+  static void Dispose(std::unique_ptr<VideoPlayer> player);
   void SetLooping(bool isLooping);
   void SetVolume(double volume);
   void SetPlaybackSpeed(double playbackSpeed);
@@ -233,6 +242,15 @@ class VideoPlayer {
   std::atomic<bool> sent_initialized_{false};
   void SetBuffering(bool buffering);
 
+  // Dispose's two halves; each runs once, and the destructor runs whichever
+  // is left.  ReleaseOnPlatform runs on the platform thread, ReleasePipeline
+  // on context_ (or on the platform thread for a player that never got a bus
+  // watch).
+  void ReleaseOnPlatform();
+  void ReleasePipeline();
+  bool released_on_platform_{false};
+  bool released_pipeline_{false};
+
   // udev monitor for audio device hotplug
   struct udev* udev_{};
   struct udev_monitor* udev_mon_{};
@@ -291,7 +309,18 @@ class VideoPlayer {
 
   // The internal Flutter event sink instance, used to send events to the Dart
   // side.
-  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink_;
+  // Shared so a send can run without event_mutex_: a send from a GStreamer or
+  // GLib thread waits for the platform thread, which takes event_mutex_ to
+  // attach or drop the sink.  A sink replaced meanwhile lives until that send
+  // is done with it.
+  std::shared_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink_;
+
+  // The current sink, or null; taken under event_mutex_, used without it.
+  std::shared_ptr<flutter::EventSink<flutter::EncodableValue>>
+  CurrentEventSink() {
+    std::lock_guard event_lock(event_mutex_);
+    return event_sink_;
+  }
 
   /**
    * @brief Callback called when fakesink receives new frame data
@@ -323,6 +352,10 @@ class VideoPlayer {
                               GstBuffer* buffer,
                               GstPad* pad,
                               void* user_data);
+
+  // handoff_handler's work, under gst_mutex_.  Sets |first_frame| when this is
+  // the first frame shown, for the caller to report once the lock is released.
+  static void DrawFrame(VideoPlayer* obj, GstBuffer* buffer, bool* first_frame);
 
   static gboolean OnBusMessage(GstBus* bus, GstMessage* msg, void* user_data);
 
