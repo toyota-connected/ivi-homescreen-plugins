@@ -14,8 +14,12 @@
 
 #include "comp_region.h"
 
-#include "../../view/flutter_view.h"
+#include <flutter/method_channel.h>
+#include <flutter/plugin_registrar.h>
+
 #include "engine.h"
+#include "flutter_desktop_engine_state.h"
+#include "view/flutter_view.h"
 
 void CompositorRegionPlugin::ClearGroups(const flutter::EncodableList& types,
                                          const FlutterView* view) {
@@ -90,45 +94,74 @@ flutter::EncodableValue CompositorRegionPlugin::HandleGroups(
   return flutter::EncodableValue(results);
 }
 
-void CompositorRegionPlugin::OnPlatformMessage(
-    const FlutterPlatformMessage* message,
-    void* userdata) {
-  const auto engine = static_cast<Engine*>(userdata);
-  auto& codec = flutter::StandardMethodCodec::GetInstance();
-  std::unique_ptr<std::vector<uint8_t>> result =
-      codec.EncodeErrorEnvelope("unhandled_method", "Unhandled Method");
-  const auto obj =
-      codec.DecodeMethodCall(message->message, message->message_size);
+namespace {
 
-  do {
-    if (kMethodMask != obj->method_name()) {
-      break;
+class CompositorRegionPluginImpl final : public flutter::Plugin {
+ public:
+  CompositorRegionPluginImpl(flutter::PluginRegistrar* registrar,
+                             FlutterDesktopEngineState* engine_state)
+      : engine_state_(engine_state),
+        channel_(registrar->messenger(),
+                 CompositorRegionPlugin::kChannelName,
+                 &flutter::StandardMethodCodec::GetInstance()) {
+    channel_.SetMethodCallHandler(
+        [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+               std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                   result) { HandleMethodCall(call, std::move(result)); });
+  }
+
+  ~CompositorRegionPluginImpl() override {
+    channel_.SetMethodCallHandler(nullptr);
+  }
+
+ private:
+  void HandleMethodCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    if (call.method_name() != CompositorRegionPlugin::kMethodMask) {
+      result->NotImplemented();
+      return;
     }
-    const auto args = std::get_if<flutter::EncodableMap>(obj->arguments());
+    const auto args = std::get_if<flutter::EncodableMap>(call.arguments());
     if (args == nullptr) {
-      result = codec.EncodeErrorEnvelope("argument_error", "Invalid Arguments");
-      break;
+      result->Error("argument_error", "Invalid Arguments");
+      return;
+    }
+    const auto* engine = engine_state_ ? engine_state_->engine : nullptr;
+    const auto* view = engine ? engine->GetView() : nullptr;
+    if (view == nullptr) {
+      result->Error("no_view", "No Flutter view available");
+      return;
     }
 
     /* Clear array */
-    auto it = args->find(flutter::EncodableValue(kArgClear));
+    auto it = args->find(
+        flutter::EncodableValue(CompositorRegionPlugin::kArgClear));
     if (it != args->end() && !it->second.IsNull()) {
-      ClearGroups(std::get<flutter::EncodableList>(it->second),
-                  engine->GetView());
+      CompositorRegionPlugin::ClearGroups(
+          std::get<flutter::EncodableList>(it->second), view);
     }
 
     /* Group array */
-    it = args->find(flutter::EncodableValue(kArgGroups));
+    it = args->find(
+        flutter::EncodableValue(CompositorRegionPlugin::kArgGroups));
     if (it == args->end() || it->second.IsNull()) {
-      const flutter::EncodableValue value;
-      result = codec.EncodeSuccessEnvelope(&value);
-      break;
+      result->Success();
+      return;
     }
-    const flutter::EncodableValue value = HandleGroups(
-        std::get<flutter::EncodableList>(it->second), engine->GetView());
-    result = codec.EncodeSuccessEnvelope(&value);
-  } while (false);
+    result->Success(CompositorRegionPlugin::HandleGroups(
+        std::get<flutter::EncodableList>(it->second), view));
+  }
 
-  engine->SendPlatformMessageResponse(message->response_handle, result->data(),
-                                      result->size());
+  FlutterDesktopEngineState* engine_state_;
+  flutter::MethodChannel<flutter::EncodableValue> channel_;
+};
+
+}  // namespace
+
+void CompositorRegionPlugin::RegisterWithRegistrar(
+    flutter::PluginRegistrar* registrar,
+    FlutterDesktopEngineState* engine_state) {
+  registrar->AddPlugin(
+      std::make_unique<CompositorRegionPluginImpl>(registrar, engine_state));
 }

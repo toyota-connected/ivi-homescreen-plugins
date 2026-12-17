@@ -20,6 +20,11 @@
 #include <shell/platform/embedder/embedder.h>
 
 class FlutterView;
+struct FlutterDesktopEngineState;
+
+namespace flutter {
+class PluginRegistrar;
+}
 
 class CompositorRegionPlugin {
  public:
@@ -53,17 +58,18 @@ class CompositorRegionPlugin {
   } REGION_T;
 
   /**
-   * @brief Handle a platform message from the Flutter engine.
-   * @param[in] message The message from the Flutter engine.
-   * @param[in] userdata The user data.
+   * @brief Register the `comp_region` method channel on the registrar.
+   * @param[in] registrar The plugin registrar.
+   * @param[in] engine_state Engine state; the view is resolved from it when a
+   * call arrives, so registration may happen before the view exists.
    * @return void
    * @relation
    * flutter
    */
-  static void OnPlatformMessage(const FlutterPlatformMessage* message,
-                                void* userdata);
+  static void RegisterWithRegistrar(flutter::PluginRegistrar* registrar,
+                                    FlutterDesktopEngineState* engine_state);
 
- private:
+ public:
   /**
    * @brief Handle a platform message per flutter view groups.
    * @param[in] groups flutter view groups.

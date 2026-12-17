@@ -20,6 +20,10 @@
 
 #include "config/plugins.h"
 
+#if ENABLE_PLUGIN_COMP_REGION
+#include "comp_region/include/comp_region/comp_region_plugin_c_api.h"
+#endif
+
 #if ENABLE_PLUGIN_LAYER_PLAYGROUND_VIEW
 namespace plugin_layer_playground_view {
 // Registers the ihs_pv PlatformViewRegistry factory for the demo box view. A
@@ -59,6 +63,10 @@ void PluginsApiRegisterPlugins(FlutterDesktopEngineRef engine) {
 #endif
 #if ENABLE_PLUGIN_GO_ROUTER
   GoRouterPluginCApiRegisterWithRegistrar(
+      FlutterDesktopGetPluginRegistrar(engine, ""));
+#endif
+#if ENABLE_PLUGIN_COMP_REGION
+  CompRegionPluginCApiRegisterWithRegistrar(
       FlutterDesktopGetPluginRegistrar(engine, ""));
 #endif
 #if ENABLE_PLUGIN_DESKTOP_WINDOW_LINUX
