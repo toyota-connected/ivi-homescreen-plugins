@@ -16,10 +16,11 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include <flutter/standard_method_codec.h>
 #include <shell/platform/embedder/embedder.h>
 
-class FlutterView;
 struct FlutterDesktopEngineState;
 
 namespace flutter {
@@ -32,7 +33,7 @@ class CompositorRegionPlugin {
 
   static constexpr char kMethodMask[] = "mask";
 
-  /* array of group index references */
+  /* array of mask types to clear: "input" and/or "opaque" */
   static constexpr char kArgClear[] = "clear";
 
   /* array */
@@ -41,15 +42,18 @@ class CompositorRegionPlugin {
   /* mask type - input or opaque */
   static constexpr char kArgGroupType[] = "type";
 
-  /* rectangle array */
+  /* rectangle array. An empty list makes the region empty: input becomes
+   * fully click-through, opaque becomes "nothing opaque". */
   static constexpr char kArgRegions[] = "regions";
 
-  /* members of rectangle array */
+  /* members of rectangle array, in Flutter logical pixels; the plugin scales
+   * them to Wayland surface coordinates with the view's pixel ratio. */
   static constexpr char kArgRegionX[] = "x";
   static constexpr char kArgRegionY[] = "y";
   static constexpr char kArgRegionWidth[] = "width";
   static constexpr char kArgRegionHeight[] = "height";
 
+  /* Wayland surface coordinates, as handed to FlutterView::SetRegion */
   typedef struct {
     int32_t x;
     int32_t y;
@@ -68,28 +72,4 @@ class CompositorRegionPlugin {
    */
   static void RegisterWithRegistrar(flutter::PluginRegistrar* registrar,
                                     FlutterDesktopEngineState* engine_state);
-
- public:
-  /**
-   * @brief Handle a platform message per flutter view groups.
-   * @param[in] groups flutter view groups.
-   * @param[in] view flutter view.
-   * @return flutter::EncodableValue
-   * @retval encoded value
-   * @relation
-   * flutter
-   */
-  static flutter::EncodableValue HandleGroups(
-      const flutter::EncodableList& groups,
-      const FlutterView* view);
-  /**
-   * @brief Clear flutter view groups.
-   * @param[in] types flutter view group types.
-   * @param[in] view flutter view.
-   * @return void
-   * @relation
-   * flutter
-   */
-  static void ClearGroups(const flutter::EncodableList& types,
-                          const FlutterView* view);
 };

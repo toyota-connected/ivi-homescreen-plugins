@@ -92,7 +92,7 @@ PLUGIN_OPTION(camera_pipewire "Include Camera Pipewire plugin" OFF)
 
 # Wayland input/opaque region masks over the `comp_region` channel. Defines
 # ENABLE_PLUGIN_COMP_REGION, which gates FlutterView::SetRegion/ClearRegion in
-# the shell. Wayland backend only.
+# the shell. Requires a Wayland backend; configure fails without one.
 PLUGIN_OPTION(comp_region "Include Compositor Region plugin" OFF)
 
 PLUGIN_OPTION(desktop_window_linux "Includes Desktop Window Linux Plugin" OFF)

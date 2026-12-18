@@ -1,3 +1,12 @@
+# comp_region sets Wayland surface regions, so it only makes sense with a
+# Wayland backend. Without one the shell's FlutterView has no window to apply
+# them to.
+if (NOT (BUILD_BACKEND_WAYLAND_EGL OR BUILD_BACKEND_WAYLAND_VULKAN))
+    message(FATAL_ERROR
+            "comp_region requires a Wayland backend "
+            "(BUILD_BACKEND_WAYLAND_EGL or BUILD_BACKEND_WAYLAND_VULKAN)")
+endif ()
+
 add_library(plugin_comp_region STATIC
         comp_region.cc
         comp_region.h
