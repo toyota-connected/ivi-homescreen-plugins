@@ -25,6 +25,7 @@
 #include "flutter_desktop_engine_state.h"
 #include "shell/libflutter_engine.h"
 #include "view/flutter_view.h"
+#include "wayland/window.h"
 
 namespace {
 
@@ -202,6 +203,21 @@ bool ParseRequest(const EncodableMap& args,
   return true;
 }
 
+// Ratio from Flutter logical px to Wayland surface coordinates. That is the
+// window's base pixel ratio: Flutter's own ratio is base * output scale, and
+// the surface is physical / output scale. FlutterView::PixelRatio() is private,
+// and shells that predate WaylandWindow::BasePixelRatio() expose nothing
+// equivalent, so those fall back to 1.0 (callers send surface coordinates).
+template <typename Window>
+auto BaseRatio(const Window& window, int)
+    -> decltype(static_cast<double>(window.BasePixelRatio())) {
+  return window.BasePixelRatio();
+}
+template <typename Window>
+double BaseRatio(const Window&, long) {
+  return 1.0;
+}
+
 class CompositorRegionPluginImpl final : public flutter::Plugin {
  public:
   CompositorRegionPluginImpl(flutter::PluginRegistrar* registrar,
@@ -251,15 +267,21 @@ class CompositorRegionPluginImpl final : public flutter::Plugin {
     }
     // Regions are Wayland surface state. On DRM or software backends there is
     // no window or display to apply them to.
-    if (view->GetWindow() == nullptr || view->GetDisplay() == nullptr) {
+    const auto window = view->GetWindow();
+    if (window == nullptr || view->GetDisplay() == nullptr) {
       result->Error("unsupported_backend",
                     "comp_region requires the Wayland backend");
       return;
     }
 
+    double ratio = BaseRatio(*window, 0);
+    if (!std::isfinite(ratio) || ratio <= 0.0) {
+      ratio = 1.0;
+    }
+
     Request request;
     std::string error;
-    if (!ParseRequest(*args, view->PixelRatio(), &request, &error)) {
+    if (!ParseRequest(*args, ratio, &request, &error)) {
       result->Error("argument_error", error);
       return;
     }
