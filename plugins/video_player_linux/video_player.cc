@@ -1895,22 +1895,14 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
       IHS_DEBUG("[VideoPlayer] audio sink {} unavailable", name);
       continue;
     }
-    // Trust pipewiresink and pulsesink — they're reliable on modern Linux
-    // and a state-change probe triggers a noisy "thread-loop recurse"
-    // warning from PipeWire. Only the unreliable fallbacks
-    // (alsasink, autoaudiosink, env-var override) get the READY probe.
-    const bool trusted = std::strcmp(name, "pipewiresink") == 0 ||
-                         std::strcmp(name, "pulsesink") == 0;
-    if (!trusted) {
-      GstStateChangeReturn ret =
-          gst_element_set_state(candidate, GST_STATE_READY);
-      if (ret == GST_STATE_CHANGE_FAILURE) {
-        IHS_DEBUG("[VideoPlayer] audio sink {} failed READY", name);
-        gst_element_set_state(candidate, GST_STATE_NULL);
-        gst_object_unref(candidate);
-        continue;
-      }
-      gst_element_set_state(candidate, GST_STATE_NULL);
+    // READY opens the device or connects to the server.
+    const GstStateChangeReturn ret =
+        gst_element_set_state(candidate, GST_STATE_READY);
+    gst_element_set_state(candidate, GST_STATE_NULL);
+    if (ret == GST_STATE_CHANGE_FAILURE) {
+      IHS_DEBUG("[VideoPlayer] audio sink {} failed READY", name);
+      gst_object_unref(candidate);
+      continue;
     }
     real_sink = candidate;
     picked = name;
@@ -1921,6 +1913,14 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
     return nullptr;
   }
   ihs::log::info("[VideoPlayer] Selected audio sink: {}", picked);
+  if (std::strcmp(picked, "autoaudiosink") == 0) {
+    // The last resort may be no real device: ALSA's null one takes samples as
+    // fast as they come, and paced by its clock a video runs several times too
+    // fast.  Pace the pipeline by the system clock; the sink slaves to it.
+    GstClock* clock = gst_system_clock_obtain();
+    gst_pipeline_use_clock(GST_PIPELINE(playbin_), clock);
+    gst_object_unref(clock);
+  }
   if (const char* dev = std::getenv("VIDEO_PLAYER_AUDIO_DEVICE")) {
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(real_sink), "device")) {
       g_object_set(real_sink, "device", dev, nullptr);

@@ -85,7 +85,9 @@ GST_PLUGIN_FEATURE_RANK=v4l2h264dec:NONE
 ## Audio output
 
 The audio sink is the first that works of `pipewiresink`, `pulsesink`,
-`alsasink` and `autoaudiosink`, logged as `Selected audio sink: ...`.
+`alsasink` and `autoaudiosink`, logged as `Selected audio sink: ...`. With
+`autoaudiosink` the system clock paces playback, as it may have picked a device
+that plays nothing.
 
 Environment variables:
 
