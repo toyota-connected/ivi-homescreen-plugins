@@ -15,12 +15,16 @@
  */
 
 // YuvToRgb against the 8-bit codes the standards give for white, black and
-// the primaries, so a mistake in the matrix cannot be repeated here.
+// the primaries, so a mistake in the matrix cannot be repeated here.  And
+// FillColorimetry by what videoconvert then makes of the frames.
 
 #include "dmabuf_import.h"
 
 #include <array>
+#include <string>
+#include <vector>
 
+#include <gst/video/video.h>
 #include <gtest/gtest.h>
 
 namespace {
@@ -104,5 +108,129 @@ INSTANTIATE_TEST_SUITE_P(Standards,
                          [](const auto& test) {
                            return std::string(test.param.name);
                          });
+
+// One 8x8 frame of luma |y| and neutral chroma through videoconvert, with its
+// caps filled in as the player does.  Returns the first |n| bytes at |at|.
+std::vector<int> Converted(const std::string& format,
+                           const std::string& colorimetry,
+                           const std::string& to,
+                           guint8 y,
+                           size_t at,
+                           size_t n) {
+  GstCaps* caps = gst_caps_from_string(
+      ("video/x-raw,width=8,height=8,framerate=30/1,format=" + format +
+       ",colorimetry=(string)" + colorimetry)
+          .c_str());
+  GstVideoInfo info;
+  EXPECT_TRUE(gst_video_info_from_caps(&info, caps));
+  GstVideoColorimetry color{};
+  if (video_player_linux::dmabuf_import::FillColorimetry(caps, color)) {
+    gchar* text = gst_video_colorimetry_to_string(&color);
+    gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, text, nullptr);
+    g_free(text);
+  }
+  GstBuffer* buffer = gst_buffer_new_allocate(nullptr, info.size, nullptr);
+  gst_buffer_memset(buffer, 0, 128, info.size);
+  gst_buffer_memset(buffer, 0, y, 64);
+  GstSample* in = gst_sample_new(buffer, caps, nullptr, nullptr);
+  GstCaps* out_caps =
+      to == "NV12" ? video_player_linux::dmabuf_import::YuvCaps(caps, "NV12")
+                   : gst_caps_from_string(("video/x-raw,format=" + to).c_str());
+  GstSample* out =
+      gst_video_convert_sample(in, out_caps, 5 * GST_SECOND, nullptr);
+  std::vector<int> bytes;
+  if (out) {
+    std::vector<guint8> raw(n);
+    gst_buffer_extract(gst_sample_get_buffer(out), at, raw.data(), n);
+    bytes.assign(raw.begin(), raw.end());
+    gst_sample_unref(out);
+  }
+  gst_caps_unref(out_caps);
+  gst_sample_unref(in);
+  gst_buffer_unref(buffer);
+  gst_caps_unref(caps);
+  return bytes;
+}
+
+class Untagged : public testing::TestWithParam<const char*> {
+ protected:
+  static void SetUpTestSuite() { gst_init(nullptr, nullptr); }
+};
+
+TEST_P(Untagged, GrayStaysGray) {
+  const std::vector<int> neutral(8, 128);
+  for (const int y : {0, 16, 200, 255}) {
+    const auto level = static_cast<guint8>(y);
+    EXPECT_EQ(Converted("GRAY8", GetParam(), "NV12", level, 64, 8), neutral);
+    // As is, whatever the range.
+    EXPECT_EQ(Converted("GRAY8", GetParam(), "NV12", level, 0, 8),
+              std::vector<int>(8, y));
+    EXPECT_EQ(Converted("GRAY8", GetParam(), "RGBA", level, 0, 3),
+              std::vector<int>(3, y));
+  }
+}
+
+// FFV1 and AV1 decoders send the first; the rest have primaries or no range.
+INSTANTIATE_TEST_SUITE_P(Colorimetry,
+                         Untagged,
+                         testing::Values("1:0:0:0", "0:0:0:0", "1:0:5:1"));
+
+TEST(UntaggedYuv, KeepsItsRange) {
+  gst_init(nullptr, nullptr);
+  EXPECT_EQ(Converted("I420", "1:0:0:0", "RGBA", 16, 0, 3),
+            std::vector<int>(3, 16));
+  EXPECT_EQ(Converted("I420", "2:0:0:0", "RGBA", 16, 0, 3),
+            std::vector<int>(3, 0));
+  EXPECT_EQ(Converted("I420", "0:0:0:0", "RGBA", 16, 0, 3),
+            std::vector<int>(3, 0));
+}
+
+// FillColorimetry's answer for |caps| as text, empty if it had none.
+std::string Filled(const char* caps_text) {
+  GstCaps* caps = gst_caps_from_string(caps_text);
+  GstVideoColorimetry color{};
+  std::string result;
+  if (video_player_linux::dmabuf_import::FillColorimetry(caps, color)) {
+    gchar* text = gst_video_colorimetry_to_string(&color);
+    result = text;
+    g_free(text);
+  }
+  gst_caps_unref(caps);
+  return result;
+}
+
+TEST(YuvCaps, GrayKeepsItsRange) {
+  gst_init(nullptr, nullptr);
+  const auto asked = [](const std::string& rest) {
+    GstCaps* caps = gst_caps_from_string(
+        ("video/x-raw,width=64,height=64,format=" + rest).c_str());
+    GstCaps* yuv = video_player_linux::dmabuf_import::YuvCaps(caps, "NV12");
+    const gchar* text =
+        gst_structure_get_string(gst_caps_get_structure(yuv, 0), "colorimetry");
+    const std::string result = text ? text : "";
+    gst_caps_unref(yuv);
+    gst_caps_unref(caps);
+    return result;
+  };
+  EXPECT_EQ(asked("GRAY8"), "1:4:0:0");
+  EXPECT_EQ(asked("GRAY8,colorimetry=(string)1:4:0:0"), "1:4:0:0");
+  EXPECT_EQ(asked("GRAY16_LE,colorimetry=(string)2:4:0:0"), "2:4:0:0");
+  EXPECT_EQ(asked("I420,colorimetry=(string)1:4:0:0"), "");
+}
+
+TEST(FillColorimetry, FillsOnlyWhatIsMissing) {
+  gst_init(nullptr, nullptr);
+  const std::string sd = "video/x-raw,width=640,height=360,format=";
+  const std::string hd = "video/x-raw,width=1920,height=1080,format=";
+  EXPECT_EQ(Filled((sd + "NV12,colorimetry=bt709").c_str()), "");
+  EXPECT_EQ(Filled((sd + "NV12").c_str()), "");
+  EXPECT_EQ(Filled((sd + "GRAY8").c_str()), "");
+  EXPECT_EQ(Filled((sd + "RGBA,colorimetry=(string)1:0:0:0").c_str()), "");
+  EXPECT_EQ(Filled((sd + "NV12,colorimetry=(string)1:0:0:0").c_str()),
+            "1:4:0:0");
+  EXPECT_EQ(Filled((hd + "NV12,colorimetry=(string)1:0:0:0").c_str()),
+            "1:3:0:0");
+  EXPECT_EQ(Filled((hd + "NV12,colorimetry=(string)0:3:5:1").c_str()), "bt709");
+}
 
 }  // namespace

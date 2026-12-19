@@ -371,6 +371,13 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       m_valid = false;
       return;
     }
+    GstElement* frame_filter = gst_element_factory_make("capsfilter", nullptr);
+    if (!frame_filter) {
+      ihs::log::error("[VideoPlayer] Failed to create capsfilter element");
+      gst_caps_unref(caps);
+      m_valid = false;
+      return;
+    }
     // Phase 2: scaling algorithm via env var. 1=bilinear (default).
     int scale_method = 1;
     if (const char* env = std::getenv("VIDEO_PLAYER_SCALE_METHOD")) {
@@ -406,22 +413,26 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       }
     }
 
-    if (vk_ring_) {
-      GstPad* convert_sink = gst_element_get_static_pad(video_convert_, "sink");
-      gst_pad_add_probe(convert_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-                        OnConvertCaps, nullptr, nullptr);
-      gst_object_unref(convert_sink);
-    } else {
+    g_object_set(frame_filter, "caps", caps, nullptr);
+    gst_bin_add(GST_BIN(pipeline_), frame_filter);
+    gst_caps_unref(caps);
+
+    GstPad* convert_sink = gst_element_get_static_pad(video_convert_, "sink");
+    gst_pad_add_probe(convert_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                      OnConvertCaps, vk_ring_ ? nullptr : frame_filter,
+                      nullptr);
+    gst_object_unref(convert_sink);
+    if (!vk_ring_) {
       GstPad* frame_pad = gst_element_get_static_pad(sink_, "sink");
       gst_pad_add_probe(frame_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
                         OnFrameCaps, this, nullptr);
       gst_object_unref(frame_pad);
     }
-    if (!gst_element_link_filtered(video_convert_, video_scale_, caps)) {
+    if (!gst_element_link_many(video_convert_, frame_filter, video_scale_,
+                               nullptr)) {
       ihs::log::error(
           "[VideoPlayer] Failed to link videoconvert with videoscale");
     }
-    gst_caps_unref(caps);
 
     if (!gst_element_link_filtered(video_scale_, sink_, scale)) {
       ihs::log::error("[VideoPlayer] Failed to link videoscale with fakesink");
@@ -1419,22 +1430,22 @@ GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
 
 GstPadProbeReturn VideoPlayer::OnConvertCaps(GstPad* /* pad */,
                                              GstPadProbeInfo* info,
-                                             gpointer /* user_data */) {
+                                             gpointer user_data) {
   GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
   if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) {
     return GST_PAD_PROBE_OK;
   }
   GstCaps* caps = nullptr;
   gst_event_parse_caps(event, &caps);
-  GstVideoInfo video;
-  if (!gst_video_info_from_caps(&video, caps) ||
-      !GST_VIDEO_INFO_IS_YUV(&video) ||
-      GST_VIDEO_INFO_COLORIMETRY(&video).range !=
-          GST_VIDEO_COLOR_RANGE_UNKNOWN) {
+  if (user_data) {
+    GstCaps* yuv = dmabuf_import::YuvCaps(caps, "NV12");
+    g_object_set(user_data, "caps", yuv, nullptr);
+    gst_caps_unref(yuv);
+  }
+  GstVideoColorimetry color{};
+  if (!dmabuf_import::FillColorimetry(caps, color)) {
     return GST_PAD_PROBE_OK;
   }
-  GstVideoColorimetry color = GST_VIDEO_INFO_COLORIMETRY(&video);
-  color.range = GST_VIDEO_COLOR_RANGE_16_235;
   gchar* text = gst_video_colorimetry_to_string(&color);
   caps = gst_caps_copy(caps);
   gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, text, nullptr);
