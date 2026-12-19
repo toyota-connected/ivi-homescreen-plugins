@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.0.3
+
+One fix for `video_player_linux`. Update if you use v3.0.2 with PipeWire.
+
+- with PipeWire, the pitch no longer wavers. v3.0.2 had PipeWire resample the
+  sound to keep up with the system clock, and its correction overshoots (#325)
+
+Sound can again fall behind over a long video if the output's clock is slower
+than the system's. On a USB sound card it stayed within about 22 ms for 20
+minutes.
+
 ## v3.0.2
 
 Fixes for `video_player_linux`. Nothing else changes. Update if you use v3.0.1:
@@ -16,7 +27,8 @@ it can hang with PipeWire, and when an app sets a channel mix.
   running. With 1.4, a video started after the output was idle could race to its
   end or stall (#317, #323)
 - with PipeWire 1.4 and newer, sound keeps up with the picture when the output's
-  clock is slower than the system's (#323)
+  clock is slower than the system's (#323). This can make the pitch waver, and
+  v3.0.3 takes it out again
 - `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` works with PipeWire (#323)
 - setting a channel mix no longer hangs the app, which v3.0.1 did, and custom
   mix values are applied (#320)
