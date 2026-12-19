@@ -106,6 +106,47 @@ void YuvToRgb(const GstVideoColorimetry& color,
   };
 }
 
+bool FillColorimetry(const GstCaps* caps, GstVideoColorimetry& color) {
+  GstVideoInfo info;
+  if (!gst_video_info_from_caps(&info, caps)) {
+    return false;
+  }
+  const bool yuv = GST_VIDEO_INFO_IS_YUV(&info);
+  const gchar* text =
+      gst_structure_get_string(gst_caps_get_structure(caps, 0), "colorimetry");
+  if ((!yuv && !GST_VIDEO_INFO_IS_GRAY(&info)) || !text ||
+      !gst_video_colorimetry_from_string(&color, text)) {
+    return false;  // nothing given: everyone takes the same defaults
+  }
+  bool filled = false;
+  if (color.matrix == GST_VIDEO_COLOR_MATRIX_UNKNOWN) {
+    const GstVideoColorMatrix standard =
+        GST_VIDEO_INFO_COLORIMETRY(&info).matrix;
+    color.matrix = standard == GST_VIDEO_COLOR_MATRIX_UNKNOWN
+                       ? GST_VIDEO_COLOR_MATRIX_BT601
+                       : standard;
+    filled = true;
+  }
+  if (yuv && color.range == GST_VIDEO_COLOR_RANGE_UNKNOWN) {
+    color.range = GST_VIDEO_COLOR_RANGE_16_235;
+    filled = true;
+  }
+  return filled;
+}
+
+GstCaps* YuvCaps(const GstCaps* caps, const char* format) {
+  GstCaps* yuv = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
+                                     format, nullptr);
+  GstVideoInfo info;
+  if (gst_video_info_from_caps(&info, caps) && GST_VIDEO_INFO_IS_GRAY(&info)) {
+    const bool limited =
+        GST_VIDEO_INFO_COLORIMETRY(&info).range == GST_VIDEO_COLOR_RANGE_16_235;
+    gst_caps_set_simple(yuv, "colorimetry", G_TYPE_STRING,
+                        limited ? "2:4:0:0" : "1:4:0:0", nullptr);
+  }
+  return yuv;
+}
+
 bool Importer::Usable(const dmabuf_probe::EglCaps& caps, const Mode mode) {
   if (!caps.egl_import || !caps.gl_image) {
     return false;

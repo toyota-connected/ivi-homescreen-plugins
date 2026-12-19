@@ -381,10 +381,9 @@ class VideoPlayer {
                                        GstPadProbeInfo* info,
                                        gpointer user_data);
 
-  // Marks YUV of unknown range as limited, which is how video is coded unless
-  // it says otherwise.  The range can be lost before the frames get here
-  // (h264parse does not pass it on), and videoconvert takes an unknown one as
-  // full.
+  // Tells videoconvert the colors of frames whose caps do not, see
+  // dmabuf_import::FillColorimetry.  |user_data| is the filter that sets what
+  // it converts to (GL path), or null.
   static GstPadProbeReturn OnConvertCaps(GstPad* pad,
                                          GstPadProbeInfo* info,
                                          gpointer user_data);

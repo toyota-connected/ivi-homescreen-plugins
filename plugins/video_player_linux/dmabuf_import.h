@@ -55,6 +55,22 @@ void YuvToRgb(const GstVideoColorimetry& color,
               std::array<float, 9>& matrix,
               std::array<float, 3>& offset);
 
+// Fills in what the colorimetry in |caps| leaves out, for videoconvert.  False
+// if there was nothing to fill in.
+// - The matrix: GStreamer's default for the frame size, BT.601 for gray.
+//   Without one videoconvert puts part of a gray frame's brightness in the
+//   color planes, and YUV loses its range too: gst_video_info_from_caps drops
+//   the whole colorimetry for a default.
+// - The range of YUV: limited, which is how video is coded unless it says
+//   otherwise.  It can be lost on the way (h264parse does not pass it on), and
+//   videoconvert may take an unknown one as full.  Gray is left as full.
+bool FillColorimetry(const GstCaps* caps, GstVideoColorimetry& color);
+
+// What to ask videoconvert for, to turn |caps| into YUV of |format|.  Gray
+// keeps its range: GStreamer 1.26 does not scale it to another, yet labels the
+// result as if it had.  The caller owns the result.
+GstCaps* YuvCaps(const GstCaps* caps, const char* format);
+
 // The textures a frame was imported to.  tex[0] is the external texture, or
 // the Y plane's; per-plane, tex[1] holds the UV plane (NV12) or the U plane
 // with tex[2] the V plane (I420).  tex[0] is 0 when not imported.
