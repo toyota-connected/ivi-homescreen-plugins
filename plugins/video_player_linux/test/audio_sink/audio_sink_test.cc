@@ -42,6 +42,7 @@
 namespace {
 
 using video_player_linux::audio_sink::Candidates;
+using video_player_linux::audio_sink::ForgetOutputs;
 using video_player_linux::audio_sink::Make;
 using video_player_linux::audio_sink::NeedsSystemClock;
 using video_player_linux::audio_sink::NoteLocalUnusable;
@@ -265,6 +266,7 @@ TEST(Pick, PassesOverAServerWithNoOutput) {
   if (!Have("pipewiresink")) {
     GTEST_SKIP();
   }
+  ForgetOutputs();
   {
     const PipeWire server("");
     if (!server.started()) {
@@ -276,6 +278,32 @@ TEST(Pick, PassesOverAServerWithNoOutput) {
   const PipeWire server(kNullSink);
   ASSERT_TRUE(server.started() && PipeWire::listening());
   EXPECT_EQ(Pick({"pipewiresink", "fakesink"}, nullptr), "pipewiresink");
+}
+
+// Listing a server's outputs while a sink is being set up can hang both, so a
+// second player soon after the first does not.
+TEST(Pick, AsksForAnOutputOnceInAWhile) {
+  if (!Have("pipewiresink")) {
+    GTEST_SKIP();
+  }
+  ForgetOutputs();
+  {
+    const PipeWire server(kNullSink);
+    if (!server.started()) {
+      GTEST_SKIP() << "no pipewire daemon";
+    }
+    ASSERT_TRUE(PipeWire::listening());
+    EXPECT_EQ(Pick({"pipewiresink", "fakesink"}, nullptr), "pipewiresink");
+  }
+  {
+    const PipeWire server("");
+    ASSERT_TRUE(server.started() && PipeWire::listening());
+    EXPECT_EQ(Pick({"pipewiresink", "fakesink"}, nullptr), "pipewiresink");
+    ForgetOutputs();
+    EXPECT_EQ(Pick({"pipewiresink", "fakesink"}, nullptr), "fakesink");
+  }
+  // Gone altogether: it has to open all the same.
+  EXPECT_EQ(Pick({"pipewiresink", "fakesink"}, nullptr), "fakesink");
 }
 
 // A pipeline that has loaded but not played, on a sink of its own.  The calls

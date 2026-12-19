@@ -33,10 +33,14 @@ std::vector<std::string> Candidates(const char* first);
 
 // The first of |names| that opens and has an output to play to, or an empty
 // string.  Each is tried on a thread of its own for |timeout_us|.  |device|
-// (may be null) is set on sinks that have the property.
+// (may be null) is set on sinks that have the property.  A sound server that
+// had an output in the last few seconds is taken to have one still.
 std::string Pick(const std::vector<std::string>& names,
                  const char* device,
                  gint64 timeout_us = kProbeTimeoutUs);
+
+// Has the next Pick ask the sound servers again whether they have an output.
+void ForgetOutputs();
 
 // A new |name| element with |device| set, floating; null if there is none.
 GstElement* Make(const std::string& name, const char* device);
