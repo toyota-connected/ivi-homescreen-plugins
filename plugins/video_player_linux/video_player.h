@@ -209,7 +209,9 @@ class VideoPlayer {
   GSource* bus_source_{};
 
   // Custom audio sink bin elements (audioconvert → audioresample →
-  // capsfilter → real sink). Owned by the bin once added.
+  // capsfilter → real sink). Owned by the bin once added.  Under audio_mutex_:
+  // OnAudioUpgrade builds them on context_'s thread.
+  std::mutex audio_mutex_;
   GstElement* audio_bin_{};
   GstElement* audio_convert_{};
   GstElement* audio_resample_{};
@@ -261,6 +263,8 @@ class VideoPlayer {
   // prevent the callback from firing after `this` has been destroyed.
   guint audio_upgrade_idle_id_{};
   void StartAudioMonitor();
+  // Looks for an audio sink again, on context_'s thread.
+  void ScheduleAudioUpgrade();
   void StopAudioMonitor();
   static gboolean OnUdevEvent(GIOChannel* channel,
                               GIOCondition cond,

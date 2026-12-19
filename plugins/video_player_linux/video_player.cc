@@ -15,6 +15,7 @@
  */
 
 #include "video_player.h"
+#include "audio_sink.h"
 #include "vk_frame_ring.h"
 
 #include <flutter/event_channel.h>
@@ -246,11 +247,11 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
   // Even without app-level controls this improves codec/sample-rate
   // compatibility and is a prerequisite for channel/EQ work.
   if (GstElement* audio_bin = BuildAudioSinkBin()) {
-    audio_bin_ = audio_bin;
-    g_object_set(playbin_, "audio-sink", audio_bin_, nullptr);
+    g_object_set(playbin_, "audio-sink", audio_bin, nullptr);
     audio_upgraded_ = true;
   } else {
-    ihs::log::warn("[VideoPlayer] Audio sink bin build failed; using fakesink");
+    ihs::log::warn(
+        "[VideoPlayer] No working audio sink; playing without sound");
     GstElement* fake = gst_element_factory_make("fakesink", "fake-audio");
     if (fake) {
       g_object_set(fake, "sync", TRUE, nullptr);
@@ -889,35 +890,17 @@ void VideoPlayer::StartAudioMonitor() {
   udev_watch_id_ = g_io_add_watch(udev_channel_, G_IO_IN, OnUdevEvent, this);
 
   IHS_DEBUG("[VideoPlayer] Audio hotplug monitor started");
+}
 
-  // Check if a PCM device already exists (device may have appeared
-  // before the monitor was set up).
-  struct udev_enumerate* enumerate = udev_enumerate_new(udev_);
-  udev_enumerate_add_match_subsystem(enumerate, "sound");
-  udev_enumerate_scan_devices(enumerate);
-  struct udev_list_entry* entry;
-  udev_list_entry_foreach(entry, udev_enumerate_get_list_entry(enumerate)) {
-    const char* path = udev_list_entry_get_name(entry);
-    struct udev_device* dev = udev_device_new_from_syspath(udev_, path);
-    if (dev) {
-      const char* sysname = udev_device_get_sysname(dev);
-      if (sysname && strncmp(sysname, "pcmC", 4) == 0) {
-        IHS_DEBUG("[VideoPlayer] Audio device already present: {}", sysname);
-        udev_device_unref(dev);
-        // Schedule upgrade immediately. Track the GSource id so we can
-        // cancel it in StopAudioMonitor if Dispose runs first.
-        if (!audio_upgrade_idle_id_) {
-          GSource* idle = g_idle_source_new();
-          g_source_set_callback(idle, OnAudioUpgrade, this, nullptr);
-          audio_upgrade_idle_id_ = g_source_attach(idle, context_);
-          g_source_unref(idle);
-        }
-        break;
-      }
-      udev_device_unref(dev);
-    }
+void VideoPlayer::ScheduleAudioUpgrade() {
+  // The id is tracked so StopAudioMonitor can cancel it if Dispose runs first.
+  if (audio_upgraded_ || audio_upgrade_idle_id_) {
+    return;
   }
-  udev_enumerate_unref(enumerate);
+  GSource* idle = g_idle_source_new();
+  g_source_set_callback(idle, OnAudioUpgrade, this, nullptr);
+  audio_upgrade_idle_id_ = g_source_attach(idle, context_);
+  g_source_unref(idle);
 }
 
 void VideoPlayer::StopAudioMonitor() {
@@ -957,15 +940,10 @@ gboolean VideoPlayer::OnUdevEvent(GIOChannel* /*channel*/,
   const char* sysname = udev_device_get_sysname(dev);
 
   if (action && sysname && strcmp(action, "add") == 0 &&
-      strncmp(sysname, "pcmC", 4) == 0 && !self->audio_upgraded_ &&
-      !self->audio_upgrade_idle_id_) {
+      strncmp(sysname, "pcmC", 4) == 0) {
     IHS_DEBUG("[VideoPlayer] Audio device hotplugged: {}", sysname);
-    // Schedule the upgrade on an idle callback to avoid reentrancy.
-    // Track the source id so it can be cancelled if Dispose runs first.
-    GSource* idle = g_idle_source_new();
-    g_source_set_callback(idle, OnAudioUpgrade, self, nullptr);
-    self->audio_upgrade_idle_id_ = g_source_attach(idle, self->context_);
-    g_source_unref(idle);
+    // On an idle callback, to avoid reentrancy.
+    self->ScheduleAudioUpgrade();
   }
 
   udev_device_unref(dev);
@@ -982,26 +960,21 @@ gboolean VideoPlayer::OnAudioUpgrade(gpointer user_data) {
     return G_SOURCE_REMOVE;
   }
 
-  // Try to create a real audio sink.  If it can reach READY, swap it in.
-  GstElement* real_sink = gst_element_factory_make("autoaudiosink", nullptr);
-  if (!real_sink) {
-    ihs::log::warn("[VideoPlayer] Audio upgrade: autoaudiosink unavailable");
-    return G_SOURCE_REMOVE;
+  gint n_audio = 0;
+  g_object_get(self->playbin_, "n-audio", &n_audio, nullptr);
+  if (n_audio < 1) {
+    return G_SOURCE_REMOVE;  // nothing to hear
   }
 
-  if (gst_element_set_state(real_sink, GST_STATE_READY) ==
-      GST_STATE_CHANGE_FAILURE) {
-    gst_element_set_state(real_sink, GST_STATE_NULL);
-    gst_object_unref(real_sink);
-    ihs::log::warn("[VideoPlayer] Audio upgrade: sink not ready yet");
-    return G_SOURCE_REMOVE;  // udev will trigger us again on next hotplug
+  GstElement* audio_bin = self->BuildAudioSinkBin();
+  if (!audio_bin) {
+    return G_SOURCE_REMOVE;  // tried again on the next Play, loop or hotplug
   }
-  gst_element_set_state(real_sink, GST_STATE_NULL);
 
-  // Hot-swap: pause playbin, swap audio-sink, resume
+  // playbin takes a new audio-sink in READY, which loses the position.
   IHS_DEBUG("[VideoPlayer] Audio upgrade: swapping to real audio sink");
-  GstState cur_state = GST_STATE_NULL;
-  gst_element_get_state(self->playbin_, &cur_state, nullptr, 0);
+  gint64 position = 0;
+  gst_element_query_position(self->playbin_, GST_FORMAT_TIME, &position);
 
   // READY round-trip resets segment rate; invalidate cache so the next
   // PLAYING transition re-applies pending_rate_.
@@ -1009,11 +982,20 @@ gboolean VideoPlayer::OnAudioUpgrade(gpointer user_data) {
   gst_element_set_state(self->playbin_, GST_STATE_READY);
   gst_element_get_state(self->playbin_, nullptr, nullptr, 2 * GST_SECOND);
 
-  g_object_set(self->playbin_, "audio-sink", real_sink, nullptr);
-
-  gst_element_set_state(self->playbin_, cur_state);
+  g_object_set(self->playbin_, "audio-sink", audio_bin, nullptr);
   self->audio_upgraded_ = true;
   self->StopAudioMonitor();
+
+  if (!self->is_live_ && position > 0) {
+    gst_element_set_state(self->playbin_, GST_STATE_PAUSED);
+    gst_element_get_state(self->playbin_, nullptr, nullptr, 2 * GST_SECOND);
+    gst_element_seek_simple(
+        self->playbin_, GST_FORMAT_TIME,
+        static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
+        position);
+  }
+  gst_element_set_state(self->playbin_,
+                        static_cast<GstState>(self->target_state_.load()));
   IHS_DEBUG("[VideoPlayer] Audio upgrade: done");
   return G_SOURCE_REMOVE;
 }
@@ -1074,9 +1056,11 @@ void VideoPlayer::OnMediaStateChange(const GstState state) {
       }
       SendAudioInfo();
 
-      // If audio was initially a fakesink, monitor for real device hotplug.
+      // Without an audio sink, look again: a sound server may be up by now, or
+      // a device plugged in later.
       if (!audio_upgraded_) {
         StartAudioMonitor();
+        ScheduleAudioUpgrade();
       }
     } else if (state == GST_STATE_READY) {
       IHS_DEBUG("[VideoPlayer] message state changed, ready {}", m_texture_id);
@@ -1875,63 +1859,30 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
 // ────────────────────────────────────────────────────────────────────────────
 
 GstElement* VideoPlayer::BuildAudioSinkBin() {
-  // Pick the real sink. Try the env-var override first, then walk the
-  // fallback chain. Each candidate is taken to READY before being accepted
-  // — autoaudiosink instantiates fine even when no real device is
-  // available, but later fails caps negotiation with a confusing
-  // GST_FLOW_NOT_LINKED at the source. Testing READY here surfaces those
-  // failures up front.
-  GstElement* real_sink = nullptr;
-  const char* picked = nullptr;
-  std::vector<const char*> candidates;
-  if (const char* env = std::getenv("VIDEO_PLAYER_AUDIO_SINK")) {
-    candidates.push_back(env);
-  }
-  candidates.insert(candidates.end(),
-                    {"pipewiresink", "pulsesink", "alsasink", "autoaudiosink"});
-  for (const char* name : candidates) {
-    GstElement* candidate = gst_element_factory_make(name, "real-audiosink");
-    if (!candidate) {
-      IHS_DEBUG("[VideoPlayer] audio sink {} unavailable", name);
-      continue;
-    }
-    // READY opens the device or connects to the server.
-    const GstStateChangeReturn ret =
-        gst_element_set_state(candidate, GST_STATE_READY);
-    gst_element_set_state(candidate, GST_STATE_NULL);
-    if (ret == GST_STATE_CHANGE_FAILURE) {
-      IHS_DEBUG("[VideoPlayer] audio sink {} failed READY", name);
-      gst_object_unref(candidate);
-      continue;
-    }
-    real_sink = candidate;
-    picked = name;
-    break;
-  }
+  // Pick the real sink: the env-var override first, then the fallback chain.
+  const char* device = std::getenv("VIDEO_PLAYER_AUDIO_DEVICE");
+  const std::string picked = audio_sink::Pick(
+      audio_sink::Candidates(std::getenv("VIDEO_PLAYER_AUDIO_SINK")), device);
+  GstElement* real_sink =
+      picked.empty() ? nullptr : audio_sink::Make(picked, device);
   if (!real_sink) {
-    ihs::log::error("[VideoPlayer] No working audio sink found");
     return nullptr;
   }
   ihs::log::info("[VideoPlayer] Selected audio sink: {}", picked);
-  if (std::strcmp(picked, "autoaudiosink") == 0) {
-    // The last resort may be no real device: ALSA's null one takes samples as
-    // fast as they come, and paced by its clock a video runs several times too
-    // fast.  Pace the pipeline by the system clock; the sink slaves to it.
+  // Not held while Pick waits: the platform thread takes it too.
+  std::lock_guard audio_lock(audio_mutex_);
+  const char* provide_clock = std::getenv("VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK");
+  if (audio_sink::NeedsSystemClock(picked) &&
+      (!provide_clock || std::string_view(provide_clock) != "1")) {
     GstClock* clock = gst_system_clock_obtain();
     gst_pipeline_use_clock(GST_PIPELINE(playbin_), clock);
     gst_object_unref(clock);
-  }
-  if (const char* dev = std::getenv("VIDEO_PLAYER_AUDIO_DEVICE")) {
-    if (g_object_class_find_property(G_OBJECT_GET_CLASS(real_sink), "device")) {
-      g_object_set(real_sink, "device", dev, nullptr);
-    }
   }
   // VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0: the sink does not provide the pipeline
   // clock, so video is paced by the system clock and the sink slaves to it.
   // An ALSA dmix with long periods advances its clock a period at a time, and
   // video synced to it comes out in bursts (see README.md, Audio output).
-  if (const char* env = std::getenv("VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK");
-      env != nullptr && std::string_view(env) == "0") {
+  if (provide_clock && std::string_view(provide_clock) == "0") {
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(real_sink),
                                      "provide-clock")) {
       g_object_set(real_sink, "provide-clock", FALSE, nullptr);
@@ -2041,6 +1992,7 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
 
   IHS_DEBUG("[VideoPlayer] Built audio sink bin (sink={}, channels={})", picked,
             output_channels_);
+  audio_bin_ = bin;
   return bin;
 }
 
@@ -2203,6 +2155,7 @@ void VideoPlayer::SetAudioTrack(int index) {
 }
 
 void VideoPlayer::SetOutputChannels(int channels) {
+  std::lock_guard audio_lock(audio_mutex_);
   if (channels < 1 || channels > 8) {
     ihs::log::warn("[VideoPlayer] SetOutputChannels({}) out of range",
                    channels);
@@ -2333,6 +2286,7 @@ static int QueryInputChannels(GstElement* audio_convert) {
 }
 
 void VideoPlayer::SetChannelMixPreset(const std::string& preset) {
+  std::lock_guard audio_lock(audio_mutex_);
   if (!audio_convert_) {
     ihs::log::warn("[VideoPlayer] SetChannelMixPreset: audio bin not built");
     return;
@@ -2442,6 +2396,7 @@ void VideoPlayer::SetChannelMixPreset(const std::string& preset) {
 // ────────────────────────────────────────────────────────────────────────────
 
 void VideoPlayer::SetEqualizer(const std::vector<double>& bands) {
+  std::lock_guard audio_lock(audio_mutex_);
   if (bands.size() != 10) {
     ihs::log::warn("[VideoPlayer] SetEqualizer: expected 10 bands, got {}",
                    bands.size());
@@ -2602,6 +2557,7 @@ void VideoPlayer::SetAudioPassthrough(bool enabled) {
 void VideoPlayer::SetChannelMixMatrix(int in_channels,
                                       int out_channels,
                                       const std::vector<double>& matrix) {
+  std::lock_guard audio_lock(audio_mutex_);
   if (!audio_convert_) {
     ihs::log::warn("[VideoPlayer] SetChannelMixMatrix: audio bin not built");
     return;
