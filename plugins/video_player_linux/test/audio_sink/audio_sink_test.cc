@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-// Runs with no sound server, or with one that accepts connections and never
-// answers: a listening socket in a private XDG_RUNTIME_DIR.  Nothing here can
+// Runs with no sound server, with one that accepts connections and never
+// answers, or with a PipeWire that has no hardware: all in a private
+// XDG_RUNTIME_DIR.  Nothing here can
 // reach the real one or make a sound.
 
 #include "audio_sink.h"
@@ -23,12 +24,16 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <thread>
 
@@ -37,6 +42,7 @@
 namespace {
 
 using video_player_linux::audio_sink::Candidates;
+using video_player_linux::audio_sink::Make;
 using video_player_linux::audio_sink::NeedsSystemClock;
 using video_player_linux::audio_sink::Pick;
 
@@ -49,6 +55,10 @@ bool Have(const char* element) {
   }
   return factory != nullptr;
 }
+
+constexpr char kNullSink[] = R"({ factory = adapter args = {
+    factory.name = support.null-audio-sink node.name = nowhere
+    media.class = Audio/Sink audio.position = "FL,FR" } })";
 
 // A socket nobody answers on, gone with the object.
 class SilentServer {
@@ -75,6 +85,113 @@ class SilentServer {
   std::filesystem::path path_;
   int fd_{-1};
   bool listening_{};
+};
+
+// A PipeWire daemon with no session manager, so it opens no hardware, and with
+// |objects| as its only nodes.
+class PipeWire {
+ public:
+  explicit PipeWire(const std::string& objects) {
+    const std::filesystem::path conf = g_dir / "pipewire.conf";
+    std::ofstream(conf) << R"(
+context.properties = { core.daemon = true core.name = pipewire-0 }
+context.spa-libs = {
+  audio.convert.* = audioconvert/libspa-audioconvert
+  support.* = support/libspa-support
+}
+context.modules = [
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-metadata }
+  { name = libpipewire-module-access }
+  { name = libpipewire-module-client-device }
+  { name = libpipewire-module-link-factory }
+  { name = libpipewire-module-session-manager }
+]
+context.objects = [ )" << objects
+                        << " ]\n";
+    const std::string path = conf.string();
+    const char* argv[] = {"pipewire", "-c", path.c_str(), nullptr};
+    running_ =
+        g_spawn_async(nullptr, const_cast<gchar**>(argv), nullptr,
+                      static_cast<GSpawnFlags>(G_SPAWN_SEARCH_PATH |
+                                               G_SPAWN_DO_NOT_REAP_CHILD),
+                      nullptr, nullptr, &pid_, nullptr) != FALSE;
+    for (int i = 0;
+         running_ && i < 100 && !std::filesystem::exists(g_dir / "pipewire-0");
+         ++i) {
+      g_usleep(20000);
+    }
+  }
+  ~PipeWire() {
+    if (running_) {
+      kill(pid_, SIGTERM);
+      waitpid(pid_, nullptr, 0);
+      g_spawn_close_pid(pid_);
+    }
+    std::filesystem::remove(g_dir / "pipewire-0");
+  }
+  PipeWire(const PipeWire&) = delete;
+  PipeWire& operator=(const PipeWire&) = delete;
+  [[nodiscard]] bool started() const { return running_; }
+  [[nodiscard]] static bool listening() {
+    return std::filesystem::exists(g_dir / "pipewire-0");
+  }
+
+ private:
+  GPid pid_{};
+  bool running_{};
+};
+
+// WirePlumber with every kind of hardware off, its state in g_dir.
+class SessionManager {
+ public:
+  SessionManager() {
+    const std::filesystem::path dir =
+        g_dir / "wireplumber" / "wireplumber.conf.d";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "test.conf") << R"(
+wireplumber.profiles = { test = {
+  inherits = [ base ]
+  support.dbus = disabled
+  hardware.audio = disabled
+  hardware.bluetooth = disabled
+  hardware.video-capture = disabled
+  metadata.sm-settings = required
+  metadata.sm-objects = required
+  policy.standard = required
+} }
+)";
+    const char* argv[] = {"wireplumber", "-p", "test", nullptr};
+    gchar** env = g_get_environ();
+    env = g_environ_setenv(env, "XDG_CONFIG_HOME", g_dir.c_str(), TRUE);
+    env = g_environ_setenv(env, "XDG_STATE_HOME", g_dir.c_str(), TRUE);
+    env = g_environ_unsetenv(env, "DBUS_SESSION_BUS_ADDRESS");
+    started_ = g_spawn_async(
+                   nullptr, const_cast<gchar**>(argv), env,
+                   static_cast<GSpawnFlags>(
+                       G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD |
+                       G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+                   nullptr, nullptr, &pid_, nullptr) != FALSE;
+    g_strfreev(env);
+    g_usleep(G_USEC_PER_SEC);
+    // Ended already: an older one, without these settings.
+    started_ = started_ && waitpid(pid_, nullptr, WNOHANG) == 0;
+  }
+  ~SessionManager() {
+    if (started_) {
+      kill(pid_, SIGTERM);
+      waitpid(pid_, nullptr, 0);
+    }
+  }
+  SessionManager(const SessionManager&) = delete;
+  SessionManager& operator=(const SessionManager&) = delete;
+  [[nodiscard]] bool started() const { return started_; }
+
+ private:
+  GPid pid_{};
+  bool started_{};
 };
 
 double Seconds(const gint64 since) {
@@ -134,6 +251,86 @@ TEST(Pick, PassesOverAServerThatDoesNotAnswer) {
     EXPECT_LT(Seconds(again), 0.3) << name;
   }
 }
+
+// The sink opens on a server with nothing to play to, and then never plays.
+TEST(Pick, PassesOverAServerWithNoOutput) {
+  if (!Have("pipewiresink")) {
+    GTEST_SKIP();
+  }
+  {
+    const PipeWire server("");
+    if (!server.started()) {
+      GTEST_SKIP() << "no pipewire daemon";
+    }
+    ASSERT_TRUE(PipeWire::listening());
+    EXPECT_EQ(Pick({"pipewiresink", "fakesink"}, nullptr), "fakesink");
+  }
+  const PipeWire server(kNullSink);
+  ASSERT_TRUE(server.started() && PipeWire::listening());
+  EXPECT_EQ(Pick({"pipewiresink", "fakesink"}, nullptr), "pipewiresink");
+}
+
+// A pipeline that has loaded but not played, on a sink of its own.  The calls
+// that used to hang run on a thread, which a hang leaves behind.
+class LoadedPipeWireSink : public testing::TestWithParam<const char*> {};
+
+TEST_P(LoadedPipeWireSink, DoesNotHang) {
+  if (!Have("pipewiresink")) {
+    GTEST_SKIP();
+  }
+  // Nothing links the stream without a session manager, so the stream's
+  // format, and with it the hang, needs one.
+  const PipeWire server(kNullSink);
+  if (!server.started()) {
+    GTEST_SKIP() << "no pipewire daemon";
+  }
+  ASSERT_TRUE(PipeWire::listening());
+  const SessionManager manager;
+  if (!manager.started()) {
+    GTEST_SKIP() << "no wireplumber";
+  }
+  GstElement* pipeline = gst_pipeline_new(nullptr);
+  GstElement* source = gst_element_factory_make("audiotestsrc", nullptr);
+  GstElement* convert = gst_element_factory_make("audioconvert", nullptr);
+  GstElement* sink = Make("pipewiresink", nullptr);
+  ASSERT_TRUE(source && convert && sink);
+  g_object_set(source, "wave", 4 /* silence */, "num-buffers", 200, nullptr);
+  gst_bin_add_many(GST_BIN(pipeline), source, convert, sink, nullptr);
+  ASSERT_TRUE(gst_element_link_many(source, convert, sink, nullptr));
+  std::packaged_task<bool()> task([pipeline, what = std::string(GetParam())] {
+    bool loaded = true;
+    // Twice: a loop goes through READY, where the sink stops its pool.
+    for (const GstState end : {GST_STATE_READY, GST_STATE_NULL}) {
+      gst_element_set_state(pipeline, GST_STATE_PAUSED);
+      loaded &=
+          gst_element_get_state(pipeline, nullptr, nullptr, 5 * GST_SECOND) ==
+          GST_STATE_CHANGE_SUCCESS;
+      if (what == "StopBeforeLinked") {
+        gst_element_set_state(pipeline, GST_STATE_READY);
+      }
+      // Time for the session manager to link the stream.
+      g_usleep(G_USEC_PER_SEC / 2);
+      if (what == "Seek") {
+        gst_element_seek_simple(pipeline, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
+                                GST_SECOND);
+      }
+      gst_element_set_state(pipeline, end);
+    }
+    return loaded;
+  });
+  auto done = task.get_future();
+  std::thread(std::move(task)).detach();
+  ASSERT_EQ(done.wait_for(std::chrono::seconds(8)), std::future_status::ready);
+  EXPECT_TRUE(done.get());
+  gst_object_unref(pipeline);
+}
+
+INSTANTIATE_TEST_SUITE_P(Pick,
+                         LoadedPipeWireSink,
+                         testing::Values("Seek", "Close", "StopBeforeLinked"),
+                         [](const auto& test) {
+                           return std::string(test.param);
+                         });
 
 TEST(Pick, ManyAtOnceShareAProbe) {
   std::vector<std::thread> threads;

@@ -86,9 +86,9 @@ GST_PLUGIN_FEATURE_RANK=v4l2h264dec:NONE
 
 The audio sink is the first that opens of `pipewiresink`, `pulsesink`,
 `alsasink` and `autoaudiosink`, logged as `Selected audio sink: ...`. Each gets
-one second, so a sound server that does not respond is passed over. If none
-opens, the video plays without sound, and the player looks again on each play
-and loop, and when an ALSA device is plugged in.
+one second, so a sound server that does not respond is passed over, as is one
+with no output device. If none opens, the video plays without sound, and the
+player looks again on each play and loop, and when an ALSA device is plugged in.
 
 With `pipewiresink` and `pulsesink` the sink's clock paces playback, with any
 other sink the system clock: ALSA may be set up to play to nothing, which takes

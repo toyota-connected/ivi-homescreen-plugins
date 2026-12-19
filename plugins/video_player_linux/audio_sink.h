@@ -31,9 +31,9 @@ constexpr gint64 kProbeTimeoutUs = G_USEC_PER_SEC;
 // The sink elements to try, best first.  |first| (may be null) goes in front.
 std::vector<std::string> Candidates(const char* first);
 
-// The first of |names| that opens, or an empty string.  Each is tried on a
-// thread of its own for |timeout_us|.  |device| (may be null) is set on sinks
-// that have the property.
+// The first of |names| that opens and has an output to play to, or an empty
+// string.  Each is tried on a thread of its own for |timeout_us|.  |device|
+// (may be null) is set on sinks that have the property.
 std::string Pick(const std::vector<std::string>& names,
                  const char* device,
                  gint64 timeout_us = kProbeTimeoutUs);

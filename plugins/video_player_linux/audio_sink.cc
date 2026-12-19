@@ -17,11 +17,15 @@
 #include "audio_sink.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
+
+#include <gst/audio/audio.h>
+#include <gst/base/gstbasesink.h>
 
 #include <plugins/common/logging.h>
 
@@ -71,6 +75,167 @@ bool IsEmptyAutoSink(const std::string& name, GstElement* element) {
   return fake;
 }
 
+// pipewiresink negotiates on PipeWire's loop thread, which waits there, holding
+// the loop, while the sink's buffer pool is stopped.  The sink starts the pool
+// with the first buffer it plays and stops it in READY.  A seek or a state
+// change meanwhile waits for the loop, and the two block each other for good:
+// https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/5171
+// This subclass starts the pool before the sink connects, and again in READY.
+constexpr char kState[] = "video-player-state";
+
+struct PipeWireState {
+  ~PipeWireState() { gst_clear_object(&pool); }
+  GstBufferPool* pool{};
+  // Since the last time in READY.
+  std::atomic<bool> rendered{};
+};
+
+PipeWireState* StateOf(gpointer sink) {
+  return static_cast<PipeWireState*>(g_object_get_data(G_OBJECT(sink), kState));
+}
+
+GstElementClass* ParentClass(gpointer sink) {
+  return GST_ELEMENT_CLASS(g_type_class_peek_parent(G_OBJECT_GET_CLASS(sink)));
+}
+
+void StartPool(GstElement* sink) {
+  GstBufferPool* pool = StateOf(sink)->pool;
+  if (!pool) {
+    return;  // never had caps
+  }
+  if (!gst_buffer_pool_set_active(pool, TRUE)) {
+    ihs::log::warn("[VideoPlayer] cannot start pipewiresink's buffer pool");
+    return;
+  }
+  // Wake the loop thread.  A started pool does so only if it had stopped
+  // fully, and not if the thread had checked it but was not waiting yet; with
+  // the lock taken once, it is.
+  GST_OBJECT_LOCK(pool);
+  GST_OBJECT_UNLOCK(pool);
+  g_signal_emit_by_name(pool, "activated");
+}
+
+gboolean PipeWireSetCaps(GstBaseSink* sink, GstCaps* caps) {
+  // Larger than decoders' buffers.  The sink splits one that does not fit.
+  constexpr guint kFrames = 4096;
+  GstAudioInfo audio;
+  // The sink offers its pool only until the first audio caps; keep it.
+  if (!StateOf(sink)->pool && gst_audio_info_from_caps(&audio, caps)) {
+    GstBufferPool* pool = nullptr;
+    GstQuery* query = gst_query_new_allocation(caps, TRUE);
+    if (GST_BASE_SINK_GET_CLASS(sink)->propose_allocation(sink, query) &&
+        gst_query_get_n_allocation_pools(query) > 0) {
+      gst_query_parse_nth_allocation_pool(query, 0, &pool, nullptr, nullptr,
+                                          nullptr);
+    }
+    gst_query_unref(query);
+    if (pool) {
+      GstStructure* config = gst_buffer_pool_get_config(pool);
+      guint min = 0;
+      guint max = 0;
+      gst_buffer_pool_config_get_params(config, nullptr, nullptr, &min, &max);
+      gst_buffer_pool_config_set_params(
+          config, caps,
+          kFrames * static_cast<guint>(GST_AUDIO_INFO_BPF(&audio)), min, max);
+      gst_buffer_pool_set_config(pool, config);
+      StateOf(sink)->pool = pool;
+    }
+  }
+  StartPool(GST_ELEMENT(sink));
+  return GST_BASE_SINK_CLASS(ParentClass(sink))->set_caps(sink, caps);
+}
+
+GstFlowReturn PipeWireRender(GstBaseSink* sink, GstBuffer* buffer) {
+  StateOf(sink)->rendered = true;
+  return GST_BASE_SINK_CLASS(ParentClass(sink))->render(sink, buffer);
+}
+
+// The sink reports a lost output when its buffers go while the pool runs.  They
+// also go when the stream renegotiates, as after a loop, or closes; the sink
+// tells by the pool, which without this class runs only once it has rendered.
+gboolean PipeWirePostMessage(GstElement* sink, GstMessage* message) {
+  if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR &&
+      !StateOf(sink)->rendered) {
+    GError* error = nullptr;
+    gst_message_parse_error(message, &error, nullptr);
+    const bool buffers_gone = g_error_matches(error, GST_RESOURCE_ERROR,
+                                              GST_RESOURCE_ERROR_NOT_FOUND);
+    g_error_free(error);
+    if (buffers_gone) {
+      gst_message_unref(message);
+      return TRUE;
+    }
+  }
+  return ParentClass(sink)->post_message(sink, message);
+}
+
+GstStateChangeReturn PipeWireChangeState(GstElement* sink,
+                                         GstStateChange transition) {
+  const GstStateChangeReturn result =
+      ParentClass(sink)->change_state(sink, transition);
+  if (transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
+    StateOf(sink)->rendered = false;
+    StartPool(sink);
+  }
+  return result;
+}
+
+GstElement* MakePipeWireSink(const char* name) {
+  static const GType type = [] {
+    GstElement* sink = gst_element_factory_make("pipewiresink", nullptr);
+    if (!sink) {
+      return G_TYPE_INVALID;
+    }
+    GTypeQuery parent;
+    g_type_query(G_OBJECT_TYPE(sink), &parent);
+    gst_object_unref(sink);
+    return g_type_register_static_simple(
+        parent.type, "VideoPlayerPipeWireSink", parent.class_size,
+        [](gpointer klass, gpointer /* data */) {
+          GST_ELEMENT_CLASS(klass)->change_state = PipeWireChangeState;
+          GST_ELEMENT_CLASS(klass)->post_message = PipeWirePostMessage;
+          GST_BASE_SINK_CLASS(klass)->render = PipeWireRender;
+          GST_BASE_SINK_CLASS(klass)->set_caps = PipeWireSetCaps;
+        },
+        parent.instance_size, nullptr, static_cast<GTypeFlags>(0));
+  }();
+  if (type == G_TYPE_INVALID) {
+    return nullptr;
+  }
+  auto* sink = GST_ELEMENT(g_object_new(type, "name", name, nullptr));
+  g_object_set_data_full(
+      G_OBJECT(sink), kState, new PipeWireState,
+      [](gpointer state) { delete static_cast<PipeWireState*>(state); });
+  return sink;
+}
+
+// Whether |name| is a sound server's sink and the server has no output.  Such a
+// sink opens, and then holds the pipeline for good or fails once it plays.
+bool ServerHasNoOutput(const std::string& name) {
+  const char* provider_name = nullptr;
+  if (name == "pipewiresink") {
+    provider_name = "pipewiredeviceprovider";
+  } else if (name == "pulsesink") {
+    provider_name = "pulsedeviceprovider";
+  } else {
+    return false;
+  }
+  GstDeviceProvider* provider =
+      gst_device_provider_factory_get_by_name(provider_name);
+  if (!provider) {
+    return false;  // cannot tell
+  }
+  GList* devices = gst_device_provider_get_devices(provider);
+  bool output = false;
+  for (const GList* l = devices; l; l = l->next) {
+    output =
+        output || gst_device_has_classes(GST_DEVICE(l->data), "Audio/Sink");
+  }
+  g_list_free_full(devices, gst_object_unref);
+  gst_object_unref(provider);
+  return !output;
+}
+
 gpointer Run(gpointer data) {
   const std::unique_ptr<std::shared_ptr<Probe>> holder(
       static_cast<std::shared_ptr<Probe>*>(data));
@@ -79,7 +244,8 @@ gpointer Run(gpointer data) {
   // pipewiresink opens on a server that never answers, and hangs here.
   const bool opened = gst_element_set_state(probe->element, GST_STATE_READY) !=
                           GST_STATE_CHANGE_FAILURE &&
-                      !IsEmptyAutoSink(probe->name, probe->element);
+                      !IsEmptyAutoSink(probe->name, probe->element) &&
+                      !ServerHasNoOutput(probe->name);
   gst_element_set_state(probe->element, GST_STATE_NULL);
   gst_object_unref(probe->element);
   {
@@ -166,7 +332,9 @@ std::string Pick(const std::vector<std::string>& names,
 
 GstElement* Make(const std::string& name, const char* device) {
   GstElement* element =
-      gst_element_factory_make(name.c_str(), "real-audiosink");
+      name == "pipewiresink"
+          ? MakePipeWireSink("real-audiosink")
+          : gst_element_factory_make(name.c_str(), "real-audiosink");
   if (element && device &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(element), "device")) {
     g_object_set(element, "device", device, nullptr);
