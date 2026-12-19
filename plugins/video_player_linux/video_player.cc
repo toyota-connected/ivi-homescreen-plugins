@@ -972,7 +972,7 @@ void VideoPlayer::ApplyPlaybackSpeed() {
   {
     std::lock_guard lock(restart_mutex_);
     if (restart_position_ >= 0) {
-      return;  // Restart cleared rate_: applied on PLAYING
+      return;  // applied on PLAYING
     }
   }
 
@@ -1167,6 +1167,52 @@ void VideoPlayer::Restart(const std::function<void()>& change) {
   gst_element_set_state(playbin_, target_state_.load());
 }
 
+void VideoPlayer::Redraw() {
+  GstSample* sample = nullptr;
+  if (!is_live_) {
+    g_object_get(sink_, "last-sample", &sample, nullptr);
+  }
+  if (!sample) {
+    return;
+  }
+  // The frame on screen, rather than the position, which can be in the frame
+  // before it.
+  const GstBuffer* buffer = gst_sample_get_buffer(sample);
+  const guint64 time = gst_segment_to_stream_time(
+      gst_sample_get_segment(sample), GST_FORMAT_TIME, GST_BUFFER_PTS(buffer));
+  gst_sample_unref(sample);
+  if (!GST_CLOCK_TIME_IS_VALID(time)) {
+    return;
+  }
+  auto position = static_cast<gint64>(time);
+  {
+    std::lock_guard lock(restart_mutex_);
+    restart_position_ = position;
+  }
+  while (true) {
+    // At the speed play() would set, which then need not seek again.
+    const double pending = pending_rate_.load();
+    const double rate = pending > 0 ? pending : 1.0;
+    if (gst_element_seek(playbin_, rate, GST_FORMAT_TIME,
+                         static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH |
+                                                   GST_SEEK_FLAG_ACCURATE),
+                         GST_SEEK_TYPE_SET, position, GST_SEEK_TYPE_NONE,
+                         static_cast<gint64>(GST_CLOCK_TIME_NONE))) {
+      rate_.store(rate);
+    } else {
+      ihs::log::warn("[VideoPlayer] Cannot redraw the paused picture");
+    }
+    // Changes made meanwhile, as by a slider, then take one more redraw.
+    gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
+    std::lock_guard lock(restart_mutex_);
+    if (restart_position_ == position) {
+      restart_position_ = -1;
+      return;
+    }
+    position = restart_position_;  // SeekTo was called
+  }
+}
+
 void VideoPlayer::ScheduleSettings() {
   // settings_mutex_ is held.
   if (settings_source_) {
@@ -1197,8 +1243,10 @@ gboolean VideoPlayer::OnSettings(gpointer user_data) {
                            audio.mix != self->audio_applied_.mix ||
                            (!audio.equalizer.empty() && !self->equalizer_));
   const bool add_balance = balance && !self->videobalance_;
-  if (balance) {
+  const bool balance_changed = !(balance == self->balance_applied_);
+  if (balance_changed) {
     self->SetBalance(*balance);
+    self->balance_applied_ = balance;
   }
   if (audio_changed || add_balance) {
     self->Restart([&] {
@@ -1209,6 +1257,8 @@ gboolean VideoPlayer::OnSettings(gpointer user_data) {
         self->InsertVideoBalance();
       }
     });
+  } else if (balance_changed && self->target_state_ != GST_STATE_PLAYING) {
+    self->Redraw();
   }
   if (self->equalizer_ && !audio.equalizer.empty()) {
     self->SetEqualizerBands(audio.equalizer);

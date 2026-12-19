@@ -62,6 +62,11 @@ struct VideoBalance {
   double contrast;
   double saturation;
   double hue;
+
+  bool operator==(const VideoBalance& other) const {
+    return brightness == other.brightness && contrast == other.contrast &&
+           saturation == other.saturation && hue == other.hue;
+  }
 };
 
 /// Media stream information populated by `GstDiscoverer` before player
@@ -248,7 +253,8 @@ class VideoPlayer {
   AudioSettings audio_settings_;
   std::optional<VideoBalance> video_balance_;
   GSource* settings_source_{};
-  AudioSettings audio_applied_;  // context_'s thread
+  AudioSettings audio_applied_;                  // context_'s thread
+  std::optional<VideoBalance> balance_applied_;  // the same
   void ScheduleSettings();
   static gboolean OnSettings(gpointer user_data);
   void ApplyAudioSettings(const AudioSettings& settings);
@@ -338,8 +344,11 @@ class VideoPlayer {
   // Runs |change| with the pipeline in READY, where elements can be added or
   // replaced, and goes on from the same position.  context_'s thread.
   void Restart(const std::function<void()>& change);
-  // Where Restart will go on from, or -1.  Meanwhile this is the position: the
-  // pipeline has none, and could not take a seek.
+  // Decodes the paused picture again, so that it passes through videobalance
+  // with its new settings.  context_'s thread.
+  void Redraw();
+  // Where Restart or Redraw will go on from, or -1.  Meanwhile this is the
+  // position: the pipeline has none, and could not take a seek.
   std::mutex restart_mutex_;
   gint64 restart_position_{-1};
   std::atomic<bool> skip_frames_{false};
