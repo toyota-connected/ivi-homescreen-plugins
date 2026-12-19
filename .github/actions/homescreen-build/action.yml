@@ -40,8 +40,23 @@ runs:
       path: ivi-homescreen
       ref: ${{ inputs.homescreen-ref }}
       fetch-depth: 1
-      submodules: true
       persist-credentials: false
+  # actions/checkout tries its own fetch again, but not those of submodules.
+  - name: Fetch the submodules of `ivi-homescreen`
+    shell: bash
+    working-directory: ivi-homescreen
+    run: |
+      for delay in 10 30 60 0; do
+        if timeout 300 git submodule update --init --depth 1 --jobs 4; then
+          exit 0
+        fi
+        if [ "$delay" -gt 0 ]; then
+          echo "::warning::Submodule fetch failed; trying again in ${delay} s"
+          sleep "$delay"
+        fi
+      done
+      echo "::error::Could not fetch the submodules of ivi-homescreen"
+      exit 1
   - name: Fetch `ivi-homescreen-plugins`
     uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     if: ${{ github.event.repository.name != 'ivi-homescreen-plugins' }}
