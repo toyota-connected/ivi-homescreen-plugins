@@ -425,6 +425,10 @@ class VideoPlayer {
                                          GstPadProbeInfo* info,
                                          gpointer user_data);
 
+  // Closes the device of a v4l2convert that is out of the path, for other
+  // players: some devices take one user at a time.
+  void ReleaseHwConvert() const;
+
   static GstPadProbeReturn OnSinkCaps(GstPad* pad,
                                       GstPadProbeInfo* info,
                                       gpointer user_data);

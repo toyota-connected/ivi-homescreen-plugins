@@ -369,6 +369,17 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     if (!hw_env || std::string_view(hw_env) != "0") {
       hw_convert_ = gst_element_factory_make("v4l2convert", nullptr);
     }
+    // READY opens the device.  Some take one user at a time (an i.MX ISI), and
+    // a v4l2convert that cannot open its own fails the whole pipeline: the
+    // second of two videos did not play.
+    if (hw_convert_ && gst_element_set_state(hw_convert_, GST_STATE_READY) ==
+                           GST_STATE_CHANGE_FAILURE) {
+      ihs::log::info(
+          "[VideoPlayer] v4l2convert cannot open its device; going without");
+      gst_element_set_state(hw_convert_, GST_STATE_NULL);
+      gst_object_unref(hw_convert_);
+      hw_convert_ = nullptr;
+    }
 
     video_scale_ = gst_element_factory_make("videoscale", nullptr);
     if (!video_scale_) {
@@ -413,6 +424,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       } else {
         ihs::log::warn(
             "[VideoPlayer] Failed to link v4l2convert; converting on the CPU");
+        gst_element_set_state(hw_convert_, GST_STATE_NULL);
         gst_bin_remove(GST_BIN(pipeline_), hw_convert_);
         hw_convert_ = nullptr;
       }
@@ -644,6 +656,7 @@ void VideoPlayer::ReleasePipeline() {
   for (GstElement** e : {&sink_, &hw_convert_, &video_convert_, &video_scale_,
                          &frame_filter_, &pipeline_}) {
     if (*e != nullptr && g_object_is_floating(*e)) {
+      gst_element_set_state(*e, GST_STATE_NULL);  // v4l2convert is READY
       gst_object_unref(*e);
       *e = nullptr;
     }
@@ -1659,6 +1672,12 @@ GstPadProbeReturn VideoPlayer::OnFrameCaps(GstPad* /* pad */,
   return GST_PAD_PROBE_OK;
 }
 
+void VideoPlayer::ReleaseHwConvert() const {
+  // Locked, or the bin would open it again with its next state change.
+  gst_element_set_locked_state(hw_convert_, TRUE);
+  gst_element_set_state(hw_convert_, GST_STATE_NULL);
+}
+
 GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
                                           GstPadProbeInfo* info,
                                           gpointer user_data) {
@@ -1695,6 +1714,7 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
     }
     if (gst_ghost_pad_set_target(GST_GHOST_PAD(pad), sink_pad)) {
       obj->sink_i420_.store(true, std::memory_order_release);
+      obj->ReleaseHwConvert();
       ihs::log::info("[VideoPlayer] v4l2convert bypassed (I420 to the sink)");
     } else {
       ihs::log::error("[VideoPlayer] Failed to bypass v4l2convert");
@@ -1730,7 +1750,9 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
     gst_pad_unlink(peer, vc_sink);
     gst_object_unref(peer);
   }
-  if (!gst_ghost_pad_set_target(GST_GHOST_PAD(pad), vc_sink)) {
+  if (gst_ghost_pad_set_target(GST_GHOST_PAD(pad), vc_sink)) {
+    obj->ReleaseHwConvert();
+  } else {
     ihs::log::error("[VideoPlayer] Failed to bypass v4l2convert");
   }
   gst_object_unref(vc_sink);

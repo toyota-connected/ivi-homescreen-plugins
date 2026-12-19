@@ -70,6 +70,8 @@ Environment variables:
   it.
 * `VIDEO_PLAYER_HW_CONVERT=0` keeps `v4l2convert` out of the pipeline.  It is
   only used when the decoder cannot produce the frame format itself.
+  Where its device takes one user at a time and is busy, the player goes on
+  without it.
 
 ## Decoder selection
 
