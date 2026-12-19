@@ -556,6 +556,10 @@ class Shader {
   // |offset|.
   void draw_core(const GLfloat* matrix, const GLfloat* offset) const {
     glUseProgram(program);
+    // Here, not where the planes are uploaded: the program in use there may be
+    // another player's.
+    glUniform1i(texY, 0);
+    glUniform1i(texUV, 1);
     glUniformMatrix3fv(matrix_, 1, GL_FALSE, matrix);
     glUniform3fv(offset_, 1, offset);
     draw_with(program);
@@ -761,7 +765,6 @@ class Shader {
     }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    glUniform1i(texY, 0);
     glPixelStorei(gles3::kUnpackRowLength, y_s);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, gles3::kRed,
                     GL_UNSIGNED_BYTE, nullptr);
@@ -779,7 +782,6 @@ class Shader {
     }
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glUniform1i(texUV, 1);
     glPixelStorei(gles3::kUnpackRowLength, uv_s / 2);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, gles3::kRg,
                     GL_UNSIGNED_BYTE, nullptr);
@@ -798,14 +800,12 @@ class Shader {
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    glUniform1i(texY, 0);
     glPixelStorei(gles3::kUnpackRowLength, y_s);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, gles3::kRed,
                     GL_UNSIGNED_BYTE, y_buf);
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glUniform1i(texUV, 1);
     glPixelStorei(gles3::kUnpackRowLength, uv_s / 2);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, gles3::kRg,
                     GL_UNSIGNED_BYTE, uv_buf);
@@ -824,14 +824,12 @@ class Shader {
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    glUniform1i(texY, 0);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_LUMINANCE,
                     GL_UNSIGNED_BYTE,
                     packed_rows(y_buf, y_s, width, height, repack_y_));
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glUniform1i(texUV, 1);
     glTexSubImage2D(
         GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, GL_LUMINANCE_ALPHA,
         GL_UNSIGNED_BYTE,

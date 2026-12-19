@@ -396,6 +396,11 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       gst_pad_add_probe(convert_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
                         OnConvertCaps, nullptr, nullptr);
       gst_object_unref(convert_sink);
+    } else {
+      GstPad* frame_pad = gst_element_get_static_pad(sink_, "sink");
+      gst_pad_add_probe(frame_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                        OnFrameCaps, this, nullptr);
+      gst_object_unref(frame_pad);
     }
     if (!gst_element_link_filtered(video_convert_, video_scale_, caps)) {
       ihs::log::error(
@@ -1316,6 +1321,24 @@ GstPadProbeReturn VideoPlayer::OnConvertCaps(GstPad* /* pad */,
   return GST_PAD_PROBE_OK;
 }
 
+GstPadProbeReturn VideoPlayer::OnFrameCaps(GstPad* /* pad */,
+                                           GstPadProbeInfo* info,
+                                           gpointer user_data) {
+  GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
+  if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) {
+    return GST_PAD_PROBE_OK;
+  }
+  GstCaps* caps = nullptr;
+  gst_event_parse_caps(event, &caps);
+  GstVideoInfo video;
+  if (gst_video_info_from_caps(&video, caps)) {
+    auto* obj = static_cast<VideoPlayer*>(user_data);
+    std::lock_guard lock(obj->gst_mutex_);
+    obj->frame_color_ = GST_VIDEO_INFO_COLORIMETRY(&video);
+  }
+  return GST_PAD_PROBE_OK;
+}
+
 GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
                                           GstPadProbeInfo* info,
                                           gpointer user_data) {
@@ -1467,12 +1490,11 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj,
   // it straight to the sink.
   GstVideoInfo info = obj->info_;
   if (obj->sink_i420_.load(std::memory_order_acquire)) {
-    const GstVideoColorimetry color = GST_VIDEO_INFO_COLORIMETRY(&info);
     gst_video_info_set_format(&info, GST_VIDEO_FORMAT_I420,
                               GST_VIDEO_INFO_WIDTH(&obj->info_),
                               GST_VIDEO_INFO_HEIGHT(&obj->info_));
-    GST_VIDEO_INFO_COLORIMETRY(&info) = color;
   }
+  GST_VIDEO_INFO_COLORIMETRY(&info) = obj->frame_color_;
   const bool i420 = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_I420;
   // Zero copy where the context allows it: sample the decoder's dma-buf in
   // place.  A frame that cannot be imported takes the upload path below.
@@ -1896,17 +1918,11 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
   // the GL shader.
   const GstVideoFormat target =
       user_data->vk_ring_ ? GST_VIDEO_FORMAT_RGBA : GST_VIDEO_FORMAT_NV12;
-  // set_format resets colorimetry to a default for the size; the stream's
-  // is what the dma-buf import converts with.
-  const GstVideoColorimetry color =
-      GST_VIDEO_INFO_COLORIMETRY(&user_data->info_);
   if (!gst_video_info_set_format(&user_data->info_, target,
                                  static_cast<guint>(user_data->width_),
                                  static_cast<guint>(user_data->height_))) {
     ihs::log::error("[VideoPlayer] Failed to set the video info to target {}",
                     user_data->FrameFormat());
-  } else if (!user_data->vk_ring_) {
-    GST_VIDEO_INFO_COLORIMETRY(&user_data->info_) = color;
   }
 }
 
