@@ -1259,6 +1259,9 @@ gboolean VideoPlayer::OnAudioStallCheck(gpointer user_data) {
   if (moved) {
     self->audio_errors_ = 0;
   }
+  if (!moved) {
+    audio_sink::ForgetOutputs();
+  }
   // A stall may also be the network; only a server with no output counts.
   if (moved || !audio_sink::Pick({self->audio_sink_name_}, nullptr).empty()) {
     return G_SOURCE_CONTINUE;

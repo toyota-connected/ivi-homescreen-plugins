@@ -50,6 +50,8 @@ struct Probe {
 struct Running {
   std::mutex mutex;
   std::map<std::string, std::shared_ptr<Probe>> probes;
+  // When each sound server was last seen, or taken, to have an output.
+  std::map<std::string, std::chrono::steady_clock::time_point> outputs;
 };
 
 Running& GetRunning() {
@@ -238,21 +240,42 @@ bool ServerHasNoOutput(const std::string& name) {
   return !output;
 }
 
+// Whether the server behind |name| had an output moments ago.  Asking lists
+// every stream, on the connection that all the sinks here share.  If one of
+// them is just being set up, the two can wait for each other, and WirePlumber
+// meanwhile lets no one else connect: of videos started together, a later one
+// played without sound.
+bool HadOutput(const std::string& name) {
+  constexpr std::chrono::seconds kRecent{5};
+  Running& running = GetRunning();
+  std::lock_guard lock(running.mutex);
+  const auto it = running.outputs.find(name);
+  return it != running.outputs.end() &&
+         std::chrono::steady_clock::now() - it->second < kRecent;
+}
+
 gpointer Run(gpointer data) {
   const std::unique_ptr<std::shared_ptr<Probe>> holder(
       static_cast<std::shared_ptr<Probe>*>(data));
   const std::shared_ptr<Probe>& probe = *holder;
   // READY opens the device or connects to the server.  Closing it counts too:
   // pipewiresink opens on a server that never answers, and hangs here.
-  const bool opened = gst_element_set_state(probe->element, GST_STATE_READY) !=
-                          GST_STATE_CHANGE_FAILURE &&
-                      !IsEmptyAutoSink(probe->name, probe->element) &&
-                      !ServerHasNoOutput(probe->name);
+  const bool opened =
+      gst_element_set_state(probe->element, GST_STATE_READY) !=
+          GST_STATE_CHANGE_FAILURE &&
+      !IsEmptyAutoSink(probe->name, probe->element) &&
+      (HadOutput(probe->name) || !ServerHasNoOutput(probe->name));
   gst_element_set_state(probe->element, GST_STATE_NULL);
   gst_object_unref(probe->element);
   {
     std::lock_guard lock(GetRunning().mutex);
     GetRunning().probes.erase(probe->name);
+    if (opened) {
+      // From now: the sink that follows is set up next.
+      GetRunning().outputs[probe->name] = std::chrono::steady_clock::now();
+    } else {
+      GetRunning().outputs.erase(probe->name);
+    }
   }
   {
     std::lock_guard lock(probe->mutex);
@@ -308,6 +331,12 @@ std::vector<std::string> Candidates(const char* first) {
 
 void NoteLocalUnusable(const bool unusable) {
   g_local_unusable = unusable;
+}
+
+void ForgetOutputs() {
+  Running& running = GetRunning();
+  std::lock_guard lock(running.mutex);
+  running.outputs.clear();
 }
 
 std::string Pick(const std::vector<std::string>& names,
