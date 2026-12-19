@@ -1,5 +1,45 @@
 # Changelog
 
+## v3.0.2
+
+Fixes for `video_player_linux`. Nothing else changes. Update if you use v3.0.1:
+it can hang with PipeWire, and when an app sets a channel mix.
+
+### Sound
+
+- with PipeWire, a seek before the first `play()`, or closing a player that
+  never played, no longer hangs (#316)
+- videos play without sound when the sound server is running but has no output.
+  They did not play at all (#316)
+- with PipeWire, the system clock paces playback. With 1.6, a paused video
+  skipped ahead by the length of the pause if another program kept the output
+  running. With 1.4, a video started after the output was idle could race to its
+  end or stall (#317, #323)
+- with PipeWire 1.4 and newer, sound keeps up with the picture when the output's
+  clock is slower than the system's (#323)
+- `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` works with PipeWire (#323)
+- setting a channel mix no longer hangs the app, which v3.0.1 did, and custom
+  mix values are applied (#320)
+- the equalizer, channel mix and position are kept when the sound goes away and
+  comes back, and changing the equalizer or the channel count no longer restarts
+  the video (#320)
+- if the next audio sink fails after the sound went away, the video goes on
+  without sound. It froze before (#320)
+- when the sound server's output goes away during playback, the video goes on
+  without sound after about two seconds (#317)
+- when ALSA plays to nothing, a video no longer freezes after a pause. The
+  player goes on without sound, and tries only sound servers until an ALSA
+  device is plugged in (#319)
+
+### Colors
+
+- grayscale video that does not name its color matrix, as from FFV1 and AV1, is
+  gray. It was teal or red (#318)
+- full-range video that does not name its color matrix keeps its darkest and
+  brightest shades (#318)
+- picture settings (brightness, contrast, hue, saturation) have an effect, and
+  no longer restart the video (#320)
+
 ## v3.0.1
 
 Fixes for `video_player_linux`. Nothing else changes.
