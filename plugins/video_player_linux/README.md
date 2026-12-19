@@ -91,9 +91,10 @@ with no output device. If none opens, the video plays without sound, and the
 player looks again on each play and loop, and when an ALSA device is plugged in.
 
 If a sound server's output goes away during playback, the video goes on without
-sound after about two seconds. It also does if another sink turns out to play to
-nothing (ALSA's null device). Only sound servers are then tried, until an ALSA
-device is plugged in.
+sound after about two seconds. It also does if a sink fails, or turns out to play
+to nothing (ALSA's null device). If that was not a sound server's sink, only
+sound servers are then tried, until an ALSA device is plugged in. The equalizer
+and the channel mix are kept for the next sink.
 
 With `pulsesink`, and `pipewiresink` from PipeWire 1.6 on, the sink's clock
 paces playback, with any other sink the system clock: ALSA may be set up to play
