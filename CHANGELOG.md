@@ -1,5 +1,41 @@
 # Changelog
 
+## v3.0.1
+
+Fixes for `video_player_linux`. Nothing else changes.
+
+### Loading and playback
+
+- `initialize()` finishes before `play()`, with the first frame on screen. An
+  app that waited for it, as the `video_player` docs show, waited forever
+  (#311)
+- each player now holds its decoder and audio output from creation, not from
+  the first `play()` (#311)
+- seeking while paused shows the exact frame, and a finished video stays on its
+  last one (#311)
+- over a slow link, playback waits for the buffer to fill before it starts
+  (#311)
+
+### Sound
+
+- videos load when the PipeWire or PulseAudio plugin is installed and no server
+  is running. One that does not respond is given up on after a second (#312)
+- a player that starts without sound looks for a sink again on each play and
+  loop (#312)
+- the system clock paces playback with every sink but `pipewiresink` and
+  `pulsesink`, so that a video does not race when ALSA plays to nothing. On a
+  real ALSA device this can drop or repeat a short piece of sound now and then;
+  `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=1` goes back to the sink's clock (#312)
+
+### Colors
+
+- on EGL, video uses its own color matrix and full brightness; it was dull, and
+  HD colors were off (#313)
+- on Vulkan, video that does not state its color range is taken as limited, as
+  nearly all of it is. Full-range H.264 that loses its range before the
+  conversion now looks slightly off (#313)
+- the first frame is no longer cyan at times with two players on EGL (#313)
+
 ## v3.0.0
 
 The first tagged release, from the `v3.0` branch, for ivi-homescreen v3.x. It
