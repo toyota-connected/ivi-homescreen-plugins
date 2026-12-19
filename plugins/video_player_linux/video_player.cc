@@ -46,6 +46,9 @@ namespace video_player_linux {
 // EGL contexts can only be current on one thread at a time.
 static std::mutex g_texture_context_mutex;
 
+// Reported when the pipeline fails to start and the bus has not said why.
+static constexpr char kLoadFailed[] = "Failed to load the media";
+
 typedef enum {
   GST_PLAY_FLAG_AUDIO = 1 << 0,
   GST_PLAY_FLAG_VIDEO = 1 << 1,
@@ -329,6 +332,10 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     g_object_set(sink_, "can-activate-pull", TRUE, nullptr);
     handoff_handler_id_ = g_signal_connect(
         sink_, "handoff", reinterpret_cast<GCallback>(handoff_handler), this);
+    // A seek while paused: the new frame only prerolls.
+    preroll_handler_id_ =
+        g_signal_connect(sink_, "preroll-handoff",
+                         reinterpret_cast<GCallback>(handoff_handler), this);
 
     video_convert_ = gst_element_factory_make("videoconvert", nullptr);
     if (!video_convert_) {
@@ -491,7 +498,8 @@ void VideoPlayer::ReleaseOnPlatform() {
 
   if (sink_ && handoff_handler_id_) {
     g_signal_handler_disconnect(G_OBJECT(sink_), handoff_handler_id_);
-    handoff_handler_id_ = 0;
+    g_signal_handler_disconnect(G_OBJECT(sink_), preroll_handler_id_);
+    handoff_handler_id_ = preroll_handler_id_ = 0;
   }
   if (playbin_ && source_setup_id_) {
     g_signal_handler_disconnect(G_OBJECT(playbin_), source_setup_id_);
@@ -641,7 +649,13 @@ void VideoPlayer::SetPlaybackSpeed(const double playbackSpeed) {
 }
 
 void VideoPlayer::Play() {
+  // Stored before is_buffering_ is read.  The bus clears that before it reads
+  // the target, so one of the two starts playback.
   target_state_ = GST_STATE_PLAYING;
+  if (is_buffering_ && !is_live_) {
+    IHS_DEBUG("[VideoPlayer] Buffering; playing once that is done");
+    return;
+  }
   const GstStateChangeReturn ret =
       gst_element_set_state(playbin_, GST_STATE_PLAYING);
   if (ret == GST_STATE_CHANGE_FAILURE) {
@@ -719,15 +733,22 @@ void VideoPlayer::SeekTo(const int64_t seek) {
   const gint64 position = seek * GST_MSECOND;
   IHS_DEBUG("[VideoPlayer] SeekTo: {} -> {}", seek, position);
 
+  // Paused, the frame sought stays on screen, so it must be the right one: a
+  // key frame can be seconds early.  video_player also seeks to the end once a
+  // video completes, which must not bring back the last key frame.
+  const GstSeekFlags accuracy = target_state_ == GST_STATE_PLAYING
+                                    ? GST_SEEK_FLAG_KEY_UNIT
+                                    : GST_SEEK_FLAG_ACCURATE;
   if (!gst_element_seek_simple(
           playbin_, GST_FORMAT_TIME,
-          static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH |
-                                    GST_SEEK_FLAG_KEY_UNIT),
+          static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | accuracy),
           position)) {
     ihs::log::error("[VideoPlayer] Seek Failed");
   }
-  gint64 pos;
-  gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos);
+  gint64 pos = 0;
+  if (!gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos)) {
+    pos = position;
+  }
   position_ = pos;
   IHS_DEBUG("[VideoPlayer] SeekTo: {} -> {}", seek, pos);
 
@@ -762,25 +783,25 @@ void VideoPlayer::Init(flutter::BinaryMessenger* messenger) {
           [this](const flutter::EncodableValue* /* arguments */,
                  std::unique_ptr<flutter::EventSink<>>&& events)
               -> std::unique_ptr<flutter::StreamHandlerError<>> {
+            // Init starts the pipeline before Dart listens, so it may already
+            // be ready, or have failed, with nobody to tell.
+            bool ready = false;
+            std::string error;
             {
               std::lock_guard event_lock(event_mutex_);
               event_sink_ = std::move(events);
+              ready = ready_;
+              reported_ready_ = ready;
+              error.swap(pending_error_);
             }
-            // The Dart-side `play()` and the EventChannel `listen` arrive
-            // on different platform-channel transports and may be
-            // processed in either order. If `play()` ran first the
-            // pipeline already fired `SendInitialized` while
-            // `event_sink_` was null and the event was dropped. Replay
-            // the current state to the freshly-attached sink so the
-            // Dart MiniController's `initialize()` future doesn't hang
-            // forever.
-            if (is_initialized_) {
+            if (ready) {
               SendInitialized();
-              SendMediaMetadata();
-              if (!initial_album_art_.empty()) {
-                SendAlbumArt(initial_album_art_, initial_album_art_mime_);
+              SendMediaInfo();
+            }
+            if (!error.empty()) {
+              if (const auto sink = CurrentEventSink()) {
+                sink->Error("VideoPlayerError", error);
               }
-              SendAudioInfo();
             }
             return nullptr;
           },
@@ -790,6 +811,72 @@ void VideoPlayer::Init(flutter::BinaryMessenger* messenger) {
             event_sink_ = nullptr;
             return nullptr;
           }));
+
+  // Load the first frame and report the player ready with it.  An app waits
+  // for initialize() before it calls play(), so this cannot wait for Play.
+  const GstStateChangeReturn ret =
+      gst_element_set_state(playbin_, GST_STATE_PAUSED);
+  if (ret == GST_STATE_CHANGE_FAILURE) {
+    ihs::log::error("[VideoPlayer] Failed to set state GST_STATE_PAUSED.");
+    ReportError(kLoadFailed);
+  } else if (ret == GST_STATE_CHANGE_NO_PREROLL) {
+    is_live_ = TRUE;
+    IHS_DEBUG("[VideoPlayer] Pipeline is live");
+  }
+}
+
+void VideoPlayer::ReportReady() {
+  {
+    std::lock_guard event_lock(event_mutex_);
+    ready_ = true;
+    // Without a sink, the listen handler reports it.  video_player throws on
+    // a second one.
+    if (!event_sink_ || reported_ready_) {
+      return;
+    }
+    reported_ready_ = true;
+  }
+  SendInitialized();
+}
+
+void VideoPlayer::ReportError(const std::string& message) {
+  std::shared_ptr<flutter::EventSink<>> sink;
+  {
+    std::lock_guard event_lock(event_mutex_);
+    sink = event_sink_;
+    if (!sink) {
+      // The first error is the cause; later ones follow from it.  The bus
+      // says more than kLoadFailed does.
+      if (pending_error_.empty() || pending_error_ == kLoadFailed) {
+        pending_error_ = message;
+      }
+      return;
+    }
+  }
+  sink->Error("VideoPlayerError", message);
+}
+
+void VideoPlayer::SendMediaInfo() {
+  SendMediaMetadata();
+  if (!initial_album_art_.empty()) {
+    SendAlbumArt(initial_album_art_, initial_album_art_mime_);
+  }
+  SendAudioInfo();
+}
+
+void VideoPlayer::OnPrerolled() {
+  GstSample* sample = nullptr;
+  if (has_video_) {
+    g_object_get(sink_, "last-sample", &sample, nullptr);
+  }
+  // A live source has no frame until it plays; its size is known.
+  if (sample) {
+    prepare(this);
+    is_initialized_ = true;
+    DrawFrame(this, gst_sample_get_buffer(sample));
+    gst_sample_unref(sample);
+  }
+  ReportReady();
 }
 
 void VideoPlayer::SetBuffering(const bool buffering) {
@@ -855,7 +942,6 @@ gboolean VideoPlayer::OnAudioRecovery(gpointer user_data) {
 
   self->is_buffering_ = false;
   self->is_initialized_ = false;
-  self->sent_initialized_ = false;
 
   // Pipeline restart resets segment rate; force ApplyPlaybackSpeed to
   // re-seek when we reach PLAYING again.
@@ -1059,24 +1145,17 @@ void VideoPlayer::OnMediaStateChange(const GstState state) {
       }
       is_initialized_ = true;
       ApplyPlaybackSpeed();
-
-      // For audio-only there are no video frames, so the handoff path will
-      // never fire SendInitialized — emit it directly on first PLAYING.
-      if (!has_video_ && !sent_initialized_) {
-        sent_initialized_ = true;
-        SendInitialized();
-      }
       // Forward seeded discoverer metadata + album art on each PLAYING
       // transition. Idempotent on the Dart side.
-      SendMediaMetadata();
-      if (!initial_album_art_.empty()) {
-        SendAlbumArt(initial_album_art_, initial_album_art_mime_);
-      }
-      SendAudioInfo();
+      SendMediaInfo();
 
       // If audio was initially a fakesink, monitor for real device hotplug.
       if (!audio_upgraded_) {
         StartAudioMonitor();
+      }
+    } else if (state == GST_STATE_PAUSED) {
+      if (!is_initialized_) {
+        OnPrerolled();
       }
     } else if (state == GST_STATE_READY) {
       IHS_DEBUG("[VideoPlayer] message state changed, ready {}", m_texture_id);
@@ -1097,10 +1176,7 @@ void VideoPlayer::OnMediaError(GstMessage* msg) {
   }
   g_clear_error(&err);
 
-  const auto sink = CurrentEventSink();
-  if (sink) {
-    sink->Error("VideoPlayerError", error_msg);
-  }
+  ReportError(error_msg);
 }
 
 void VideoPlayer::OnMediaDurationChange() {
@@ -1369,19 +1445,10 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
   if (!obj->m_valid || !obj->is_initialized_ || !obj->has_video_) {
     return;
   }
-
-  // Sent once gst_mutex_ is released: a send from this thread waits for the
-  // platform thread, and Dispose takes gst_mutex_ there.
-  bool first_frame = false;
-  DrawFrame(obj, buffer, &first_frame);
-  if (first_frame) {
-    obj->SendInitialized();
-  }
+  DrawFrame(obj, buffer);
 }
 
-void VideoPlayer::DrawFrame(VideoPlayer* obj,
-                            GstBuffer* buffer,
-                            bool* first_frame) {
+void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
   std::lock_guard lock(obj->gst_mutex_);
   // Checked again under the lock Dispose releases the shader and the ring
   // under: a frame that got past the first check as Dispose began must not
@@ -1415,10 +1482,6 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj,
     // Not uploaded: every image is still in use (the frame is dropped), or
     // the upload failed.
     if (uploaded) {
-      if (!obj->sent_initialized_) {
-        obj->sent_initialized_ = true;
-        *first_frame = true;
-      }
       registrar->MarkTextureFrameAvailable(obj->m_texture_id);
     }
     registrar->TextureEndWork();
@@ -1484,10 +1547,6 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj,
       obj->m_registrar->texture_registrar()->TextureClearCurrent();
     }
     if (drawn) {
-      if (!obj->sent_initialized_) {
-        obj->sent_initialized_ = true;
-        *first_frame = true;
-      }
       obj->m_registrar->texture_registrar()->MarkTextureFrameAvailable(
           obj->m_texture_id);
       return;
@@ -1561,13 +1620,6 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj,
       }
 
       obj->m_registrar->texture_registrar()->TextureClearCurrent();
-    }
-
-    // Send initialized event after first frame so the Dart Texture widget
-    // doesn't display stale GL content before real video arrives.
-    if (!obj->sent_initialized_) {
-      obj->sent_initialized_ = true;
-      *first_frame = true;
     }
 
     obj->m_registrar->texture_registrar()->MarkTextureFrameAvailable(
@@ -1678,13 +1730,14 @@ gboolean VideoPlayer::OnBusMessage(GstBus* /* bus */,
         }
       } else {
         // buffering busy
-        if (!obj->is_buffering_ && obj->target_state_ == GST_STATE_PLAYING) {
-          // pause the pipeline while buffering
-          gst_element_set_state(obj->playbin_, GST_STATE_PAUSED);
-        }
         if (!obj->is_buffering_) {
           obj->is_buffering_ = true;
           obj->SetBuffering(true);
+        }
+        // Pause the pipeline while buffering.  On every message: buffering may
+        // have begun before Play, or Play may have just missed the flag.
+        if (obj->target_state_ == GST_STATE_PLAYING) {
+          gst_element_set_state(obj->playbin_, GST_STATE_PAUSED);
         }
       }
       break;
@@ -1840,9 +1893,9 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
     return;
   }
   GstCaps* caps = gst_pad_get_current_caps(pad);
+  gst_object_unref(pad);
   if (!caps) {
     ihs::log::error("[VideoPlayer] Failed to get caps from video pad");
-    gst_object_unref(pad);
     return;
   }
   std::lock_guard lock(user_data->gst_mutex_);
@@ -2220,10 +2273,13 @@ void VideoPlayer::SetOutputChannels(int channels) {
   // round-trip also resets segment rate, so invalidate the cache.
   if (playbin_) {
     GstState cur = GST_STATE_NULL;
-    gst_element_get_state(playbin_, &cur, nullptr, 0);
+    GstState pending = GST_STATE_VOID_PENDING;
+    gst_element_get_state(playbin_, &cur, &pending, 0);
     rate_.store(-2.0);
     gst_element_set_state(playbin_, GST_STATE_READY);
-    gst_element_set_state(playbin_, cur);
+    // While the media loads, the state it is on its way to.
+    gst_element_set_state(playbin_,
+                          pending != GST_STATE_VOID_PENDING ? pending : cur);
   }
 }
 

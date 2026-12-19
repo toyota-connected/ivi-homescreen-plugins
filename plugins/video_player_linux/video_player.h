@@ -220,6 +220,7 @@ class VideoPlayer {
   int output_channels_{2};
 
   gulong handoff_handler_id_{};
+  gulong preroll_handler_id_{};
   gulong on_bus_msg_id_{};
   gulong source_setup_id_{};
 
@@ -239,7 +240,11 @@ class VideoPlayer {
   std::atomic<bool> audio_recovery_{false};
   std::atomic<bool> audio_upgraded_{false};
   std::atomic<bool> is_initialized_{false};
-  std::atomic<bool> sent_initialized_{false};
+  // Prerolled, and whether the current sink was told so; event_mutex_.
+  bool ready_{false};
+  bool reported_ready_{false};
+  // An error from before Dart listened, for the listen handler; event_mutex_.
+  std::string pending_error_;
   void SetBuffering(bool buffering);
 
   // Dispose's two halves; each runs once, and the destructor runs whichever
@@ -274,7 +279,15 @@ class VideoPlayer {
   void OnMediaStateChange(GstState state);
   void OnMediaError(GstMessage* msg);
   void OnMediaDurationChange();
+  // The pipeline reached PAUSED for the first time (context_'s thread): shows
+  // the first frame and reports the player ready.
+  void OnPrerolled();
+  // Tell Dart once per listener, now or when it listens.
+  void ReportReady();
+  void ReportError(const std::string& message);
   void SendInitialized();
+  // Metadata, album art and audio stream info.
+  void SendMediaInfo();
   void SendMediaMetadata();
   void SendAlbumArt(const std::vector<uint8_t>& bytes, const std::string& mime);
   void SendAudioInfo();
@@ -353,9 +366,8 @@ class VideoPlayer {
                               GstPad* pad,
                               void* user_data);
 
-  // handoff_handler's work, under gst_mutex_.  Sets |first_frame| when this is
-  // the first frame shown, for the caller to report once the lock is released.
-  static void DrawFrame(VideoPlayer* obj, GstBuffer* buffer, bool* first_frame);
+  // Draws |buffer| into the texture, under gst_mutex_.
+  static void DrawFrame(VideoPlayer* obj, GstBuffer* buffer);
 
   static gboolean OnBusMessage(GstBus* bus, GstMessage* msg, void* user_data);
 
