@@ -649,7 +649,13 @@ void VideoPlayer::SetPlaybackSpeed(const double playbackSpeed) {
 }
 
 void VideoPlayer::Play() {
+  // Stored before is_buffering_ is read.  The bus clears that before it reads
+  // the target, so one of the two starts playback.
   target_state_ = GST_STATE_PLAYING;
+  if (is_buffering_ && !is_live_) {
+    IHS_DEBUG("[VideoPlayer] Buffering; playing once that is done");
+    return;
+  }
   const GstStateChangeReturn ret =
       gst_element_set_state(playbin_, GST_STATE_PLAYING);
   if (ret == GST_STATE_CHANGE_FAILURE) {
@@ -727,15 +733,22 @@ void VideoPlayer::SeekTo(const int64_t seek) {
   const gint64 position = seek * GST_MSECOND;
   IHS_DEBUG("[VideoPlayer] SeekTo: {} -> {}", seek, position);
 
+  // Paused, the frame sought stays on screen, so it must be the right one: a
+  // key frame can be seconds early.  video_player also seeks to the end once a
+  // video completes, which must not bring back the last key frame.
+  const GstSeekFlags accuracy = target_state_ == GST_STATE_PLAYING
+                                    ? GST_SEEK_FLAG_KEY_UNIT
+                                    : GST_SEEK_FLAG_ACCURATE;
   if (!gst_element_seek_simple(
           playbin_, GST_FORMAT_TIME,
-          static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH |
-                                    GST_SEEK_FLAG_KEY_UNIT),
+          static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | accuracy),
           position)) {
     ihs::log::error("[VideoPlayer] Seek Failed");
   }
-  gint64 pos;
-  gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos);
+  gint64 pos = 0;
+  if (!gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos)) {
+    pos = position;
+  }
   position_ = pos;
   IHS_DEBUG("[VideoPlayer] SeekTo: {} -> {}", seek, pos);
 
@@ -1717,13 +1730,14 @@ gboolean VideoPlayer::OnBusMessage(GstBus* /* bus */,
         }
       } else {
         // buffering busy
-        if (!obj->is_buffering_ && obj->target_state_ == GST_STATE_PLAYING) {
-          // pause the pipeline while buffering
-          gst_element_set_state(obj->playbin_, GST_STATE_PAUSED);
-        }
         if (!obj->is_buffering_) {
           obj->is_buffering_ = true;
           obj->SetBuffering(true);
+        }
+        // Pause the pipeline while buffering.  On every message: buffering may
+        // have begun before Play, or Play may have just missed the flag.
+        if (obj->target_state_ == GST_STATE_PLAYING) {
+          gst_element_set_state(obj->playbin_, GST_STATE_PAUSED);
         }
       }
       break;
@@ -1879,9 +1893,9 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
     return;
   }
   GstCaps* caps = gst_pad_get_current_caps(pad);
+  gst_object_unref(pad);
   if (!caps) {
     ihs::log::error("[VideoPlayer] Failed to get caps from video pad");
-    gst_object_unref(pad);
     return;
   }
   std::lock_guard lock(user_data->gst_mutex_);
@@ -2259,10 +2273,13 @@ void VideoPlayer::SetOutputChannels(int channels) {
   // round-trip also resets segment rate, so invalidate the cache.
   if (playbin_) {
     GstState cur = GST_STATE_NULL;
-    gst_element_get_state(playbin_, &cur, nullptr, 0);
+    GstState pending = GST_STATE_VOID_PENDING;
+    gst_element_get_state(playbin_, &cur, &pending, 0);
     rate_.store(-2.0);
     gst_element_set_state(playbin_, GST_STATE_READY);
-    gst_element_set_state(playbin_, cur);
+    // While the media loads, the state it is on its way to.
+    gst_element_set_state(playbin_,
+                          pending != GST_STATE_VOID_PENDING ? pending : cur);
   }
 }
 
