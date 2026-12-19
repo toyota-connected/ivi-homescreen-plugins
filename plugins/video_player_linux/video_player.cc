@@ -2243,21 +2243,19 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
   audio_keeps_time_ = false;
   audio_end_ = 0;
   const char* provide_clock = std::getenv("VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK");
-  if (audio_sink::NeedsSystemClock(picked) &&
-      (!provide_clock || std::string_view(provide_clock) != "1")) {
+  const std::string_view choice = provide_clock ? provide_clock : "";
+  if (choice == "0" ||
+      (choice != "1" && audio_sink::NeedsSystemClock(picked))) {
     GstClock* clock = gst_system_clock_obtain();
     gst_pipeline_use_clock(GST_PIPELINE(playbin_), clock);
     gst_object_unref(clock);
-  }
-  // VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0: the sink does not provide the pipeline
-  // clock, so video is paced by the system clock and the sink slaves to it.
-  // An ALSA dmix with long periods advances its clock a period at a time, and
-  // video synced to it comes out in bursts (see README.md, Audio output).
-  if (provide_clock && std::string_view(provide_clock) == "0") {
-    if (g_object_class_find_property(G_OBJECT_GET_CLASS(real_sink),
-                                     "provide-clock")) {
-      g_object_set(real_sink, "provide-clock", FALSE, nullptr);
-      ihs::log::info("[VideoPlayer] audio sink does not provide the clock");
+    // pipewiresink does not follow another clock by default: with an output
+    // slower than the system clock, the sound falls further and further
+    // behind.  Before PipeWire 1.4 it has no such setting.
+    if (picked == "pipewiresink" &&
+        g_object_class_find_property(G_OBJECT_GET_CLASS(real_sink),
+                                     "slave-method")) {
+      gst_util_set_object_arg(G_OBJECT(real_sink), "slave-method", "resample");
     }
   }
 
