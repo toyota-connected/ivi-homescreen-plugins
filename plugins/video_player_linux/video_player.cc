@@ -25,15 +25,20 @@
 #include <flutter/standard_method_codec.h>
 #include <memory>
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
 #include <string_view>
 
 #include <gst/audio/audio.h>
 #include <gst/tag/tag.h>
+#include <gst/video/colorbalance.h>
 
 #include <backend/backend.h>
 #include <plugins/common/common.h>
@@ -371,8 +376,8 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       m_valid = false;
       return;
     }
-    GstElement* frame_filter = gst_element_factory_make("capsfilter", nullptr);
-    if (!frame_filter) {
+    frame_filter_ = gst_element_factory_make("capsfilter", nullptr);
+    if (!frame_filter_) {
       ihs::log::error("[VideoPlayer] Failed to create capsfilter element");
       gst_caps_unref(caps);
       m_valid = false;
@@ -413,13 +418,13 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       }
     }
 
-    g_object_set(frame_filter, "caps", caps, nullptr);
-    gst_bin_add(GST_BIN(pipeline_), frame_filter);
+    g_object_set(frame_filter_, "caps", caps, nullptr);
+    gst_bin_add(GST_BIN(pipeline_), frame_filter_);
     gst_caps_unref(caps);
 
     GstPad* convert_sink = gst_element_get_static_pad(video_convert_, "sink");
     gst_pad_add_probe(convert_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-                      OnConvertCaps, vk_ring_ ? nullptr : frame_filter,
+                      OnConvertCaps, vk_ring_ ? nullptr : frame_filter_,
                       nullptr);
     gst_object_unref(convert_sink);
     if (!vk_ring_) {
@@ -428,7 +433,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
                         OnFrameCaps, this, nullptr);
       gst_object_unref(frame_pad);
     }
-    if (!gst_element_link_many(video_convert_, frame_filter, video_scale_,
+    if (!gst_element_link_many(video_convert_, frame_filter_, video_scale_,
                                nullptr)) {
       ihs::log::error(
           "[VideoPlayer] Failed to link videoconvert with videoscale");
@@ -611,6 +616,14 @@ void VideoPlayer::ReleasePipeline() {
   // disposed player kept its whole pipeline, its bus and the bus's GstPoll
   // socket pair.
   StopAudioStallCheck();
+  {
+    std::lock_guard lock(settings_mutex_);
+    if (settings_source_) {
+      g_source_destroy(settings_source_);
+      g_source_unref(settings_source_);
+      settings_source_ = nullptr;
+    }
+  }
   if (bus_source_) {
     g_source_destroy(bus_source_);
     g_source_unref(bus_source_);
@@ -628,8 +641,8 @@ void VideoPlayer::ReleasePipeline() {
   // but not yet handed on still floating: no bin, and so nothing else, will
   // release them.  Checked before the pipeline goes, since an element it owns
   // goes with it.  The children go first, then the bin holding the rest.
-  for (GstElement** e :
-       {&sink_, &hw_convert_, &video_convert_, &video_scale_, &pipeline_}) {
+  for (GstElement** e : {&sink_, &hw_convert_, &video_convert_, &video_scale_,
+                         &frame_filter_, &pipeline_}) {
     if (*e != nullptr && g_object_is_floating(*e)) {
       gst_object_unref(*e);
       *e = nullptr;
@@ -643,7 +656,7 @@ void VideoPlayer::ReleasePipeline() {
   // The rest went with the pipeline that owned them.
   sink_ = hw_convert_ = video_convert_ = video_scale_ = pipeline_ = nullptr;
   audio_bin_ = audio_convert_ = audio_resample_ = audio_scaletempo_ = nullptr;
-  audio_capsfilter_ = equalizer_ = videobalance_ = nullptr;
+  audio_capsfilter_ = equalizer_ = videobalance_ = frame_filter_ = nullptr;
 
   {
     std::lock_guard event_lock(event_mutex_);
@@ -716,6 +729,12 @@ void VideoPlayer::Pause() {
 }
 
 int64_t VideoPlayer::GetPosition() {
+  {
+    std::lock_guard lock(restart_mutex_);
+    if (restart_position_ >= 0) {
+      return restart_position_ / GST_MSECOND;
+    }
+  }
   gint64 pos = 0;
   if (gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos)) {
     position_ = pos;
@@ -763,6 +782,14 @@ void VideoPlayer::SendBufferingUpdate() {
 void VideoPlayer::SeekTo(const int64_t seek) {
   const gint64 position = seek * GST_MSECOND;
   IHS_DEBUG("[VideoPlayer] SeekTo: {} -> {}", seek, position);
+
+  {
+    std::lock_guard lock(restart_mutex_);
+    if (restart_position_ >= 0) {
+      restart_position_ = position;  // where Restart goes on from
+      return;
+    }
+  }
 
   // Paused, the frame sought stays on screen, so it must be the right one: a
   // key frame can be seconds early.  video_player also seeks to the end once a
@@ -929,6 +956,13 @@ void VideoPlayer::ApplyPlaybackSpeed() {
     return;
   }
 
+  {
+    std::lock_guard lock(restart_mutex_);
+    if (restart_position_ >= 0) {
+      return;  // Restart cleared rate_: applied on PLAYING
+    }
+  }
+
   const auto playbackSpeed = pending;
   gint64 pos = 0;
   if (!gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos)) {
@@ -960,27 +994,6 @@ void VideoPlayer::ApplyPlaybackSpeed() {
   }
   rate_.store(playbackSpeed);
   IHS_DEBUG("[VideoPlayer] Playback speed -> {}", playbackSpeed);
-}
-
-gboolean VideoPlayer::OnAudioRecovery(gpointer user_data) {
-  auto* self = static_cast<VideoPlayer*>(user_data);
-  IHS_DEBUG("[VideoPlayer] Audio recovery: restarting without audio");
-
-  gint flags = 0;
-  g_object_get(self->playbin_, "flags", &flags, nullptr);
-  flags &= ~GST_PLAY_FLAG_AUDIO;
-  g_object_set(self->playbin_, "flags", flags, nullptr);
-
-  self->is_buffering_ = false;
-  self->is_initialized_ = false;
-
-  // Pipeline restart resets segment rate; force ApplyPlaybackSpeed to
-  // re-seek when we reach PLAYING again.
-  self->rate_.store(-2.0);
-  gst_element_set_state(self->playbin_, GST_STATE_NULL);
-  gst_element_set_state(self->playbin_,
-                        static_cast<GstState>(self->target_state_.load()));
-  return G_SOURCE_REMOVE;
 }
 
 void VideoPlayer::StartAudioMonitor() {
@@ -1058,7 +1071,7 @@ gboolean VideoPlayer::OnUdevEvent(GIOChannel* /*channel*/,
   if (action && sysname && strcmp(action, "add") == 0 &&
       strncmp(sysname, "pcmC", 4) == 0) {
     IHS_DEBUG("[VideoPlayer] Audio device hotplugged: {}", sysname);
-    audio_sink::NoteLocalPlaysToNothing(false);
+    audio_sink::NoteLocalUnusable(false);
     // On an idle callback, to avoid reentrancy.
     self->ScheduleAudioUpgrade();
   }
@@ -1091,33 +1104,103 @@ gboolean VideoPlayer::OnAudioUpgrade(gpointer user_data) {
   IHS_DEBUG("[VideoPlayer] Audio upgrade: swapping to real audio sink");
   self->audio_upgraded_ = true;
   self->StopAudioMonitor();
-  self->SwapAudioSink(audio_bin);
+  // playbin takes a new audio-sink in READY.
+  self->Restart(
+      [&] { g_object_set(self->playbin_, "audio-sink", audio_bin, nullptr); });
   IHS_DEBUG("[VideoPlayer] Audio upgrade: done");
   return G_SOURCE_REMOVE;
 }
 
-void VideoPlayer::SwapAudioSink(GstElement* sink) {
-  // playbin takes a new audio-sink in READY, which loses the position.
+void VideoPlayer::Restart(const std::function<void()>& change) {
   gint64 position = 0;
-  gst_element_query_position(playbin_, GST_FORMAT_TIME, &position);
-
-  // READY round-trip resets segment rate; invalidate cache so the next
-  // PLAYING transition re-applies pending_rate_.
+  if (!is_live_) {
+    if (!gst_element_query_position(playbin_, GST_FORMAT_TIME, &position)) {
+      position = position_.load();
+    }
+    std::lock_guard lock(restart_mutex_);
+    restart_position_ = std::max<gint64>(position, 0);
+  }
+  // READY resets the segment rate; invalidate the cache so the next PLAYING
+  // transition re-applies pending_rate_.
   rate_.store(-2.0);
   gst_element_set_state(playbin_, GST_STATE_READY);
   gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
 
-  g_object_set(playbin_, "audio-sink", sink, nullptr);
+  change();
 
-  if (!is_live_ && position > 0) {
-    gst_element_set_state(playbin_, GST_STATE_PAUSED);
-    gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
+  for (bool paused = false; !is_live_;) {
+    {
+      std::lock_guard lock(restart_mutex_);
+      if (restart_position_ == (paused ? position : 0)) {
+        restart_position_ = -1;
+        break;
+      }
+      position = restart_position_;
+    }
+    if (!paused) {
+      paused = true;
+      skip_frames_ = true;  // the first one, which is not where we were
+      gst_element_set_state(playbin_, GST_STATE_PAUSED);
+      gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
+      skip_frames_ = false;
+    }
     gst_element_seek_simple(
         playbin_, GST_FORMAT_TIME,
         static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
         position);
+    // Until then the position reads 0.
+    gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
   }
   gst_element_set_state(playbin_, target_state_.load());
+}
+
+void VideoPlayer::ScheduleSettings() {
+  // settings_mutex_ is held.
+  if (settings_source_) {
+    return;
+  }
+  settings_source_ = g_idle_source_new();
+  g_source_set_callback(settings_source_, OnSettings, this, nullptr);
+  g_source_attach(settings_source_, context_);
+}
+
+gboolean VideoPlayer::OnSettings(gpointer user_data) {
+  auto* self = static_cast<VideoPlayer*>(user_data);
+  AudioSettings audio;
+  std::optional<VideoBalance> balance;
+  {
+    std::lock_guard lock(self->settings_mutex_);
+    g_source_unref(self->settings_source_);
+    self->settings_source_ = nullptr;
+    audio = self->audio_settings_;
+    balance = self->video_balance_;
+  }
+  if (!self->m_valid) {
+    return G_SOURCE_REMOVE;
+  }
+  const bool audio_changed =
+      self->audio_bin_ && (audio.channels != self->audio_applied_.channels ||
+                           audio.preset != self->audio_applied_.preset ||
+                           audio.mix != self->audio_applied_.mix ||
+                           (!audio.equalizer.empty() && !self->equalizer_));
+  const bool add_balance = balance && !self->videobalance_;
+  if (balance) {
+    self->SetBalance(*balance);
+  }
+  if (audio_changed || add_balance) {
+    self->Restart([&] {
+      if (audio_changed) {
+        self->ApplyAudioSettings(audio);
+      }
+      if (add_balance) {
+        self->InsertVideoBalance();
+      }
+    });
+  }
+  if (self->equalizer_ && !audio.equalizer.empty()) {
+    self->SetEqualizerBands(audio.equalizer);
+  }
+  return G_SOURCE_REMOVE;
 }
 
 void VideoPlayer::StartAudioStallCheck() {
@@ -1160,6 +1243,9 @@ gboolean VideoPlayer::OnAudioStallCheck(gpointer user_data) {
   }
   const bool moved = position != self->audio_stall_position_;
   self->audio_stall_position_ = position;
+  if (moved) {
+    self->audio_errors_ = 0;
+  }
   // A stall may also be the network; only a server with no output counts.
   if (moved || !audio_sink::Pick({self->audio_sink_name_}, nullptr).empty()) {
     return G_SOURCE_CONTINUE;
@@ -1194,7 +1280,7 @@ gboolean VideoPlayer::OnAudioPaceCheck(gpointer user_data) {
     }
     ihs::log::warn("[VideoPlayer] {} plays to nothing; playing without sound",
                    self->audio_sink_name_);
-    audio_sink::NoteLocalPlaysToNothing(true);
+    audio_sink::NoteLocalUnusable(true);
     self->GoSilent();
     return G_SOURCE_REMOVE;
   }
@@ -1213,15 +1299,19 @@ void VideoPlayer::GoSilent() {
   if (!silent) {
     return;
   }
-  {
-    std::lock_guard audio_lock(audio_mutex_);
-    // They go with the bin.
-    audio_bin_ = audio_convert_ = audio_resample_ = nullptr;
-    audio_scaletempo_ = audio_capsfilter_ = nullptr;
-    equalizer_ = nullptr;
-  }
+  // They go with the bin.
+  audio_bin_ = audio_convert_ = audio_resample_ = nullptr;
+  audio_scaletempo_ = audio_capsfilter_ = nullptr;
+  equalizer_ = nullptr;
   audio_upgraded_ = false;
-  SwapAudioSink(silent);
+  Restart([&] {
+    // NULL drops what else failed because the sink did.  A failed start leaves
+    // playbin without a source to play, until it is given one.
+    gst_element_set_state(playbin_, GST_STATE_NULL);
+    gst_element_set_state(playbin_, GST_STATE_READY);
+    g_object_set(playbin_, "uri", uri_.c_str(), nullptr);
+    g_object_set(playbin_, "audio-sink", silent, nullptr);
+  });
 }
 
 GstPadProbeReturn VideoPlayer::OnSinkAudio(GstPad* pad,
@@ -1288,7 +1378,6 @@ void VideoPlayer::OnMediaStateChange(const GstState state) {
     if (state == GST_STATE_PLAYING) {
       IHS_DEBUG("[VideoPlayer] message state changed, start playing {}",
                 m_texture_id);
-      audio_recovery_ = false;
       if (has_video_) {
         prepare(this);
       }
@@ -1327,6 +1416,20 @@ void VideoPlayer::OnMediaError(GstMessage* msg) {
     g_free(debug_info);
   }
   g_clear_error(&err);
+
+  // The clip can go on without its sound.  Not over and over, though.
+  if (audio_bin_ &&
+      gst_object_has_as_ancestor(msg->src, GST_OBJECT(audio_bin_)) &&
+      audio_errors_ < 3) {
+    ++audio_errors_;
+    ihs::log::warn("[VideoPlayer] {} failed; playing without sound",
+                   audio_sink_name_);
+    if (!audio_sink::IsSoundServer(audio_sink_name_)) {
+      audio_sink::NoteLocalUnusable(true);
+    }
+    GoSilent();
+    return;
+  }
 
   ReportError(error_msg);
 }
@@ -1642,7 +1745,8 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
                                   GstPad* /* pad */,
                                   void* user_data) {
   const auto obj = static_cast<VideoPlayer*>(user_data);
-  if (!obj->m_valid || !obj->is_initialized_ || !obj->has_video_) {
+  if (!obj->m_valid || !obj->is_initialized_ || !obj->has_video_ ||
+      obj->skip_frames_) {
     return;
   }
   DrawFrame(obj, buffer);
@@ -2138,8 +2242,6 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
   audio_sink_name_ = picked;
   audio_keeps_time_ = false;
   audio_end_ = 0;
-  // Not held while Pick waits: the platform thread takes it too.
-  std::lock_guard audio_lock(audio_mutex_);
   const char* provide_clock = std::getenv("VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK");
   if (audio_sink::NeedsSystemClock(picked) &&
       (!provide_clock || std::string_view(provide_clock) != "1")) {
@@ -2187,20 +2289,6 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
         "[VideoPlayer] scaletempo unavailable; playback rate changes will "
         "pitch-shift audio. Install gst-plugins-good.");
   }
-
-  // Output channel count from env var (Phase 1 default 2).
-  output_channels_ = 2;
-  if (const char* env = std::getenv("VIDEO_PLAYER_AUDIO_CHANNELS")) {
-    char* end = nullptr;
-    long val = std::strtol(env, &end, 10);
-    if (end != env && val >= 1 && val <= 8) {
-      output_channels_ = static_cast<int>(val);
-    }
-  }
-  GstCaps* caps = gst_caps_new_simple("audio/x-raw", "channels", G_TYPE_INT,
-                                      output_channels_, nullptr);
-  g_object_set(audio_capsfilter_, "caps", caps, nullptr);
-  gst_caps_unref(caps);
 
   // Channel reordering defaults — fixes media with broken position metadata.
   if (g_object_class_find_property(G_OBJECT_GET_CLASS(audio_convert_),
@@ -2269,9 +2357,14 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
   gst_element_add_pad(bin, ghost);
   gst_object_unref(pad);
 
-  IHS_DEBUG("[VideoPlayer] Built audio sink bin (sink={}, channels={})", picked,
-            output_channels_);
+  IHS_DEBUG("[VideoPlayer] Built audio sink bin (sink={})", picked);
   audio_bin_ = bin;
+  AudioSettings settings;
+  {
+    std::lock_guard lock(settings_mutex_);
+    settings = audio_settings_;
+  }
+  ApplyAudioSettings(settings);
   return bin;
 }
 
@@ -2434,32 +2527,19 @@ void VideoPlayer::SetAudioTrack(int index) {
 }
 
 void VideoPlayer::SetOutputChannels(int channels) {
-  std::lock_guard audio_lock(audio_mutex_);
   if (channels < 1 || channels > 8) {
     ihs::log::warn("[VideoPlayer] SetOutputChannels({}) out of range",
                    channels);
     return;
   }
-  output_channels_ = channels;
-  if (!audio_capsfilter_)
-    return;
-  GstCaps* caps = gst_caps_new_simple("audio/x-raw", "channels", G_TYPE_INT,
-                                      channels, nullptr);
-  g_object_set(audio_capsfilter_, "caps", caps, nullptr);
-  gst_caps_unref(caps);
-  // The capsfilter change requires a quick READY round-trip on the audio
-  // chain to take effect mid-stream. Acceptable known dropout. The
-  // round-trip also resets segment rate, so invalidate the cache.
-  if (playbin_) {
-    GstState cur = GST_STATE_NULL;
-    GstState pending = GST_STATE_VOID_PENDING;
-    gst_element_get_state(playbin_, &cur, &pending, 0);
-    rate_.store(-2.0);
-    gst_element_set_state(playbin_, GST_STATE_READY);
-    // While the media loads, the state it is on its way to.
-    gst_element_set_state(playbin_,
-                          pending != GST_STATE_VOID_PENDING ? pending : cur);
+  std::lock_guard lock(settings_mutex_);
+  audio_settings_.channels = channels;
+  // A mix to another number of channels cannot go with it.
+  audio_settings_.preset.clear();
+  if (static_cast<int>(audio_settings_.mix.size()) != channels) {
+    audio_settings_.mix.clear();
   }
+  ScheduleSettings();
 }
 
 void VideoPlayer::SetMute(bool mute) {
@@ -2567,109 +2647,106 @@ static int QueryInputChannels(GstElement* audio_convert) {
   return channels;
 }
 
-void VideoPlayer::SetChannelMixPreset(const std::string& preset) {
-  std::lock_guard audio_lock(audio_mutex_);
-  if (!audio_convert_) {
-    ihs::log::warn("[VideoPlayer] SetChannelMixPreset: audio bin not built");
-    return;
-  }
-  if (!g_object_class_find_property(G_OBJECT_GET_CLASS(audio_convert_),
-                                    "mix-matrix")) {
-    ihs::log::warn(
-        "[VideoPlayer] audioconvert mix-matrix unsupported (GStreamer < 1.20)");
-    return;
-  }
-
-  // The mix-matrix property must match the actual input channel count
-  // (cols) × output channel count (rows) of the negotiated caps. If the
-  // source isn't 5.1, the surround presets are meaningless — fall back to
-  // a plain capsfilter-driven downmix and let audioconvert pick stock
-  // coefficients.
-  const int in_ch = QueryInputChannels(audio_convert_);
-  if (in_ch != 6) {
-    ihs::log::debug(
-        "[VideoPlayer] SetChannelMixPreset('{}'): input has {} channels "
-        "(need 6 for the matrix presets); applying capsfilter only.",
-        preset, in_ch);
-    if (preset == "surround") {
-      SetOutputChannels(in_ch > 0 ? in_ch : 6);
-    } else {
-      SetOutputChannels(2);
-    }
-    return;
-  }
-
-  // Standard 5.1 input order (SMPTE): FL, FR, FC, LFE, RL, RR
-  // Each preset defines two output rows (stereo) × six input columns.
-  // Coefficients are applied as a flat row-major GValueArray of GValueArrays.
-  struct Preset {
-    const char* name;
-    int out_channels;
-    double matrix[2][6];
-  };
-  static constexpr Preset kPresets[] = {
+// The presets, for 5.1 input in SMPTE order: FL, FR, FC, LFE, RL, RR.  Two
+// output rows (stereo) by six input columns.
+static const std::map<std::string, AudioMix>& MixPresets() {
+  static const std::map<std::string, AudioMix> presets = {
       // ITU-R BS.775 standard stereo downmix.
       {"stereo",
-       2,
        {{1.0, 0.0, 0.707, 0.707, 0.707, 0.0},
         {0.0, 1.0, 0.707, 0.707, 0.0, 0.707}}},
       // Boosted dialog (FC) for the driver, modest LFE bleed.
       {"driver",
-       2,
        {{1.0, 0.0, 0.85, 0.5, 0.5, 0.0}, {0.0, 1.0, 0.85, 0.5, 0.0, 0.5}}},
       // Reduced dynamic range for night listening.
       {"night",
-       2,
        {{1.0, 0.0, 0.707, 0.1, 0.5, 0.0}, {0.0, 1.0, 0.707, 0.1, 0.0, 0.5}}},
       // Rear-cabin optimised — emphasise rear channels.
       {"rear",
-       2,
        {{1.0, 0.0, 0.5, 0.3, 1.0, 0.0}, {0.0, 1.0, 0.5, 0.3, 0.0, 1.0}}},
   };
+  return presets;
+}
 
-  if (preset == "surround") {
-    // Identity-ish: clear matrix, force 5.1 output.
-    GValue empty = G_VALUE_INIT;
-    g_value_init(&empty, GST_TYPE_ARRAY);
-    g_object_set_property(G_OBJECT(audio_convert_), "mix-matrix", &empty);
-    g_value_unset(&empty);
-    SetOutputChannels(6);
-    return;
-  }
-
-  const Preset* match = nullptr;
-  for (const auto& p : kPresets) {
-    if (preset == p.name) {
-      match = &p;
-      break;
-    }
-  }
-  if (!match) {
+void VideoPlayer::SetChannelMixPreset(const std::string& preset) {
+  if (preset != "surround" && MixPresets().count(preset) == 0) {
     ihs::log::warn("[VideoPlayer] Unknown channel mix preset '{}'", preset);
     return;
   }
+  std::lock_guard lock(settings_mutex_);
+  audio_settings_.preset = preset;
+  audio_settings_.mix.clear();
+  audio_settings_.channels = 0;
+  ScheduleSettings();
+}
 
-  // Build a GST_TYPE_ARRAY of GST_TYPE_ARRAY of doubles.
-  GValue matrix = G_VALUE_INIT;
-  g_value_init(&matrix, GST_TYPE_ARRAY);
-  for (int row = 0; row < match->out_channels; ++row) {
-    GValue gst_row = G_VALUE_INIT;
-    g_value_init(&gst_row, GST_TYPE_ARRAY);
-    for (int col = 0; col < 6; ++col) {
-      GValue cell = G_VALUE_INIT;
-      g_value_init(&cell, G_TYPE_DOUBLE);
-      g_value_set_double(&cell, match->matrix[row][col]);
-      gst_value_array_append_value(&gst_row, &cell);
-      g_value_unset(&cell);
+void VideoPlayer::ApplyAudioSettings(const AudioSettings& settings) {
+  audio_applied_ = settings;
+  int channels = settings.channels;
+  AudioMix mix = settings.mix;
+  if (!settings.preset.empty()) {
+    // The presets are for 5.1 only.  For the rest audioconvert mixes down to
+    // the number of channels with its own coefficients.
+    const int negotiated = QueryInputChannels(audio_convert_);
+    const int input = negotiated > 0 ? negotiated : audio_channels_;
+    if (settings.preset == "surround") {
+      channels = input > 0 ? std::min(input, 8) : 6;
+    } else {
+      channels = 2;
+      if (input == 6) {
+        mix = MixPresets().at(settings.preset);
+      } else {
+        IHS_DEBUG("[VideoPlayer] Mix preset '{}' needs 6 channels, not {}",
+                  settings.preset, input);
+      }
     }
-    gst_value_array_append_value(&matrix, &gst_row);
-    g_value_unset(&gst_row);
   }
-  g_object_set_property(G_OBJECT(audio_convert_), "mix-matrix", &matrix);
-  g_value_unset(&matrix);
+  if (channels == 0) {
+    channels = 2;
+    if (const char* env = std::getenv("VIDEO_PLAYER_AUDIO_CHANNELS")) {
+      char* end = nullptr;
+      const long val = std::strtol(env, &end, 10);
+      if (end != env && val >= 1 && val <= 8) {
+        channels = static_cast<int>(val);
+      }
+    }
+  }
+  GstCaps* caps = gst_caps_new_simple("audio/x-raw", "channels", G_TYPE_INT,
+                                      channels, nullptr);
+  g_object_set(audio_capsfilter_, "caps", caps, nullptr);
+  gst_caps_unref(caps);
 
-  SetOutputChannels(match->out_channels);
-  IHS_DEBUG("[VideoPlayer] Applied channel mix preset '{}'", preset);
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(audio_convert_),
+                                   "mix-matrix")) {
+    // A GST_TYPE_ARRAY, by output channel, of GST_TYPE_ARRAYs of floats.
+    GValue matrix = G_VALUE_INIT;
+    g_value_init(&matrix, GST_TYPE_ARRAY);
+    for (const std::vector<double>& row : mix) {
+      GValue gst_row = G_VALUE_INIT;
+      g_value_init(&gst_row, GST_TYPE_ARRAY);
+      for (const double gain : row) {
+        GValue cell = G_VALUE_INIT;
+        g_value_init(&cell, G_TYPE_FLOAT);
+        g_value_set_float(&cell, static_cast<float>(gain));
+        gst_value_array_append_and_take_value(&gst_row, &cell);
+      }
+      gst_value_array_append_and_take_value(&matrix, &gst_row);
+    }
+    g_object_set_property(G_OBJECT(audio_convert_), "mix-matrix", &matrix);
+    g_value_unset(&matrix);
+  } else if (!mix.empty()) {
+    ihs::log::warn(
+        "[VideoPlayer] audioconvert mix-matrix unsupported (GStreamer < 1.20)");
+  }
+
+  if (!settings.equalizer.empty()) {
+    if (!equalizer_) {
+      InsertEqualizer();
+    }
+    if (equalizer_) {
+      SetEqualizerBands(settings.equalizer);
+    }
+  }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2678,77 +2755,44 @@ void VideoPlayer::SetChannelMixPreset(const std::string& preset) {
 // ────────────────────────────────────────────────────────────────────────────
 
 void VideoPlayer::SetEqualizer(const std::vector<double>& bands) {
-  std::lock_guard audio_lock(audio_mutex_);
   if (bands.size() != 10) {
     ihs::log::warn("[VideoPlayer] SetEqualizer: expected 10 bands, got {}",
                    bands.size());
     return;
   }
-  // Lazily insert equalizer-10bands into the audio sink bin on first
-  // call. The current chain is:
-  //   convert → resample → [scaletempo] → capsfilter → real_sink
-  // We splice the EQ between scaletempo (or resample, when scaletempo
-  // wasn't available) and capsfilter so it operates on the time-stretched
-  // PCM that the user actually hears. Inserted in READY with a brief
-  // audio dropout.
-  if (!equalizer_) {
-    if (!audio_bin_ || !audio_capsfilter_) {
-      ihs::log::warn("[VideoPlayer] SetEqualizer: audio bin not available");
-      return;
-    }
-    GstElement* upstream =
-        audio_scaletempo_ ? audio_scaletempo_ : audio_resample_;
-    if (!upstream) {
-      ihs::log::warn("[VideoPlayer] SetEqualizer: upstream element missing");
-      return;
-    }
-    GstElement* eq = gst_element_factory_make("equalizer-10bands", "audio-eq");
-    if (!eq) {
-      ihs::log::warn(
-          "[VideoPlayer] equalizer-10bands element unavailable; install "
-          "gst-plugins-good");
-      return;
-    }
-    GstState cur = GST_STATE_NULL;
-    if (playbin_)
-      gst_element_get_state(playbin_, &cur, nullptr, 0);
-    // READY round-trip resets segment rate; invalidate so the next
-    // PLAYING re-applies pending_rate_.
-    rate_.store(-2.0);
-    if (playbin_)
-      gst_element_set_state(playbin_, GST_STATE_READY);
+  std::lock_guard lock(settings_mutex_);
+  audio_settings_.equalizer = bands;
+  ScheduleSettings();
+}
 
-    gst_element_unlink(upstream, audio_capsfilter_);
-    gst_bin_add(GST_BIN(audio_bin_), eq);
-    if (!gst_element_link_many(upstream, eq, audio_capsfilter_, nullptr)) {
-      ihs::log::error(
-          "[VideoPlayer] Failed to splice equalizer into audio bin");
-      gst_element_unlink(upstream, eq);
-      gst_element_unlink(eq, audio_capsfilter_);
-      gst_bin_remove(GST_BIN(audio_bin_), eq);
-      // Restore the original direct link.
-      gst_element_link(upstream, audio_capsfilter_);
-      if (playbin_)
-        gst_element_set_state(playbin_, cur);
-      return;
-    }
-    gst_element_sync_state_with_parent(eq);
-    equalizer_ = eq;
-    if (playbin_)
-      gst_element_set_state(playbin_, cur);
+void VideoPlayer::InsertEqualizer() {
+  // Between scaletempo (or resample without it) and the capsfilter, so that it
+  // works on the time-stretched audio that is heard.
+  GstElement* eq = gst_element_factory_make("equalizer-10bands", "audio-eq");
+  if (!eq) {
+    ihs::log::warn(
+        "[VideoPlayer] equalizer-10bands element unavailable; install "
+        "gst-plugins-good");
+    return;
   }
+  GstElement* upstream =
+      audio_scaletempo_ ? audio_scaletempo_ : audio_resample_;
+  gst_element_unlink(upstream, audio_capsfilter_);
+  gst_bin_add(GST_BIN(audio_bin_), eq);
+  if (!gst_element_link_many(upstream, eq, audio_capsfilter_, nullptr)) {
+    ihs::log::error("[VideoPlayer] Failed to splice equalizer into audio bin");
+    gst_bin_remove(GST_BIN(audio_bin_), eq);
+    gst_element_link(upstream, audio_capsfilter_);
+    return;
+  }
+  gst_element_sync_state_with_parent(eq);
+  equalizer_ = eq;
+}
 
+void VideoPlayer::SetEqualizerBands(const std::vector<double>& bands) {
   for (size_t i = 0; i < bands.size(); ++i) {
-    char prop[16];
-    // Buffer is 16 bytes, output is "band0".."band9" (max 6 bytes), so
-    // truncation is impossible. Cast to void to silence cert-err33-c.
-    (void)std::snprintf(prop, sizeof(prop), "band%d", static_cast<int>(i));
-    double v = bands[i];
-    if (v < -24.0)
-      v = -24.0;
-    if (v > 12.0)
-      v = 12.0;
-    g_object_set(equalizer_, prop, v, nullptr);
+    g_object_set(equalizer_, ("band" + std::to_string(i)).c_str(),
+                 std::clamp(bands[i], -24.0, 12.0), nullptr);
   }
 }
 
@@ -2759,60 +2803,55 @@ void VideoPlayer::SetVideoBalance(double brightness,
   if (!has_video_) {
     return;
   }
-  // Lazily insert videobalance between videoconvert and videoscale on
-  // the first non-default call.
   const bool is_default =
       brightness == 0.0 && contrast == 1.0 && saturation == 1.0 && hue == 0.0;
-  if (!videobalance_) {
-    if (is_default || !pipeline_ || !video_convert_ || !video_scale_) {
-      return;
-    }
-    GstElement* vb = gst_element_factory_make("videobalance", "video-balance");
-    if (!vb) {
-      ihs::log::warn("[VideoPlayer] videobalance element unavailable");
-      return;
-    }
-    GstState cur = GST_STATE_NULL;
-    if (playbin_)
-      gst_element_get_state(playbin_, &cur, nullptr, 0);
-    // READY round-trip resets segment rate; invalidate so the next
-    // PLAYING re-applies pending_rate_.
-    rate_.store(-2.0);
-    if (playbin_)
-      gst_element_set_state(playbin_, GST_STATE_READY);
+  std::lock_guard lock(settings_mutex_);
+  if (is_default && !video_balance_) {
+    return;  // nothing to undo: leave the element out
+  }
+  video_balance_ = VideoBalance{brightness, contrast, saturation, hue};
+  ScheduleSettings();
+}
 
-    gst_element_unlink(video_convert_, video_scale_);
-    gst_bin_add(GST_BIN(pipeline_), vb);
-    // Preserve the caps the original chain depended on so the downstream
-    // fakesink's handoff_handler still receives the format it expects.
-    GstCaps* nv12 = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
-                                        FrameFormat(), nullptr);
-    const bool ok = gst_element_link(video_convert_, vb) &&
-                    gst_element_link_filtered(vb, video_scale_, nv12);
-    gst_caps_unref(nv12);
-    if (!ok) {
-      ihs::log::error("[VideoPlayer] Failed to splice videobalance");
-      gst_element_unlink(video_convert_, vb);
-      gst_element_unlink(vb, video_scale_);
-      gst_bin_remove(GST_BIN(pipeline_), vb);
-      // Restore the original direct link.
-      GstCaps* restore = gst_caps_new_simple(
-          "video/x-raw", "format", G_TYPE_STRING, FrameFormat(), nullptr);
-      gst_element_link_filtered(video_convert_, video_scale_, restore);
-      gst_caps_unref(restore);
-      if (playbin_)
-        gst_element_set_state(playbin_, cur);
-      return;
+void VideoPlayer::SetBalance(const VideoBalance& balance) {
+  // Through playbin, which hands its own values to the element each time the
+  // pipeline starts.  A channel goes from -1000 to 1000.
+  const std::map<std::string_view, double> values = {
+      {"BRIGHTNESS", balance.brightness},
+      {"CONTRAST", balance.contrast - 1.0},
+      {"SATURATION", balance.saturation - 1.0},
+      {"HUE", balance.hue}};
+  auto* control = GST_COLOR_BALANCE(playbin_);
+  for (const GList* item = gst_color_balance_list_channels(control); item;
+       item = item->next) {
+    auto* channel = static_cast<GstColorBalanceChannel*>(item->data);
+    const auto value = values.find(channel->label);
+    if (value != values.end()) {
+      gst_color_balance_set_value(
+          control, channel,
+          static_cast<gint>(
+              std::lround(std::clamp(value->second, -1.0, 1.0) * 1000)));
     }
-    gst_element_sync_state_with_parent(vb);
-    videobalance_ = vb;
-    if (playbin_)
-      gst_element_set_state(playbin_, cur);
   }
-  if (videobalance_) {
-    g_object_set(videobalance_, "brightness", brightness, "contrast", contrast,
-                 "saturation", saturation, "hue", hue, nullptr);
+}
+
+void VideoPlayer::InsertVideoBalance() {
+  GstElement* vb = gst_element_factory_make("videobalance", "video-balance");
+  if (!vb) {
+    ihs::log::warn("[VideoPlayer] videobalance element unavailable");
+    return;
   }
+  // After the filter, so that it gets the frame format, and passes it on.
+  gst_element_unlink(frame_filter_, video_scale_);
+  gst_bin_add(GST_BIN(pipeline_), vb);
+  if (!gst_element_link_many(frame_filter_, vb, video_scale_, nullptr)) {
+    ihs::log::error("[VideoPlayer] Failed to splice videobalance");
+    gst_bin_remove(GST_BIN(pipeline_), vb);
+    gst_element_link(frame_filter_, video_scale_);
+    return;
+  }
+  gst_element_sync_state_with_parent(vb);
+  videobalance_ = vb;
 }
 
 void VideoPlayer::SetAudioPassthrough(bool enabled) {
@@ -2839,11 +2878,6 @@ void VideoPlayer::SetAudioPassthrough(bool enabled) {
 void VideoPlayer::SetChannelMixMatrix(int in_channels,
                                       int out_channels,
                                       const std::vector<double>& matrix) {
-  std::lock_guard audio_lock(audio_mutex_);
-  if (!audio_convert_) {
-    ihs::log::warn("[VideoPlayer] SetChannelMixMatrix: audio bin not built");
-    return;
-  }
   if (in_channels <= 0 || out_channels <= 0 || in_channels > 8 ||
       out_channels > 8) {
     ihs::log::warn(
@@ -2858,33 +2892,15 @@ void VideoPlayer::SetChannelMixMatrix(int in_channels,
         matrix.size(), in_channels * out_channels);
     return;
   }
-  if (!g_object_class_find_property(G_OBJECT_GET_CLASS(audio_convert_),
-                                    "mix-matrix")) {
-    ihs::log::warn("[VideoPlayer] audioconvert mix-matrix unsupported");
-    return;
+  AudioMix mix;
+  for (auto row = matrix.begin(); row != matrix.end(); row += in_channels) {
+    mix.emplace_back(row, row + in_channels);
   }
-
-  GValue mat = G_VALUE_INIT;
-  g_value_init(&mat, GST_TYPE_ARRAY);
-  for (int row = 0; row < out_channels; ++row) {
-    GValue gst_row = G_VALUE_INIT;
-    g_value_init(&gst_row, GST_TYPE_ARRAY);
-    for (int col = 0; col < in_channels; ++col) {
-      GValue cell = G_VALUE_INIT;
-      g_value_init(&cell, G_TYPE_DOUBLE);
-      g_value_set_double(
-          &cell,
-          matrix[static_cast<size_t>(row) * static_cast<size_t>(in_channels) +
-                 static_cast<size_t>(col)]);
-      gst_value_array_append_value(&gst_row, &cell);
-      g_value_unset(&cell);
-    }
-    gst_value_array_append_value(&mat, &gst_row);
-    g_value_unset(&gst_row);
-  }
-  g_object_set_property(G_OBJECT(audio_convert_), "mix-matrix", &mat);
-  g_value_unset(&mat);
-  SetOutputChannels(out_channels);
+  std::lock_guard lock(settings_mutex_);
+  audio_settings_.mix = std::move(mix);
+  audio_settings_.channels = out_channels;
+  audio_settings_.preset.clear();
+  ScheduleSettings();
 }
 
 }  // namespace video_player_linux

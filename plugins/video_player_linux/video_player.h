@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,23 @@ class Backend;
 namespace video_player_linux {
 
 class VkFrameRing;
+
+// Gains, by output channel and then by input channel.
+using AudioMix = std::vector<std::vector<double>>;
+
+struct AudioSettings {
+  int channels{0};                // 0: the default
+  std::string preset;             // sets the mix and the channels, if given
+  AudioMix mix;                   // empty: audioconvert's own
+  std::vector<double> equalizer;  // gain of each band, in dB
+};
+
+struct VideoBalance {
+  double brightness;
+  double contrast;
+  double saturation;
+  double hue;
+};
 
 /// Media stream information populated by `GstDiscoverer` before player
 /// construction. Carries everything required to decide between A/V and
@@ -213,9 +231,8 @@ class VideoPlayer {
   GSource* bus_source_{};
 
   // Custom audio sink bin elements (audioconvert → audioresample →
-  // capsfilter → real sink). Owned by the bin once added.  Under audio_mutex_:
-  // OnAudioUpgrade builds them on context_'s thread.
-  std::mutex audio_mutex_;
+  // capsfilter → real sink). Owned by the bin once added.  Built by the
+  // constructor, then only used on context_'s thread.
   GstElement* audio_bin_{};
   GstElement* audio_convert_{};
   GstElement* audio_resample_{};
@@ -223,7 +240,22 @@ class VideoPlayer {
   GstElement* audio_capsfilter_{};
   GstElement* equalizer_{};     // optional, inserted on first SetEqualizer
   GstElement* videobalance_{};  // optional, inserted on first SetVideoBalance
-  int output_channels_{2};
+  GstElement* frame_filter_{};  // sets what videoconvert converts to
+
+  // What the app asked for, kept for a new audio sink.  Set on the platform
+  // thread, and put into effect by OnSettings on context_'s thread.
+  std::mutex settings_mutex_;
+  AudioSettings audio_settings_;
+  std::optional<VideoBalance> video_balance_;
+  GSource* settings_source_{};
+  AudioSettings audio_applied_;  // context_'s thread
+  void ScheduleSettings();
+  static gboolean OnSettings(gpointer user_data);
+  void ApplyAudioSettings(const AudioSettings& settings);
+  void InsertEqualizer();
+  void SetEqualizerBands(const std::vector<double>& bands);
+  void InsertVideoBalance();
+  void SetBalance(const VideoBalance& balance);
 
   gulong handoff_handler_id_{};
   gulong preroll_handler_id_{};
@@ -243,7 +275,6 @@ class VideoPlayer {
   std::mutex gst_mutex_;
   std::mutex event_mutex_;
 
-  std::atomic<bool> audio_recovery_{false};
   std::atomic<bool> audio_upgraded_{false};
   std::atomic<bool> is_initialized_{false};
   // Prerolled, and whether the current sink was told so; event_mutex_.
@@ -283,6 +314,7 @@ class VideoPlayer {
   // that it is not far ahead; if it is, nobody hears it: go on without sound.
   static gboolean OnAudioPaceCheck(gpointer user_data);
   bool audio_keeps_time_{false};
+  int audio_errors_{0};  // of sinks, since one last played
   int audio_ahead_count_{0};
   // Replaces the sink by a silent one.  Another is looked for on each play and
   // loop.
@@ -302,10 +334,15 @@ class VideoPlayer {
 
   void ApplyPlaybackSpeed();
   void OnPlaybackEnded();
-  static gboolean OnAudioRecovery(gpointer user_data);
   static gboolean OnAudioUpgrade(gpointer user_data);
-  // Installs |sink| as the audio sink and goes on from the same position.
-  void SwapAudioSink(GstElement* sink);
+  // Runs |change| with the pipeline in READY, where elements can be added or
+  // replaced, and goes on from the same position.  context_'s thread.
+  void Restart(const std::function<void()>& change);
+  // Where Restart will go on from, or -1.  Meanwhile this is the position: the
+  // pipeline has none, and could not take a seek.
+  std::mutex restart_mutex_;
+  gint64 restart_position_{-1};
+  std::atomic<bool> skip_frames_{false};
   // A sound server's sink waits for good, and says nothing, when its output
   // goes away.  Once a second while playing on one: if the position stands
   // still and the server has no output, go on without sound.
