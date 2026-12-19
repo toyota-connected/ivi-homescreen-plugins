@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -342,8 +343,29 @@ GstElement* Make(const std::string& name, const char* device) {
   return element;
 }
 
+bool IsSoundServer(const std::string& name) {
+  return name == "pipewiresink" || name == "pulsesink";
+}
+
+bool PipeWireClockJumps(const char* version) {
+  char* end = nullptr;
+  const long major = version ? std::strtol(version, &end, 10) : 0;
+  if (!end || end == version || *end != '.') {
+    return true;  // the system clock is always safe
+  }
+  const long minor = std::strtol(end + 1, nullptr, 10);
+  return major < 1 || (major == 1 && minor < 6);
+}
+
 bool NeedsSystemClock(const std::string& name) {
-  return name != "pipewiresink" && name != "pulsesink";
+  if (name != "pipewiresink") {
+    return !IsSoundServer(name);
+  }
+  GstPlugin* plugin = gst_registry_find_plugin(gst_registry_get(), "pipewire");
+  const bool jumps =
+      PipeWireClockJumps(plugin ? gst_plugin_get_version(plugin) : nullptr);
+  gst_clear_object(&plugin);
+  return jumps;
 }
 
 }  // namespace video_player_linux::audio_sink
