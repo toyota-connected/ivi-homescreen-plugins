@@ -23,6 +23,7 @@ set(PLUGIN_NAME "plugin_${PROJECT_NAME}")
 add_library(${PLUGIN_NAME} STATIC
         video_player_plugin_c_api.cc
         video_player_plugin.cc
+        audio_sink.cc
         dmabuf_import.cc
         dmabuf_probe.cc
         video_player.cc
@@ -60,6 +61,10 @@ target_include_directories(${PLUGIN_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/shared/include
         ${CMAKE_BINARY_DIR}/shared/include)
 target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfig::GST PkgConfig::UDEV PkgConfig::GLES plugin_common_glib)
+
+if (BUILD_UNIT_TESTS)
+    add_subdirectory(test/audio_sink)
+endif ()
 
 # The GLES 2 renderer must not import GLES 3 entry points; see
 # cmake/check_gles2_imports.cmake.
