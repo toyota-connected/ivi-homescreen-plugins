@@ -41,6 +41,11 @@ std::string Pick(const std::vector<std::string>& names,
 // A new |name| element with |device| set, floating; null if there is none.
 GstElement* Make(const std::string& name, const char* device);
 
+// Notes whether the local audio device, under every sink that is not a sound
+// server's, plays to nothing: ALSA's null device takes samples as fast as they
+// come.  Pick passes over those sinks while it does.
+void NoteLocalPlaysToNothing(bool nothing);
+
 // Whether playback with this sink should be paced by the system clock.  The
 // sound servers have good clocks.  Below them may be a device that plays
 // nothing: ALSA's null one takes samples as fast as they come, and a video

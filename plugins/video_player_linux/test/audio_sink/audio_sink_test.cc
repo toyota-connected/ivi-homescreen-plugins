@@ -44,6 +44,7 @@ namespace {
 using video_player_linux::audio_sink::Candidates;
 using video_player_linux::audio_sink::Make;
 using video_player_linux::audio_sink::NeedsSystemClock;
+using video_player_linux::audio_sink::NoteLocalPlaysToNothing;
 using video_player_linux::audio_sink::Pick;
 using video_player_linux::audio_sink::PipeWireClockJumps;
 
@@ -215,6 +216,13 @@ TEST(Pick, SkipsWhatDoesNotOpen) {
       Pick({"nosuchsink", "pipewiresink", "pulsesink", "fakesink"}, nullptr),
       "fakesink");
   EXPECT_EQ(Pick({"nosuchsink"}, nullptr), "");
+}
+
+TEST(Pick, PassesOverLocalSinksThatPlayToNothing) {
+  NoteLocalPlaysToNothing(true);
+  EXPECT_EQ(Pick({"fakesink"}, nullptr), "");
+  NoteLocalPlaysToNothing(false);
+  EXPECT_EQ(Pick({"fakesink"}, nullptr), "fakesink");
 }
 
 TEST(Pick, AutoSinkWithNoDeviceIsNone) {

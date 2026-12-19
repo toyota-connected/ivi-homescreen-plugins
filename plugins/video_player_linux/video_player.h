@@ -271,8 +271,24 @@ class VideoPlayer {
   // Tracked so it can be cancelled in StopAudioMonitor / Dispose to
   // prevent the callback from firing after `this` has been destroyed.
   guint audio_upgrade_idle_id_{};
-  // OnAudioStallCheck's timer, and the position it last saw.  context_'s
-  // thread, as is the sink's name.
+  // Where the audio handed to the sink ends, in running time.  Written on the
+  // streaming thread.
+  std::atomic<gint64> audio_end_{0};
+  static GstPadProbeReturn OnSinkAudio(GstPad* pad,
+                                       GstPadProbeInfo* info,
+                                       gpointer user_data);
+  // A sink other than a sound server's may play to nothing and take the whole
+  // clip at once.  After a pause it then waits for audio that never comes, and
+  // the clip stays paused.  Until the sink has kept time for a while, check
+  // that it is not far ahead; if it is, nobody hears it: go on without sound.
+  static gboolean OnAudioPaceCheck(gpointer user_data);
+  bool audio_keeps_time_{false};
+  int audio_ahead_count_{0};
+  // Replaces the sink by a silent one.  Another is looked for on each play and
+  // loop.
+  void GoSilent();
+  // The timer of OnAudioStallCheck or OnAudioPaceCheck, and the position it
+  // last saw.  context_'s thread, as is the sink's name.
   GSource* audio_stall_source_{};
   gint64 audio_stall_position_{-1};
   std::string audio_sink_name_;

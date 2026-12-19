@@ -58,6 +58,8 @@ Running& GetRunning() {
   return *running;
 }
 
+std::atomic<bool> g_local_plays_to_nothing{false};
+
 // autoaudiosink opens even when it finds no device: it then holds a fakesink,
 // which keeps no time and never looks for a device again.
 bool IsEmptyAutoSink(const std::string& name, GstElement* element) {
@@ -305,10 +307,17 @@ std::vector<std::string> Candidates(const char* first) {
   return names;
 }
 
+void NoteLocalPlaysToNothing(const bool nothing) {
+  g_local_plays_to_nothing = nothing;
+}
+
 std::string Pick(const std::vector<std::string>& names,
                  const char* device,
                  const gint64 timeout_us) {
   for (const std::string& name : names) {
+    if (g_local_plays_to_nothing && !IsSoundServer(name)) {
+      continue;
+    }
     const std::shared_ptr<Probe> probe = Start(name, device, timeout_us);
     if (!probe) {
       IHS_DEBUG("[VideoPlayer] audio sink {} unavailable", name);
