@@ -240,11 +240,12 @@ bool ServerHasNoOutput(const std::string& name) {
   return !output;
 }
 
-// Whether the server behind |name| had an output moments ago.  Asking lists
-// every stream, on the connection that all the sinks here share.  If one of
-// them is just being set up, the two can wait for each other, and WirePlumber
-// meanwhile lets no one else connect: of videos started together, a later one
-// played without sound.
+// Whether the server behind |name| had an output moments ago.  Asking also
+// binds WirePlumber's metadata, on the connection that all the sinks here
+// share.  If WirePlumber is just setting up the stream of one of them, the
+// PipeWire server makes each wait for the other, and no one else can connect:
+// of videos started together, a later one played without sound.
+// https://gitlab.freedesktop.org/pipewire/pipewire/-/work_items/5669
 bool HadOutput(const std::string& name) {
   constexpr std::chrono::seconds kRecent{5};
   Running& running = GetRunning();
