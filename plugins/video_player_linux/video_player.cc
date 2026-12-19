@@ -1553,7 +1553,11 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj,
 
       // Render NV12→RGBA into the render target
       glBindFramebuffer(GL_FRAMEBUFFER, obj->shader_->render_target());
-      obj->shader_->draw_core();
+      std::array<float, 9> matrix{};
+      std::array<float, 3> offset{};
+      dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&info), matrix,
+                              offset);
+      obj->shader_->draw_core(matrix.data(), offset.data());
 
       // When double-buffered, blit back→front to avoid tearing
       if (obj->shader_->double_buffer) {
