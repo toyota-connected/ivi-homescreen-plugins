@@ -44,7 +44,16 @@ GstElement* Make(const std::string& name, const char* device);
 // Whether playback with this sink should be paced by the system clock.  The
 // sound servers have good clocks.  Below them may be a device that plays
 // nothing: ALSA's null one takes samples as fast as they come, and a video
-// paced by its clock runs several times too fast.
+// paced by its clock runs several times too fast.  PipeWire's clock is good
+// from 1.6 on, see PipeWireClockJumps.
 bool NeedsSystemClock(const std::string& name);
+
+// Whether |name| plays to a sound server.
+bool IsSoundServer(const std::string& name);
+
+// Whether pipewiresink of |version| has a clock that can jump.  Before 1.6 its
+// first reading counts the time since the output last ran, and a clip started
+// after a pause races that far ahead, or stalls.
+bool PipeWireClockJumps(const char* version);
 
 }  // namespace video_player_linux::audio_sink

@@ -45,6 +45,7 @@ using video_player_linux::audio_sink::Candidates;
 using video_player_linux::audio_sink::Make;
 using video_player_linux::audio_sink::NeedsSystemClock;
 using video_player_linux::audio_sink::Pick;
+using video_player_linux::audio_sink::PipeWireClockJumps;
 
 std::filesystem::path g_dir;  // NOLINT
 
@@ -349,10 +350,19 @@ TEST(Pick, ManyAtOnceShareAProbe) {
 
 // ALSA's null device keeps no time.
 TEST(NeedsSystemClock, AllButTheSoundServers) {
-  EXPECT_FALSE(NeedsSystemClock("pipewiresink"));
   EXPECT_FALSE(NeedsSystemClock("pulsesink"));
   EXPECT_TRUE(NeedsSystemClock("alsasink"));
   EXPECT_TRUE(NeedsSystemClock("autoaudiosink"));
+}
+
+TEST(NeedsSystemClock, PipeWireBefore16) {
+  EXPECT_TRUE(PipeWireClockJumps("0.3.65"));
+  EXPECT_TRUE(PipeWireClockJumps("1.4.2"));
+  EXPECT_FALSE(PipeWireClockJumps("1.6.0"));
+  EXPECT_FALSE(PipeWireClockJumps("1.10.1"));
+  EXPECT_FALSE(PipeWireClockJumps("2.0.0"));
+  EXPECT_TRUE(PipeWireClockJumps("unknown"));
+  EXPECT_TRUE(PipeWireClockJumps(nullptr));
 }
 
 }  // namespace
