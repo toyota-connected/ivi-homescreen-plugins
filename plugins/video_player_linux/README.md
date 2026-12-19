@@ -96,19 +96,22 @@ to nothing (ALSA's null device). If that was not a sound server's sink, only
 sound servers are then tried, until an ALSA device is plugged in. The equalizer
 and the channel mix are kept for the next sink.
 
-With `pulsesink`, and `pipewiresink` from PipeWire 1.6 on, the sink's clock
-paces playback, with any other sink the system clock: ALSA may be set up to play
-to nothing, which takes samples as fast as they come, and the clock of an older
-`pipewiresink` can jump.
+With `pulsesink`, the sink's clock paces playback, with any other sink the system
+clock. ALSA may be set up to play to nothing, which takes samples as fast as they
+come, and the clock of `pipewiresink` can jump when playback starts after a
+pause.
+
+When the system clock paces playback, `pipewiresink` from PipeWire 1.4 on
+resamples the sound to keep up with it. Before 1.4 it cannot, and if the output's
+clock is slower than the system's, the sound falls behind over a long video.
 
 Environment variables:
 
 * `VIDEO_PLAYER_AUDIO_SINK` names a sink element to try first.
 * `VIDEO_PLAYER_AUDIO_DEVICE` sets the sink's `device` (an ALSA PCM name for
   `alsasink`).
-* `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` keeps the sink from providing the
-  pipeline clock: video is paced by the system clock and the sink slaves to
-  it.  `1` lets any sink provide it.
+* `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` paces playback by the system clock with
+  any sink, and the sink slaves to it.  `1` lets any sink provide the clock.
 * `VIDEO_PLAYER_AUDIO_CHANNELS` sets the output channel count, 1 to 8
   (default 2).  `audioconvert` mixes the stream up or down to it.
 * `VIDEO_PLAYER_AUDIO_REORDER_MODE` sets `audioconvert`'s
