@@ -332,6 +332,10 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     g_object_set(sink_, "can-activate-pull", TRUE, nullptr);
     handoff_handler_id_ = g_signal_connect(
         sink_, "handoff", reinterpret_cast<GCallback>(handoff_handler), this);
+    // A seek while paused: the new frame only prerolls.
+    preroll_handler_id_ =
+        g_signal_connect(sink_, "preroll-handoff",
+                         reinterpret_cast<GCallback>(handoff_handler), this);
 
     video_convert_ = gst_element_factory_make("videoconvert", nullptr);
     if (!video_convert_) {
@@ -494,7 +498,8 @@ void VideoPlayer::ReleaseOnPlatform() {
 
   if (sink_ && handoff_handler_id_) {
     g_signal_handler_disconnect(G_OBJECT(sink_), handoff_handler_id_);
-    handoff_handler_id_ = 0;
+    g_signal_handler_disconnect(G_OBJECT(sink_), preroll_handler_id_);
+    handoff_handler_id_ = preroll_handler_id_ = 0;
   }
   if (playbin_ && source_setup_id_) {
     g_signal_handler_disconnect(G_OBJECT(playbin_), source_setup_id_);

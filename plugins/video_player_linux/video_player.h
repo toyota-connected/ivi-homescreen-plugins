@@ -220,6 +220,7 @@ class VideoPlayer {
   int output_channels_{2};
 
   gulong handoff_handler_id_{};
+  gulong preroll_handler_id_{};
   gulong on_bus_msg_id_{};
   gulong source_setup_id_{};
 
