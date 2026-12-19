@@ -47,6 +47,15 @@ namespace video_player_linux {
 // EGL contexts can only be current on one thread at a time.
 static std::mutex g_texture_context_mutex;
 
+// Paces audio as a real sink would, or a clip would not play at its speed.
+static GstElement* MakeSilentSink() {
+  GstElement* sink = gst_element_factory_make("fakesink", "fake-audio");
+  if (sink) {
+    g_object_set(sink, "sync", TRUE, nullptr);
+  }
+  return sink;
+}
+
 // Reported when the pipeline fails to start and the bus has not said why.
 static constexpr char kLoadFailed[] = "Failed to load the media";
 
@@ -255,9 +264,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
   } else {
     ihs::log::warn(
         "[VideoPlayer] No working audio sink; playing without sound");
-    GstElement* fake = gst_element_factory_make("fakesink", "fake-audio");
-    if (fake) {
-      g_object_set(fake, "sync", TRUE, nullptr);
+    if (GstElement* fake = MakeSilentSink()) {
       g_object_set(playbin_, "audio-sink", fake, nullptr);
     }
   }
@@ -592,6 +599,7 @@ void VideoPlayer::ReleasePipeline() {
   // context held the bus, and nothing released playbin_ at all: every
   // disposed player kept its whole pipeline, its bus and the bus's GstPoll
   // socket pair.
+  StopAudioStallCheck();
   if (bus_source_) {
     g_source_destroy(bus_source_);
     g_source_unref(bus_source_);
@@ -1068,32 +1076,89 @@ gboolean VideoPlayer::OnAudioUpgrade(gpointer user_data) {
     return G_SOURCE_REMOVE;  // tried again on the next Play, loop or hotplug
   }
 
-  // playbin takes a new audio-sink in READY, which loses the position.
   IHS_DEBUG("[VideoPlayer] Audio upgrade: swapping to real audio sink");
+  self->audio_upgraded_ = true;
+  self->StopAudioMonitor();
+  self->SwapAudioSink(audio_bin);
+  IHS_DEBUG("[VideoPlayer] Audio upgrade: done");
+  return G_SOURCE_REMOVE;
+}
+
+void VideoPlayer::SwapAudioSink(GstElement* sink) {
+  // playbin takes a new audio-sink in READY, which loses the position.
   gint64 position = 0;
-  gst_element_query_position(self->playbin_, GST_FORMAT_TIME, &position);
+  gst_element_query_position(playbin_, GST_FORMAT_TIME, &position);
 
   // READY round-trip resets segment rate; invalidate cache so the next
   // PLAYING transition re-applies pending_rate_.
-  self->rate_.store(-2.0);
-  gst_element_set_state(self->playbin_, GST_STATE_READY);
-  gst_element_get_state(self->playbin_, nullptr, nullptr, 2 * GST_SECOND);
+  rate_.store(-2.0);
+  gst_element_set_state(playbin_, GST_STATE_READY);
+  gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
 
-  g_object_set(self->playbin_, "audio-sink", audio_bin, nullptr);
-  self->audio_upgraded_ = true;
-  self->StopAudioMonitor();
+  g_object_set(playbin_, "audio-sink", sink, nullptr);
 
-  if (!self->is_live_ && position > 0) {
-    gst_element_set_state(self->playbin_, GST_STATE_PAUSED);
-    gst_element_get_state(self->playbin_, nullptr, nullptr, 2 * GST_SECOND);
+  if (!is_live_ && position > 0) {
+    gst_element_set_state(playbin_, GST_STATE_PAUSED);
+    gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
     gst_element_seek_simple(
-        self->playbin_, GST_FORMAT_TIME,
+        playbin_, GST_FORMAT_TIME,
         static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
         position);
   }
-  gst_element_set_state(self->playbin_,
-                        static_cast<GstState>(self->target_state_.load()));
-  IHS_DEBUG("[VideoPlayer] Audio upgrade: done");
+  gst_element_set_state(playbin_, target_state_.load());
+}
+
+void VideoPlayer::StartAudioStallCheck() {
+  if (audio_stall_source_ || !audio_upgraded_ ||
+      !audio_sink::IsSoundServer(audio_sink_name_)) {
+    return;  // only a sound server's sink waits for its output
+  }
+  audio_stall_position_ = -1;
+  audio_stall_source_ = g_timeout_source_new_seconds(1);
+  g_source_set_callback(audio_stall_source_, OnAudioStallCheck, this, nullptr);
+  g_source_attach(audio_stall_source_, context_);
+}
+
+void VideoPlayer::StopAudioStallCheck() {
+  if (audio_stall_source_) {
+    g_source_destroy(audio_stall_source_);
+    g_source_unref(audio_stall_source_);
+    audio_stall_source_ = nullptr;
+  }
+}
+
+gboolean VideoPlayer::OnAudioStallCheck(gpointer user_data) {
+  auto* self = static_cast<VideoPlayer*>(user_data);
+  gint64 position = -1;
+  GstState state = GST_STATE_NULL;
+  gst_element_get_state(self->playbin_, &state, nullptr, 0);
+  if (!self->m_valid || !self->audio_upgraded_ || state != GST_STATE_PLAYING ||
+      self->target_state_ != GST_STATE_PLAYING ||
+      !gst_element_query_position(self->playbin_, GST_FORMAT_TIME, &position)) {
+    self->StopAudioStallCheck();  // started again on PLAYING
+    return G_SOURCE_REMOVE;
+  }
+  const bool moved = position != self->audio_stall_position_;
+  self->audio_stall_position_ = position;
+  // A stall may also be the network; only a server with no output counts.
+  if (moved || !audio_sink::Pick({self->audio_sink_name_}, nullptr).empty()) {
+    return G_SOURCE_CONTINUE;
+  }
+  GstElement* silent = MakeSilentSink();
+  if (!silent) {
+    return G_SOURCE_CONTINUE;
+  }
+  ihs::log::warn("[VideoPlayer] Audio output gone; playing without sound");
+  {
+    std::lock_guard audio_lock(self->audio_mutex_);
+    // They go with the bin.
+    self->audio_bin_ = self->audio_convert_ = self->audio_resample_ = nullptr;
+    self->audio_scaletempo_ = self->audio_capsfilter_ = nullptr;
+    self->equalizer_ = nullptr;
+  }
+  self->StopAudioStallCheck();
+  self->audio_upgraded_ = false;  // looked for again on each play and loop
+  self->SwapAudioSink(silent);
   return G_SOURCE_REMOVE;
 }
 
@@ -1148,6 +1213,7 @@ void VideoPlayer::OnMediaStateChange(const GstState state) {
         StartAudioMonitor();
         ScheduleAudioUpgrade();
       }
+      StartAudioStallCheck();
     } else if (state == GST_STATE_PAUSED) {
       if (!is_initialized_) {
         OnPrerolled();
@@ -1978,6 +2044,7 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
     return nullptr;
   }
   ihs::log::info("[VideoPlayer] Selected audio sink: {}", picked);
+  audio_sink_name_ = picked;
   // Not held while Pick waits: the platform thread takes it too.
   std::lock_guard audio_lock(audio_mutex_);
   const char* provide_clock = std::getenv("VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK");

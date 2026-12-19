@@ -90,6 +90,9 @@ one second, so a sound server that does not respond is passed over, as is one
 with no output device. If none opens, the video plays without sound, and the
 player looks again on each play and loop, and when an ALSA device is plugged in.
 
+If a sound server's output goes away during playback, the video goes on without
+sound after about two seconds.
+
 With `pulsesink`, and `pipewiresink` from PipeWire 1.6 on, the sink's clock
 paces playback, with any other sink the system clock: ALSA may be set up to play
 to nothing, which takes samples as fast as they come, and the clock of an older

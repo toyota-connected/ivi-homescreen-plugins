@@ -271,6 +271,11 @@ class VideoPlayer {
   // Tracked so it can be cancelled in StopAudioMonitor / Dispose to
   // prevent the callback from firing after `this` has been destroyed.
   guint audio_upgrade_idle_id_{};
+  // OnAudioStallCheck's timer, and the position it last saw.  context_'s
+  // thread, as is the sink's name.
+  GSource* audio_stall_source_{};
+  gint64 audio_stall_position_{-1};
+  std::string audio_sink_name_;
   void StartAudioMonitor();
   // Looks for an audio sink again, on context_'s thread.
   void ScheduleAudioUpgrade();
@@ -283,6 +288,14 @@ class VideoPlayer {
   void OnPlaybackEnded();
   static gboolean OnAudioRecovery(gpointer user_data);
   static gboolean OnAudioUpgrade(gpointer user_data);
+  // Installs |sink| as the audio sink and goes on from the same position.
+  void SwapAudioSink(GstElement* sink);
+  // A sound server's sink waits for good, and says nothing, when its output
+  // goes away.  Once a second while playing on one: if the position stands
+  // still and the server has no output, go on without sound.
+  void StartAudioStallCheck();
+  void StopAudioStallCheck();
+  static gboolean OnAudioStallCheck(gpointer user_data);
   static void OnMediaInitialized();
   void OnMediaStateChange(GstState state);
   void OnMediaError(GstMessage* msg);
