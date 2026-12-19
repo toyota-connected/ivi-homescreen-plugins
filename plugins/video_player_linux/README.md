@@ -101,9 +101,9 @@ clock. ALSA may be set up to play to nothing, which takes samples as fast as the
 come, and the clock of `pipewiresink` can jump when playback starts after a
 pause.
 
-When the system clock paces playback, `pipewiresink` from PipeWire 1.4 on
-resamples the sound to keep up with it. Before 1.4 it cannot, and if the output's
-clock is slower than the system's, the sound falls behind over a long video.
+`pipewiresink` does not correct for the difference between the system clock and
+the output's. If the output's clock is slower, the sound falls behind over a long
+video. Its `slave-method=resample` would correct it, but makes the pitch waver.
 
 Environment variables:
 

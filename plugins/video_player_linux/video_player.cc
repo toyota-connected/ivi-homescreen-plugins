@@ -2249,14 +2249,8 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
     GstClock* clock = gst_system_clock_obtain();
     gst_pipeline_use_clock(GST_PIPELINE(playbin_), clock);
     gst_object_unref(clock);
-    // pipewiresink does not follow another clock by default: with an output
-    // slower than the system clock, the sound falls further and further
-    // behind.  Before PipeWire 1.4 it has no such setting.
-    if (picked == "pipewiresink" &&
-        g_object_class_find_property(G_OBJECT_GET_CLASS(real_sink),
-                                     "slave-method")) {
-      gst_util_set_object_arg(G_OBJECT(real_sink), "slave-method", "resample");
-    }
+    // Not with pipewiresink's slave-method=resample: it overshoots, and the
+    // pitch wavers.
   }
 
   audio_convert_ = gst_element_factory_make("audioconvert", "audio-convert");
