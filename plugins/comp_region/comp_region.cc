@@ -142,7 +142,7 @@ bool ParseRequest(const EncodableMap& args,
       }
       const auto* type = std::get_if<std::string>(&entry);
       if (type == nullptr || !IsMaskType(*type)) {
-        *error = "'clear' entries must be \"input\" or \"opaque\"";
+        *error = R"('clear' entries must be "input" or "opaque")";
         return false;
       }
       out->clear.push_back(*type);
@@ -170,11 +170,11 @@ bool ParseRequest(const EncodableMap& args,
 
     const auto type_it =
         group->find(EncodableValue(CompositorRegionPlugin::kArgGroupType));
-    const std::string* type =
-        type_it == group->end() ? nullptr
-                                : std::get_if<std::string>(&type_it->second);
+    const std::string* type = type_it == group->end()
+                                  ? nullptr
+                                  : std::get_if<std::string>(&type_it->second);
     if (type == nullptr || !IsMaskType(*type)) {
-      *error = "'type' must be \"input\" or \"opaque\"";
+      *error = R"('type' must be "input" or "opaque")";
       return false;
     }
 
@@ -209,8 +209,8 @@ bool ParseRequest(const EncodableMap& args,
 // and shells that predate WaylandWindow::BasePixelRatio() expose nothing
 // equivalent, so those fall back to 1.0 (callers send surface coordinates).
 template <typename Window>
-auto BaseRatio(const Window& window, int)
-    -> decltype(static_cast<double>(window.BasePixelRatio())) {
+auto BaseRatio(const Window& window,
+               int) -> decltype(static_cast<double>(window.BasePixelRatio())) {
   return window.BasePixelRatio();
 }
 template <typename Window>
@@ -241,7 +241,7 @@ class CompositorRegionPluginImpl final : public flutter::Plugin {
   // The view comes from the view controller, which every shell version sets
   // when the view is constructed. engine_state->engine is only set
   // unconditionally by newer shells.
-  FlutterView* GetView() const {
+  [[nodiscard]] FlutterView* GetView() const {
     if (engine_state_ == nullptr || engine_state_->view_controller == nullptr) {
       return nullptr;
     }
