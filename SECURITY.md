@@ -29,4 +29,4 @@ libraries the plugins call belong to their own projects; report problems there.
 
 ## Supported versions
 
-Fixes land on `v2.0`.  Older branches don't get security updates.
+Fixes land on `v3.0`.  Older branches don't get security updates.
