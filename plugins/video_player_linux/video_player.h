@@ -342,6 +342,13 @@ class VideoPlayer {
                                       GstPadProbeInfo* info,
                                       gpointer user_data);
 
+  // Marks YUV of unknown range as limited, which is how video is coded unless
+  // it says otherwise.  Some decoders (VA-API, for one) drop the range, and
+  // videoconvert takes an unknown one as full.
+  static GstPadProbeReturn OnConvertCaps(GstPad* pad,
+                                         GstPadProbeInfo* info,
+                                         gpointer user_data);
+
   // Lists the frame format first in the bin's answer to a caps query, so a
   // decoder that can produce it picks it over a format only v4l2convert takes.
   static GstPadProbeReturn OnSinkCapsQuery(GstPad* pad,

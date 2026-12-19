@@ -391,6 +391,12 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       }
     }
 
+    if (vk_ring_) {
+      GstPad* convert_sink = gst_element_get_static_pad(video_convert_, "sink");
+      gst_pad_add_probe(convert_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                        OnConvertCaps, nullptr, nullptr);
+      gst_object_unref(convert_sink);
+    }
     if (!gst_element_link_filtered(video_convert_, video_scale_, caps)) {
       ihs::log::error(
           "[VideoPlayer] Failed to link videoconvert with videoscale");
@@ -1277,6 +1283,36 @@ GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
   GstCaps* ordered = gst_caps_merge(preferred, gst_caps_copy(result));
   gst_query_set_caps_result(query, ordered);
   gst_caps_unref(ordered);
+  return GST_PAD_PROBE_OK;
+}
+
+GstPadProbeReturn VideoPlayer::OnConvertCaps(GstPad* /* pad */,
+                                             GstPadProbeInfo* info,
+                                             gpointer /* user_data */) {
+  GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
+  if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) {
+    return GST_PAD_PROBE_OK;
+  }
+  GstCaps* caps = nullptr;
+  gst_event_parse_caps(event, &caps);
+  GstVideoInfo video;
+  if (!gst_video_info_from_caps(&video, caps) ||
+      !GST_VIDEO_INFO_IS_YUV(&video) ||
+      GST_VIDEO_INFO_COLORIMETRY(&video).range !=
+          GST_VIDEO_COLOR_RANGE_UNKNOWN) {
+    return GST_PAD_PROBE_OK;
+  }
+  GstVideoColorimetry color = GST_VIDEO_INFO_COLORIMETRY(&video);
+  color.range = GST_VIDEO_COLOR_RANGE_16_235;
+  gchar* text = gst_video_colorimetry_to_string(&color);
+  caps = gst_caps_copy(caps);
+  gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, text, nullptr);
+  g_free(text);
+  GstEvent* replacement = gst_event_new_caps(caps);
+  gst_caps_unref(caps);
+  gst_event_set_seqnum(replacement, gst_event_get_seqnum(event));
+  gst_event_unref(event);
+  GST_PAD_PROBE_INFO_DATA(info) = replacement;
   return GST_PAD_PROBE_OK;
 }
 
