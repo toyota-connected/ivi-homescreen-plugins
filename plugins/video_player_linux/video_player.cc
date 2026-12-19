@@ -1058,6 +1058,7 @@ gboolean VideoPlayer::OnUdevEvent(GIOChannel* /*channel*/,
   if (action && sysname && strcmp(action, "add") == 0 &&
       strncmp(sysname, "pcmC", 4) == 0) {
     IHS_DEBUG("[VideoPlayer] Audio device hotplugged: {}", sysname);
+    audio_sink::NoteLocalPlaysToNothing(false);
     // On an idle callback, to avoid reentrancy.
     self->ScheduleAudioUpgrade();
   }
@@ -1120,13 +1121,21 @@ void VideoPlayer::SwapAudioSink(GstElement* sink) {
 }
 
 void VideoPlayer::StartAudioStallCheck() {
-  if (audio_stall_source_ || !audio_upgraded_ ||
-      !audio_sink::IsSoundServer(audio_sink_name_)) {
-    return;  // only a sound server's sink waits for its output
+  if (audio_stall_source_ || !audio_upgraded_) {
+    return;
   }
-  audio_stall_position_ = -1;
-  audio_stall_source_ = g_timeout_source_new_seconds(1);
-  g_source_set_callback(audio_stall_source_, OnAudioStallCheck, this, nullptr);
+  if (audio_sink::IsSoundServer(audio_sink_name_)) {
+    audio_stall_position_ = -1;
+    audio_stall_source_ = g_timeout_source_new_seconds(1);
+    g_source_set_callback(audio_stall_source_, OnAudioStallCheck, this,
+                          nullptr);
+  } else if (!audio_keeps_time_) {
+    audio_ahead_count_ = 0;
+    audio_stall_source_ = g_timeout_source_new(250);
+    g_source_set_callback(audio_stall_source_, OnAudioPaceCheck, this, nullptr);
+  } else {
+    return;
+  }
   g_source_attach(audio_stall_source_, context_);
 }
 
@@ -1155,22 +1164,93 @@ gboolean VideoPlayer::OnAudioStallCheck(gpointer user_data) {
   if (moved || !audio_sink::Pick({self->audio_sink_name_}, nullptr).empty()) {
     return G_SOURCE_CONTINUE;
   }
+  ihs::log::warn("[VideoPlayer] Audio output gone; playing without sound");
+  self->GoSilent();
+  return G_SOURCE_REMOVE;
+}
+
+gboolean VideoPlayer::OnAudioPaceCheck(gpointer user_data) {
+  // More than a device buffers.
+  constexpr gint64 kFarAhead = GST_SECOND;
+  constexpr gint64 kLongEnough = 3 * GST_SECOND;
+  auto* self = static_cast<VideoPlayer*>(user_data);
+  GstClock* clock = gst_element_get_clock(self->playbin_);
+  if (!self->m_valid || !self->audio_upgraded_ || !clock) {
+    gst_clear_object(&clock);
+    self->StopAudioStallCheck();  // started again on PLAYING
+    return G_SOURCE_REMOVE;
+  }
+  GstState state = GST_STATE_NULL;
+  gst_element_get_state(self->playbin_, &state, nullptr, 0);
+  const auto now = static_cast<gint64>(
+      state == GST_STATE_PLAYING ? gst_clock_get_time(clock) -
+                                       gst_element_get_base_time(self->playbin_)
+                                 : gst_element_get_start_time(self->playbin_));
+  gst_object_unref(clock);
+  if (self->audio_end_ > now + kFarAhead) {
+    // Twice, as a loop or seek sets the two back at different moments.
+    if (++self->audio_ahead_count_ < 2) {
+      return G_SOURCE_CONTINUE;
+    }
+    ihs::log::warn("[VideoPlayer] {} plays to nothing; playing without sound",
+                   self->audio_sink_name_);
+    audio_sink::NoteLocalPlaysToNothing(true);
+    self->GoSilent();
+    return G_SOURCE_REMOVE;
+  }
+  self->audio_ahead_count_ = 0;
+  if (now > kLongEnough && state == GST_STATE_PLAYING) {
+    self->audio_keeps_time_ = true;
+    self->StopAudioStallCheck();
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void VideoPlayer::GoSilent() {
+  StopAudioStallCheck();
   GstElement* silent = MakeSilentSink();
   if (!silent) {
-    return G_SOURCE_CONTINUE;
+    return;
   }
-  ihs::log::warn("[VideoPlayer] Audio output gone; playing without sound");
   {
-    std::lock_guard audio_lock(self->audio_mutex_);
+    std::lock_guard audio_lock(audio_mutex_);
     // They go with the bin.
-    self->audio_bin_ = self->audio_convert_ = self->audio_resample_ = nullptr;
-    self->audio_scaletempo_ = self->audio_capsfilter_ = nullptr;
-    self->equalizer_ = nullptr;
+    audio_bin_ = audio_convert_ = audio_resample_ = nullptr;
+    audio_scaletempo_ = audio_capsfilter_ = nullptr;
+    equalizer_ = nullptr;
   }
-  self->StopAudioStallCheck();
-  self->audio_upgraded_ = false;  // looked for again on each play and loop
-  self->SwapAudioSink(silent);
-  return G_SOURCE_REMOVE;
+  audio_upgraded_ = false;
+  SwapAudioSink(silent);
+}
+
+GstPadProbeReturn VideoPlayer::OnSinkAudio(GstPad* pad,
+                                           GstPadProbeInfo* info,
+                                           gpointer user_data) {
+  auto* self = static_cast<VideoPlayer*>(user_data);
+  if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
+    const GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstEvent* event = gst_pad_get_sticky_event(pad, GST_EVENT_SEGMENT, 0);
+    if (!event) {
+      return GST_PAD_PROBE_OK;
+    }
+    if (GST_BUFFER_PTS_IS_VALID(buffer)) {
+      const GstSegment* segment = nullptr;
+      gst_event_parse_segment(event, &segment);
+      const guint64 end = gst_segment_to_running_time(segment, GST_FORMAT_TIME,
+                                                      GST_BUFFER_PTS(buffer));
+      if (GST_CLOCK_TIME_IS_VALID(end)) {
+        self->audio_end_ = static_cast<gint64>(end);
+      }
+    }
+    gst_event_unref(event);
+    return GST_PAD_PROBE_OK;
+  }
+  const GstEventType type = GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info));
+  if (type == GST_EVENT_FLUSH_STOP || type == GST_EVENT_STREAM_START) {
+    self->audio_end_ = 0;  // running time starts over
+  }
+  return GST_PAD_PROBE_OK;
 }
 
 void VideoPlayer::OnPlaybackEnded() {
@@ -2056,6 +2136,8 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
   }
   ihs::log::info("[VideoPlayer] Selected audio sink: {}", picked);
   audio_sink_name_ = picked;
+  audio_keeps_time_ = false;
+  audio_end_ = 0;
   // Not held while Pick waits: the platform thread takes it too.
   std::lock_guard audio_lock(audio_mutex_);
   const char* provide_clock = std::getenv("VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK");
@@ -2148,6 +2230,16 @@ GstElement* VideoPlayer::BuildAudioSinkBin() {
     gst_bin_add(GST_BIN(bin), audio_scaletempo_);
   gst_bin_add(GST_BIN(bin), audio_capsfilter_);
   gst_bin_add(GST_BIN(bin), real_sink);
+  if (!audio_sink::IsSoundServer(picked)) {
+    GstPad* sink_pad = gst_element_get_static_pad(real_sink, "sink");
+    gst_pad_add_probe(
+        sink_pad,
+        static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER |
+                                     GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+                                     GST_PAD_PROBE_TYPE_EVENT_FLUSH),
+        OnSinkAudio, this, nullptr);
+    gst_object_unref(sink_pad);
+  }
 
   // Chain: convert → resample → [scaletempo] → capsfilter → real sink
   bool linked;
