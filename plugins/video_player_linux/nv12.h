@@ -107,6 +107,8 @@ struct Gles3 {
   }
 };
 
+// The YUV to RGB conversion comes in as uniforms, chosen from the stream's
+// colorimetry (dmabuf_import::YuvToRgb).
 // GLSL ES 3.00 (the GLES 3 path).
 static const GLchar* kVertexSource = R"glsl(#version 300 es
   precision highp float;
@@ -127,17 +129,14 @@ static const GLchar* kFragmentSource = R"glsl(#version 300 es
   in vec2 Texcoord;
   uniform sampler2D textureY;
   uniform sampler2D textureUV;
+  uniform mat3 yuvToRgb;
+  uniform vec3 yuvOffset;
   layout(location = 0) out vec4 fragColor;
   void main() {
-    float r, g, b, y, u, v;
     vec2 coord = vec2(Texcoord.x, 1.0 - Texcoord.y);
-    y = texture(textureY, coord).r - 0.0625;
-    u = texture(textureUV, coord).r - 0.5;
-    v = texture(textureUV, coord).g - 0.5;
-    r = clamp(y + 1.370705 * v, 0.0, 1.0);
-    g = clamp(y - 0.337633 * u - 0.698001 * v, 0.0, 1.0);
-    b = clamp(y + 1.732446 * u, 0.0, 1.0);
-    fragColor = vec4(r, g, b, 1.0);
+    vec3 yuv = vec3(texture(textureY, coord).r,
+                    texture(textureUV, coord).rg) - yuvOffset;
+    fragColor = vec4(clamp(yuvToRgb * yuv, 0.0, 1.0), 1.0);
   }
 )glsl";
 
@@ -164,16 +163,13 @@ static const GLchar* kFragmentSource100 = R"glsl(#version 100
   varying vec2 Texcoord;
   uniform sampler2D textureY;
   uniform sampler2D textureUV;
+  uniform mat3 yuvToRgb;
+  uniform vec3 yuvOffset;
   void main() {
-    float r, g, b, y, u, v;
     vec2 coord = vec2(Texcoord.x, 1.0 - Texcoord.y);
-    y = texture2D(textureY, coord).r - 0.0625;
-    u = texture2D(textureUV, coord).r - 0.5;
-    v = texture2D(textureUV, coord).a - 0.5;
-    r = clamp(y + 1.370705 * v, 0.0, 1.0);
-    g = clamp(y - 0.337633 * u - 0.698001 * v, 0.0, 1.0);
-    b = clamp(y + 1.732446 * u, 0.0, 1.0);
-    gl_FragColor = vec4(r, g, b, 1.0);
+    vec3 yuv = vec3(texture2D(textureY, coord).r,
+                    texture2D(textureUV, coord).ra) - yuvOffset;
+    gl_FragColor = vec4(clamp(yuvToRgb * yuv, 0.0, 1.0), 1.0);
   }
 )glsl";
 
@@ -286,6 +282,8 @@ class Shader {
 
     texY = glGetUniformLocation(program, "textureY");
     texUV = glGetUniformLocation(program, "textureUV");
+    matrix_ = glGetUniformLocation(program, "yuvToRgb");
+    offset_ = glGetUniformLocation(program, "yuvOffset");
     glUseProgram(program);
 
     glGenTextures(2, &innerTexture[0]);
@@ -554,7 +552,18 @@ class Shader {
     return shaderProgram;
   }
 
-  void draw_core() const { draw_with(program); }
+  // Draws the uploaded planes, converting with |matrix| (column-major) and
+  // |offset|.
+  void draw_core(const GLfloat* matrix, const GLfloat* offset) const {
+    glUseProgram(program);
+    // Here, not where the planes are uploaded: the program in use there may be
+    // another player's.
+    glUniform1i(texY, 0);
+    glUniform1i(texUV, 1);
+    glUniformMatrix3fv(matrix_, 1, GL_FALSE, matrix);
+    glUniform3fv(offset_, 1, offset);
+    draw_with(program);
+  }
 
   // Draws the full-screen quad with |prog|, which reads position from slot 0
   // and texcoord from slot 1.
@@ -756,7 +765,6 @@ class Shader {
     }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    glUniform1i(texY, 0);
     glPixelStorei(gles3::kUnpackRowLength, y_s);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, gles3::kRed,
                     GL_UNSIGNED_BYTE, nullptr);
@@ -774,7 +782,6 @@ class Shader {
     }
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glUniform1i(texUV, 1);
     glPixelStorei(gles3::kUnpackRowLength, uv_s / 2);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, gles3::kRg,
                     GL_UNSIGNED_BYTE, nullptr);
@@ -793,14 +800,12 @@ class Shader {
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    glUniform1i(texY, 0);
     glPixelStorei(gles3::kUnpackRowLength, y_s);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, gles3::kRed,
                     GL_UNSIGNED_BYTE, y_buf);
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glUniform1i(texUV, 1);
     glPixelStorei(gles3::kUnpackRowLength, uv_s / 2);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, gles3::kRg,
                     GL_UNSIGNED_BYTE, uv_buf);
@@ -819,14 +824,12 @@ class Shader {
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    glUniform1i(texY, 0);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_LUMINANCE,
                     GL_UNSIGNED_BYTE,
                     packed_rows(y_buf, y_s, width, height, repack_y_));
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    glUniform1i(texUV, 1);
     glTexSubImage2D(
         GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, GL_LUMINANCE_ALPHA,
         GL_UNSIGNED_BYTE,
@@ -878,6 +881,8 @@ class Shader {
 
   GLint texY{};
   GLint texUV{};
+  GLint matrix_{-1};
+  GLint offset_{-1};
   GLuint innerTexture[2]{};
 
   GLuint vertex_shader_{};

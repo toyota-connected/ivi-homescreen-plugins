@@ -399,6 +399,17 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       }
     }
 
+    if (vk_ring_) {
+      GstPad* convert_sink = gst_element_get_static_pad(video_convert_, "sink");
+      gst_pad_add_probe(convert_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                        OnConvertCaps, nullptr, nullptr);
+      gst_object_unref(convert_sink);
+    } else {
+      GstPad* frame_pad = gst_element_get_static_pad(sink_, "sink");
+      gst_pad_add_probe(frame_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                        OnFrameCaps, this, nullptr);
+      gst_object_unref(frame_pad);
+    }
     if (!gst_element_link_filtered(video_convert_, video_scale_, caps)) {
       ihs::log::error(
           "[VideoPlayer] Failed to link videoconvert with videoscale");
@@ -1340,6 +1351,54 @@ GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
   return GST_PAD_PROBE_OK;
 }
 
+GstPadProbeReturn VideoPlayer::OnConvertCaps(GstPad* /* pad */,
+                                             GstPadProbeInfo* info,
+                                             gpointer /* user_data */) {
+  GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
+  if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) {
+    return GST_PAD_PROBE_OK;
+  }
+  GstCaps* caps = nullptr;
+  gst_event_parse_caps(event, &caps);
+  GstVideoInfo video;
+  if (!gst_video_info_from_caps(&video, caps) ||
+      !GST_VIDEO_INFO_IS_YUV(&video) ||
+      GST_VIDEO_INFO_COLORIMETRY(&video).range !=
+          GST_VIDEO_COLOR_RANGE_UNKNOWN) {
+    return GST_PAD_PROBE_OK;
+  }
+  GstVideoColorimetry color = GST_VIDEO_INFO_COLORIMETRY(&video);
+  color.range = GST_VIDEO_COLOR_RANGE_16_235;
+  gchar* text = gst_video_colorimetry_to_string(&color);
+  caps = gst_caps_copy(caps);
+  gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, text, nullptr);
+  g_free(text);
+  GstEvent* replacement = gst_event_new_caps(caps);
+  gst_caps_unref(caps);
+  gst_event_set_seqnum(replacement, gst_event_get_seqnum(event));
+  gst_event_unref(event);
+  GST_PAD_PROBE_INFO_DATA(info) = replacement;
+  return GST_PAD_PROBE_OK;
+}
+
+GstPadProbeReturn VideoPlayer::OnFrameCaps(GstPad* /* pad */,
+                                           GstPadProbeInfo* info,
+                                           gpointer user_data) {
+  GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
+  if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) {
+    return GST_PAD_PROBE_OK;
+  }
+  GstCaps* caps = nullptr;
+  gst_event_parse_caps(event, &caps);
+  GstVideoInfo video;
+  if (gst_video_info_from_caps(&video, caps)) {
+    auto* obj = static_cast<VideoPlayer*>(user_data);
+    std::lock_guard lock(obj->gst_mutex_);
+    obj->frame_color_ = GST_VIDEO_INFO_COLORIMETRY(&video);
+  }
+  return GST_PAD_PROBE_OK;
+}
+
 GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
                                           GstPadProbeInfo* info,
                                           gpointer user_data) {
@@ -1478,12 +1537,11 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
   // it straight to the sink.
   GstVideoInfo info = obj->info_;
   if (obj->sink_i420_.load(std::memory_order_acquire)) {
-    const GstVideoColorimetry color = GST_VIDEO_INFO_COLORIMETRY(&info);
     gst_video_info_set_format(&info, GST_VIDEO_FORMAT_I420,
                               GST_VIDEO_INFO_WIDTH(&obj->info_),
                               GST_VIDEO_INFO_HEIGHT(&obj->info_));
-    GST_VIDEO_INFO_COLORIMETRY(&info) = color;
   }
+  GST_VIDEO_INFO_COLORIMETRY(&info) = obj->frame_color_;
   const bool i420 = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_I420;
   // Zero copy where the context allows it: sample the decoder's dma-buf in
   // place.  A frame that cannot be imported takes the upload path below.
@@ -1596,7 +1654,11 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
 
       // Render NV12→RGBA into the render target
       glBindFramebuffer(GL_FRAMEBUFFER, obj->shader_->render_target());
-      obj->shader_->draw_core();
+      std::array<float, 9> matrix{};
+      std::array<float, 3> offset{};
+      dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&info), matrix,
+                              offset);
+      obj->shader_->draw_core(matrix.data(), offset.data());
 
       // When double-buffered, blit back→front to avoid tearing
       if (obj->shader_->double_buffer) {
@@ -1893,17 +1955,11 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
   // the GL shader.
   const GstVideoFormat target =
       user_data->vk_ring_ ? GST_VIDEO_FORMAT_RGBA : GST_VIDEO_FORMAT_NV12;
-  // set_format resets colorimetry to a default for the size; the stream's
-  // is what the dma-buf import converts with.
-  const GstVideoColorimetry color =
-      GST_VIDEO_INFO_COLORIMETRY(&user_data->info_);
   if (!gst_video_info_set_format(&user_data->info_, target,
                                  static_cast<guint>(user_data->width_),
                                  static_cast<guint>(user_data->height_))) {
     ihs::log::error("[VideoPlayer] Failed to set the video info to target {}",
                     user_data->FrameFormat());
-  } else if (!user_data->vk_ring_) {
-    GST_VIDEO_INFO_COLORIMETRY(&user_data->info_) = color;
   }
 }
 

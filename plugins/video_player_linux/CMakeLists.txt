@@ -179,3 +179,7 @@ if (BUILD_PLUGIN_VIDEO_PLAYER_LINUX_PIGEON_REGEN)
                 VERBATIM)
     endif()
 endif()
+
+if (BUILD_UNIT_TESTS)
+    add_subdirectory(test/color)
+endif ()

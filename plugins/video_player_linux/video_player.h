@@ -174,6 +174,10 @@ class VideoPlayer {
   // Set when OnSinkCaps routes I420 straight to the sink (GL path): frames
   // then arrive as I420, not the NV12 info_ describes.
   std::atomic<bool> sink_i420_{false};
+  // The colorimetry of the frames as they reach the sink (GL path).  Not the
+  // stream's: videoconvert picks its own for RGB or gray video, and a stream
+  // may change it on the way.  Under gst_mutex_.
+  GstVideoColorimetry frame_color_{};
   // The upload path's interleaved UV plane for an I420 frame.
   std::vector<uint8_t> uv_scratch_;
   // Set after dmabuf_caps_ is filled (GL setup, platform thread); read by the
@@ -358,6 +362,19 @@ class VideoPlayer {
   static GstPadProbeReturn OnSinkCaps(GstPad* pad,
                                       GstPadProbeInfo* info,
                                       gpointer user_data);
+
+  // Keeps frame_color_ up to date (GL path).
+  static GstPadProbeReturn OnFrameCaps(GstPad* pad,
+                                       GstPadProbeInfo* info,
+                                       gpointer user_data);
+
+  // Marks YUV of unknown range as limited, which is how video is coded unless
+  // it says otherwise.  The range can be lost before the frames get here
+  // (h264parse does not pass it on), and videoconvert takes an unknown one as
+  // full.
+  static GstPadProbeReturn OnConvertCaps(GstPad* pad,
+                                         GstPadProbeInfo* info,
+                                         gpointer user_data);
 
   // Lists the frame format first in the bin's answer to a caps query, so a
   // decoder that can produce it picks it over a format only v4l2convert takes.
