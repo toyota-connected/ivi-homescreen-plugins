@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.0.4
+
+Two fixes for `video_player_linux`. Update if an app plays more than one video
+at a time.
+
+- a second video plays when the hardware color converter (`v4l2convert`) is
+  already in use. It did not play at all (#327)
+- with PipeWire, videos started together all keep their sound. A later one could
+  play without it, and starting took about three seconds longer (#328)
+
 ## v3.0.3
 
 One fix for `video_player_linux`. Update if you use v3.0.2 with PipeWire.
