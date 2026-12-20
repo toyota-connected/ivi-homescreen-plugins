@@ -62,6 +62,15 @@ about 26 ms for a 1080p frame read in place.  With drm-kms-vulkan it plays
 Weston, which draws with the same GPU, at about 0.9 of it.  Copying the frame
 first is slower: about 0.7 of full speed on either.
 
+The best workgroup size for the shader differs from GPU to GPU, so the player
+picks it from a table of measured GPUs (`group_size.h`) and logs it
+(`converted on the GPU in groups of ...`).  Others get 8x8.  On a Raspberry
+Pi 4 (V3D 4.2) 16x16 takes 23 ms a 1080p frame against 36 ms for 8x8, which
+lifts a software-decoded 1080p30 file from 0.8 to full speed.  On the i.MX 8M
+Plus 8x8 is best.  `VIDEO_PLAYER_VK_GROUP=16x16` (or any WxH) overrides the
+table, for trying sizes on a new GPU or driver; a size the device does not
+allow is ignored.
+
 ## GL upload
 
 On the EGL backends the NV12 planes reach the GPU one of three ways, chosen

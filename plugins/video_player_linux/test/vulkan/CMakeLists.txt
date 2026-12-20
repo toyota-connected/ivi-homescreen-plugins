@@ -17,6 +17,7 @@
 
 add_executable(video_player_linux_vulkan_test
         vk_frame_ring_test.cc
+        group_size_test.cc
         ../../dmabuf_import.cc
         ../../vk_frame_ring.cc
 )

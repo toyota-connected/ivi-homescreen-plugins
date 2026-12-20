@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -29,6 +30,7 @@
 #include <gst/allocators/gstdmabuf.h>
 
 #include "dmabuf_import.h"
+#include "group_size.h"
 #include "logging/logging.h"
 
 namespace video_player_linux {
@@ -194,6 +196,9 @@ bool VkFrameRing::Init() {
   f.GetPhysicalDeviceMemoryProperties =
       reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
           instance_fn("vkGetPhysicalDeviceMemoryProperties"));
+  const auto device_properties =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+          instance_fn("vkGetPhysicalDeviceProperties"));
 #define IHS_VP_DEVICE_FN(name) \
   f.name = reinterpret_cast<PFN_vk##name>(device_fn("vk" #name))
   IHS_VP_DEVICE_FN(CreateImage);
@@ -268,6 +273,16 @@ bool VkFrameRing::Init() {
     ihs::log::error("[VideoPlayer] vkCreateCommandPool failed");
     return false;
   }
+  {
+    VkPhysicalDeviceProperties props{};
+    device_properties(physical_device_, &props);
+    const auto& limits = props.limits;
+    group_ = ChooseGroupSize(
+        props.vendorID, props.deviceName,
+        {limits.maxComputeWorkGroupInvocations,
+         limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupSize[1]},
+        std::getenv("VIDEO_PLAYER_VK_GROUP"));
+  }
   if (!InitPipeline()) {
     return false;  // the destructor frees what was made
   }
@@ -279,8 +294,9 @@ bool VkFrameRing::Init() {
   can_import_ = InitImport(ctx);
   ihs::log::info(
       "[VideoPlayer] Vulkan textures: {}x{} RGBA, {} images, converted on the "
-      "GPU; dma-buf import {}",
-      width_, height_, kSlots, can_import_ ? "on" : "off");
+      "GPU in groups of {}x{} ({}); dma-buf import {}",
+      width_, height_, kSlots, group_.x, group_.y, group_.why,
+      can_import_ ? "on" : "off");
   return true;
 }
 
@@ -356,6 +372,13 @@ VkPipeline VkFrameRing::PipelineFor(const bool nv12) {
   info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   info.stage.module = shader;
   info.stage.pName = "main";
+  const std::array<VkSpecializationMapEntry, 2> entries{{
+      {0, offsetof(GroupSize, x), sizeof(uint32_t)},
+      {1, offsetof(GroupSize, y), sizeof(uint32_t)},
+  }};
+  const VkSpecializationInfo constants{static_cast<uint32_t>(entries.size()),
+                                       entries.data(), sizeof(group_), &group_};
+  info.stage.pSpecializationInfo = &constants;
   info.layout = pipeline_layout_;
   if (f.CreateComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
                                &entry.pipeline) != VK_SUCCESS) {
@@ -1060,8 +1083,11 @@ bool VkFrameRing::Convert(Slot& slot,
                           pipeline_layout_, 0, 1, &slot.set, 0, nullptr);
   f.CmdPushConstants(slot.cmd, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                      sizeof(params), &params);
-  // Groups of 8x8 invocations of 16x2 pixels, as the shader has them.
-  f.CmdDispatch(slot.cmd, (width_ + 127) / 128, (height_ + 15) / 16, 1);
+  // Each invocation converts 16x2 pixels.
+  const uint32_t across = 16 * group_.x;
+  const uint32_t down = 2 * group_.y;
+  f.CmdDispatch(slot.cmd, (width_ + across - 1) / across,
+                (height_ + down - 1) / down, 1);
 
   VkImageMemoryBarrier to_read = to_write;
   to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
