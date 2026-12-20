@@ -1,5 +1,26 @@
 # Changelog
 
+## v3.0.5
+
+Three fixes for `video_player_linux`. Update if an app plays video on a Vulkan
+backend, lets people seek while a video plays, or changes its picture settings
+while it is paused.
+
+- with a Vulkan backend, the GPU converts the frames, not the CPU. On an
+  i.MX 8M Plus, 1080p30 plays at full speed. It played at about a twentieth of
+  it before. The colors now match the EGL backends; they were slightly too dark
+  (#332)
+- a seek during playback goes to the exact position. It went to the key frame
+  before it, which can be many seconds early (#331)
+- dragging a progress bar shows more pictures along the way (#331)
+- brightness, contrast, saturation and hue changed while a video is paused show
+  at once. After the first change, they showed only once it played again (#330)
+
+A seek can take longer than before when key frames are far apart: 0.7 to 1.6
+seconds on an i.MX 8M Plus with 1080p and a key frame every ten seconds. With a
+Vulkan backend the first frame takes about 0.6 seconds longer there, while the
+driver compiles a shader.
+
 ## v3.0.4
 
 Two fixes for `video_player_linux`. Update if an app plays more than one video
