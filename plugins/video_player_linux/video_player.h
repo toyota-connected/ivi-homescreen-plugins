@@ -351,6 +351,12 @@ class VideoPlayer {
   // position: the pipeline has none, and could not take a seek.
   std::mutex restart_mutex_;
   gint64 restart_position_{-1};
+  // The last seek asked for while another was in progress, or -1.  The same
+  // mutex.
+  gint64 next_seek_{-1};
+  gint64 seek_started_{};  // monotonic time; the same mutex
+  void Seek(gint64 position);
+  void OnAsyncDone();  // the pipeline has the first frame after a seek
   std::atomic<bool> skip_frames_{false};
   // A sound server's sink waits for good, and says nothing, when its output
   // goes away.  Once a second while playing on one: if the position stands

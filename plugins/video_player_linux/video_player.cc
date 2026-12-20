@@ -747,6 +747,9 @@ int64_t VideoPlayer::GetPosition() {
     if (restart_position_ >= 0) {
       return restart_position_ / GST_MSECOND;
     }
+    if (next_seek_ >= 0) {
+      return next_seek_ / GST_MSECOND;
+    }
   }
   gint64 pos = 0;
   if (gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos)) {
@@ -802,18 +805,48 @@ void VideoPlayer::SeekTo(const int64_t seek) {
       restart_position_ = position;  // where Restart goes on from
       return;
     }
+    // Let a seek in progress finish, so that dragging a progress bar shows
+    // pictures along the way: when key frames are far apart, the next seek
+    // would stop each one before its picture.  Loading from a network may take
+    // long, and is not waited for.
+    const gint64 now = g_get_monotonic_time();
+    if (!is_buffering_ && now - seek_started_ < 2 * G_USEC_PER_SEC &&
+        gst_element_get_state(playbin_, nullptr, nullptr, 0) ==
+            GST_STATE_CHANGE_ASYNC) {
+      next_seek_ = position;
+      return;
+    }
+    next_seek_ = -1;
+    seek_started_ = now;
   }
+  Seek(position);
+}
 
-  // Paused, the frame sought stays on screen, so it must be the right one: a
-  // key frame can be seconds early.  video_player also seeks to the end once a
-  // video completes, which must not bring back the last key frame.
-  const GstSeekFlags accuracy = target_state_ == GST_STATE_PLAYING
-                                    ? GST_SEEK_FLAG_KEY_UNIT
-                                    : GST_SEEK_FLAG_ACCURATE;
-  if (!gst_element_seek_simple(
-          playbin_, GST_FORMAT_TIME,
-          static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | accuracy),
-          position)) {
+void VideoPlayer::OnAsyncDone() {
+  gint64 position = -1;
+  {
+    std::lock_guard lock(restart_mutex_);
+    if (next_seek_ < 0 || restart_position_ >= 0) {
+      return;
+    }
+    position = std::exchange(next_seek_, -1);
+    seek_started_ = g_get_monotonic_time();
+  }
+  Seek(position);
+}
+
+void VideoPlayer::Seek(const gint64 position) {
+  // Exact: the key frame before it can be seconds early.  Sets the speed as
+  // well, which a seek resets.
+  const double pending = pending_rate_.load();
+  const double rate = pending > 0 ? pending : 1.0;
+  if (gst_element_seek(playbin_, rate, GST_FORMAT_TIME,
+                       static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH |
+                                                 GST_SEEK_FLAG_ACCURATE),
+                       GST_SEEK_TYPE_SET, position, GST_SEEK_TYPE_NONE,
+                       static_cast<gint64>(GST_CLOCK_TIME_NONE))) {
+    rate_.store(rate);
+  } else {
     ihs::log::error("[VideoPlayer] Seek Failed");
   }
   gint64 pos = 0;
@@ -821,16 +854,9 @@ void VideoPlayer::SeekTo(const int64_t seek) {
     pos = position;
   }
   position_ = pos;
-  IHS_DEBUG("[VideoPlayer] SeekTo: {} -> {}", seek, pos);
+  IHS_DEBUG("[VideoPlayer] Seek: {} -> {}", position, pos);
 
-  // gst_element_seek_simple resets the segment rate to 1.0. If the user
-  // had set a non-default rate, re-apply it now so dragging the scrubber
-  // doesn't silently drop the rate back to 1×.
-  if (pending_rate_.load() != 1.0) {
-    rate_.store(
-        -2.0);  // sentinel; forces ApplyPlaybackSpeed to send a real seek
-    ApplyPlaybackSpeed();
-  }
+  ApplyPlaybackSpeed();  // reverse, if that is set
 }
 
 bool VideoPlayer::IsValid() {
@@ -973,6 +999,9 @@ void VideoPlayer::ApplyPlaybackSpeed() {
     std::lock_guard lock(restart_mutex_);
     if (restart_position_ >= 0) {
       return;  // applied on PLAYING
+    }
+    if (next_seek_ >= 0) {
+      return;  // applied by that seek
     }
   }
 
@@ -1131,6 +1160,9 @@ void VideoPlayer::Restart(const std::function<void()>& change) {
       position = position_.load();
     }
     std::lock_guard lock(restart_mutex_);
+    if (next_seek_ >= 0) {
+      position = std::exchange(next_seek_, -1);
+    }
     restart_position_ = std::max<gint64>(position, 0);
   }
   // READY resets the segment rate; invalidate the cache so the next PLAYING
@@ -1168,6 +1200,8 @@ void VideoPlayer::Restart(const std::function<void()>& change) {
 }
 
 void VideoPlayer::Redraw() {
+  // A seek in progress may have its frame past videobalance already.
+  gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
   GstSample* sample = nullptr;
   if (!is_live_) {
     g_object_get(sink_, "last-sample", &sample, nullptr);
@@ -1187,6 +1221,9 @@ void VideoPlayer::Redraw() {
   auto position = static_cast<gint64>(time);
   {
     std::lock_guard lock(restart_mutex_);
+    if (next_seek_ >= 0) {
+      return;  // brings a new frame
+    }
     restart_position_ = position;
   }
   while (true) {
@@ -2078,6 +2115,7 @@ gboolean VideoPlayer::OnBusMessage(GstBus* /* bus */,
     case GST_MESSAGE_ASYNC_DONE: {
       IHS_DEBUG("[VideoPlayer] Async Done");
       // bufferingEnd
+      obj->OnAsyncDone();
       break;
     }
     case GST_MESSAGE_NEW_CLOCK: {
