@@ -280,6 +280,7 @@ struct Case {
   int extra_rows;  // after the Y plane
   const char* colorimetry;
   bool dmabuf;
+  const char* group = nullptr;  // VIDEO_PLAYER_VK_GROUP
 };
 
 class VkFrameRingTest : public testing::TestWithParam<Case> {
@@ -366,8 +367,12 @@ TEST_P(VkFrameRingTest, ConvertsLikeTheFormula) {
       buffer, GST_VIDEO_FRAME_FLAG_NONE, c.format, static_cast<guint>(c.width),
       static_cast<guint>(c.height), nv12 ? 2 : 3, offset, stride);
 
+  if (c.group != nullptr) {
+    setenv("VIDEO_PLAYER_VK_GROUP", c.group, 1);
+  }
   const auto ring = VkFrameRing::Create(static_cast<uint32_t>(c.width),
                                         static_cast<uint32_t>(c.height));
+  unsetenv("VIDEO_PLAYER_VK_GROUP");
   ASSERT_NE(ring, nullptr);
   // More frames than images, so that every one is used again.
   for (int i = 0; i < 5; ++i) {
@@ -428,18 +433,23 @@ TEST_P(VkFrameRingTest, ConvertsLikeTheFormula) {
 INSTANTIATE_TEST_SUITE_P(
     Frames,
     VkFrameRingTest,
-    testing::Values(Case{GST_VIDEO_FORMAT_NV12, 64, 48, 0, 0, "bt709", false},
-                    Case{GST_VIDEO_FORMAT_NV12, 101, 67, 27, 5, "bt601", false},
-                    Case{GST_VIDEO_FORMAT_I420, 64, 48, 0, 0, "bt709", false},
-                    Case{GST_VIDEO_FORMAT_I420, 101, 67, 13, 3, "1:4:0:0",
-                         false},
-                    Case{GST_VIDEO_FORMAT_NV12, 1, 1, 0, 0, "bt709", false},
-                    Case{GST_VIDEO_FORMAT_NV12, 18, 3, 0, 0, "bt709", false},
-                    Case{GST_VIDEO_FORMAT_NV12, 256, 130, 0, 6, "bt709", true},
-                    Case{GST_VIDEO_FORMAT_NV12, 250, 66, 6, 1, "bt2020", true},
-                    Case{GST_VIDEO_FORMAT_NV12, 101, 67, 27, 5, "bt709", true},
-                    Case{GST_VIDEO_FORMAT_I420, 256, 64, 0, 2, "bt601", true},
-                    Case{GST_VIDEO_FORMAT_I420, 102, 66, 1, 0, "bt601", true}));
+    testing::Values(
+        Case{GST_VIDEO_FORMAT_NV12, 64, 48, 0, 0, "bt709", false},
+        Case{GST_VIDEO_FORMAT_NV12, 101, 67, 27, 5, "bt601", false},
+        Case{GST_VIDEO_FORMAT_I420, 64, 48, 0, 0, "bt709", false},
+        Case{GST_VIDEO_FORMAT_I420, 101, 67, 13, 3, "1:4:0:0", false},
+        Case{GST_VIDEO_FORMAT_NV12, 1, 1, 0, 0, "bt709", false},
+        Case{GST_VIDEO_FORMAT_NV12, 18, 3, 0, 0, "bt709", false},
+        Case{GST_VIDEO_FORMAT_NV12, 256, 130, 0, 6, "bt709", true},
+        Case{GST_VIDEO_FORMAT_NV12, 250, 66, 6, 1, "bt2020", true},
+        Case{GST_VIDEO_FORMAT_NV12, 101, 67, 27, 5, "bt709", true},
+        Case{GST_VIDEO_FORMAT_I420, 256, 64, 0, 2, "bt601", true},
+        Case{GST_VIDEO_FORMAT_I420, 102, 66, 1, 0, "bt601", true},
+        // Other group sizes, with frames that do not fill the
+        // last group.
+        Case{GST_VIDEO_FORMAT_NV12, 101, 67, 27, 5, "bt709", false, "16x16"},
+        Case{GST_VIDEO_FORMAT_I420, 101, 67, 13, 3, "bt709", false, "4x2"},
+        Case{GST_VIDEO_FORMAT_NV12, 250, 66, 6, 1, "bt709", true, "1x1"}));
 
 // Planes that reach past the end of the dma-buf are not read by the GPU.
 TEST_F(VkFrameRingTest, RefusesPlanesPastTheEnd) {

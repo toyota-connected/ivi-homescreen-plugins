@@ -11,7 +11,10 @@
 // returns.  So read 16 bytes at a time: one invocation converts 16x2 pixels,
 // which share their color samples, with 11 reads for NV12.
 
-layout(local_size_x = 8, local_size_y = 8) in;
+// The group size suits some GPUs far better than others, so the player sets it
+// when it makes the pipeline (group_size.h).  8x8 when it does not.
+layout(local_size_x = 8, local_size_y = 8, local_size_x_id = 0,
+       local_size_y_id = 1) in;
 
 // U and V alternate in one plane, at u_start: NV12, not I420.  Not a
 // specialization constant: drivers may leave the other format's code in.

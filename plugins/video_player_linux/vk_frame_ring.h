@@ -29,6 +29,8 @@
 #include <ihs/platform_view.h>
 #include <vulkan/vulkan.h>
 
+#include "group_size.h"
+
 namespace video_player_linux {
 
 // Video frames as RGBA VkImage textures on the shell's Vulkan device, for the
@@ -152,6 +154,7 @@ class VkFrameRing {
     bool tried{false};
   };
   std::array<Pipeline, 2> pipelines_{};  // for I420 and NV12
+  GroupSize group_{};
 
   // Streaming thread only.
   static constexpr size_t kMaxImports = 32;
