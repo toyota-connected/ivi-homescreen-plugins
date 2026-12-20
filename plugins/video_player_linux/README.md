@@ -57,9 +57,10 @@ to the GPU first.  The log says which (`Vulkan: reading the decoder's ...` or
 `Vulkan: copying ...`), and `VIDEO_PLAYER_DMABUF=0` always copies.
 
 On a small GPU the conversion takes much of its time.  An i.MX 8M Plus needs
-about 26 ms for a 1080p frame read in place, and plays 1080p30 at full speed
-with the app drawing at under 30 fps.  Copying the frame first is slower there:
-1080p30 plays at about 0.7 of its speed.
+about 26 ms for a 1080p frame read in place.  With drm-kms-vulkan it plays
+1080p30 at full speed, with the app drawing at under 30 fps; in a window under
+Weston, which draws with the same GPU, at about 0.9 of it.  Copying the frame
+first is slower: about 0.7 of full speed on either.
 
 ## GL upload
 
