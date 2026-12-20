@@ -182,4 +182,5 @@ endif()
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/color)
+    add_subdirectory(test/vulkan)
 endif ()

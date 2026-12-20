@@ -1,0 +1,163 @@
+#version 450
+// Copyright 2026 Toyota Connected North America
+// SPDX-License-Identifier: Apache-2.0
+//
+// Converts one NV12 or I420 frame, read from a plain buffer, to RGBA.  Built
+// once for each format:
+//   glslc -O -mfmt=c -DINTERLEAVED=true yuv_to_rgba.comp -o nv12_to_rgba.inc
+//   glslc -O -mfmt=c -DINTERLEAVED=false yuv_to_rgba.comp -o i420_to_rgba.inc
+//
+// On a small GPU the reads take nearly all the time, however little each one
+// returns.  So read 16 bytes at a time: one invocation converts 16x2 pixels,
+// which share their color samples, with 11 reads for NV12.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// U and V alternate in one plane, at u_start: NV12, not I420.  Not a
+// specialization constant: drivers may leave the other format's code in.
+const bool interleaved = INTERLEAVED;
+
+layout(std430, set = 0, binding = 0) readonly buffer Source {
+  uvec4 data[];
+};
+layout(rgba8, set = 0, binding = 1) writeonly uniform highp image2D target;
+
+// For Y, U and V as bytes:
+//   r = y * Y          + v_r * V + base.r
+//   g = y * Y + u_g * U + v_g * V + base.g
+//   b = y * Y + u_b * U          + base.b
+// Where each plane starts and its stride are in units of 16 bytes.
+layout(push_constant) uniform Params {
+  vec4 base;
+  float y;
+  float v_r;
+  float u_g;
+  float v_g;
+  float u_b;
+  uvec2 size;
+  uint y_start;
+  uint y_stride;
+  uint u_start;
+  uint v_start;
+  uint uv_stride;
+} p;
+
+// Ten color samples of a row: the eight that belong to the 16 pixels, the
+// even and the odd ones, and one on either side.
+struct Samples {
+  vec4 even;
+  vec4 odd;
+  vec2 sides;
+};
+
+// The U and V of one sample, |line| being the row's offset.
+vec2 one(uint line, uint col) {
+  if (interleaved) {
+    const uint w = data[p.u_start + line + col / 8u][(col / 2u) & 3u] >>
+                   ((col & 1u) * 16u);
+    return vec2(w & 255u, (w >> 8) & 255u);
+  }
+  const uint at = line + col / 16u;
+  const uint word = (col / 4u) & 3u;
+  const uint shift = (col & 3u) * 8u;
+  return vec2((data[p.u_start + at][word] >> shift) & 255u,
+              (data[p.v_start + at][word] >> shift) & 255u);
+}
+
+// Row |row| from column |first|, a multiple of 8.  Past the edges, the sample
+// at the edge.
+void chroma(int row, uint first, uvec2 last, out Samples u, out Samples v) {
+  const uint line = uint(clamp(row, 0, int(last.y))) * p.uv_stride;
+  if (interleaved) {
+    const uvec4 w = data[p.u_start + line + first / 8u];
+    u.even = vec4(w & 255u);
+    v.even = vec4((w >> 8) & 255u);
+    u.odd = vec4((w >> 16) & 255u);
+    v.odd = vec4(w >> 24);
+  } else {
+    const uvec4 uw = data[p.u_start + line + first / 16u];
+    const uvec4 vw = data[p.v_start + line + first / 16u];
+    const bool low = (first & 8u) == 0u;
+    const uvec4 a = (low ? uw.xxyy : uw.zzww) >> uvec4(0u, 16u, 0u, 16u);
+    const uvec4 b = (low ? vw.xxyy : vw.zzww) >> uvec4(0u, 16u, 0u, 16u);
+    u.even = vec4(a & 255u);
+    u.odd = vec4((a >> 8) & 255u);
+    v.even = vec4(b & 255u);
+    v.odd = vec4((b >> 8) & 255u);
+  }
+  vec2 before;
+  vec2 after;
+  if (interleaved) {
+    // The last and the first sample of the reads on either side.  Picking a
+    // component by a variable, or reading under a branch, costs more.
+    const uint at = p.u_start + line + first / 8u;
+    const uint l = data[first == 0u ? at : at - 1u].w >> 16;
+    before = first == 0u ? vec2(u.even.x, v.even.x) : vec2(l & 255u, l >> 8);
+    if (first + 8u <= last.x) {
+      const uint r = data[at + 1u].x;
+      after = vec2(r & 255u, (r >> 8) & 255u);
+    } else {
+      after = one(line, last.x);
+    }
+  } else {
+    before = first == 0u ? vec2(u.even.x, v.even.x) : one(line, first - 1u);
+    after = one(line, min(first + 8u, last.x));
+  }
+  if (first + 8u > last.x) {
+    const uvec4 col = first + uvec4(0u, 2u, 4u, 6u);
+    const bvec4 even = greaterThan(col, uvec4(last.x));
+    const bvec4 odd = greaterThan(col + 1u, uvec4(last.x));
+    u.even = mix(u.even, after.xxxx, even);
+    v.even = mix(v.even, after.yyyy, even);
+    u.odd = mix(u.odd, after.xxxx, odd);
+    v.odd = mix(v.odd, after.yyyy, odd);
+  }
+  u.sides = vec2(before.x, after.x);
+  v.sides = vec2(before.y, after.y);
+}
+
+// The color planes are half the size.  Weigh the nearest samples, as linear
+// filtering of a texture would.  First the rows, then the columns: the result
+// holds pixels 0, 4, 8 and 12 in its first column, 1, 5, 9 and 13 in the next.
+mat4 blend(Samples near, Samples far) {
+  const vec4 even = 0.75 * near.even + 0.25 * far.even;
+  const vec4 odd = 0.75 * near.odd + 0.25 * far.odd;
+  const vec2 sides = 0.75 * near.sides + 0.25 * far.sides;
+  return mat4(0.25 * vec4(sides.x, odd.xyz) + 0.75 * even,
+              0.75 * even + 0.25 * odd, 0.25 * even + 0.75 * odd,
+              0.75 * odd + 0.25 * vec4(even.yzw, sides.y));
+}
+
+void convert(uvec2 pos, mat4 u, mat4 v) {
+  const uvec4 luma = data[p.y_start + pos.y * p.y_stride + pos.x / 16u];
+  for (uint k = 0u; k < 4u; ++k) {
+    const vec4 y = p.y * vec4((luma >> (k * 8u)) & 255u);
+    const vec4 r = y + p.v_r * v[k] + p.base.r;
+    const vec4 g = y + p.u_g * u[k] + p.v_g * v[k] + p.base.g;
+    const vec4 b = y + p.u_b * u[k] + p.base.b;
+    const ivec2 at = ivec2(pos) + ivec2(k, 0);
+    // A store past the edge of the image does nothing.
+    imageStore(target, at, vec4(r.x, g.x, b.x, 1.0));
+    imageStore(target, at + ivec2(4, 0), vec4(r.y, g.y, b.y, 1.0));
+    imageStore(target, at + ivec2(8, 0), vec4(r.z, g.z, b.z, 1.0));
+    imageStore(target, at + ivec2(12, 0), vec4(r.w, g.w, b.w, 1.0));
+  }
+}
+
+void main() {
+  const uvec2 pos = gl_GlobalInvocationID.xy * uvec2(16u, 2u);
+  if (any(greaterThanEqual(pos, p.size))) {
+    return;
+  }
+  const uvec2 last = (p.size + 1u) / 2u - 1u;
+  const uint first = pos.x / 2u;
+  const int row = int(pos.y / 2u);
+  Samples u0, u1, u2, v0, v1, v2;
+  chroma(row - 1, first, last, u0, v0);
+  chroma(row, first, last, u1, v1);
+  chroma(row + 1, first, last, u2, v2);
+  convert(pos, blend(u1, u0), blend(v1, v0));
+  if (pos.y + 1u < p.size.y) {
+    convert(pos + uvec2(0u, 1u), blend(u1, u2), blend(v1, v2));
+  }
+}

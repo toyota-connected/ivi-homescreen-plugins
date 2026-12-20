@@ -32,9 +32,9 @@ The plugin follows the shell's backend; there is nothing to configure.
 * EGL backends (wayland-egl, drm-kms-egl, headless-egl): each frame is
   converted from NV12 to RGBA by a GL shader into a GL texture.  Works with
   any Flutter engine.
-* Vulkan backends (wayland-vulkan, drm-kms-vulkan): each frame arrives from
-  GStreamer as RGBA and is uploaded into a VkImage on the shell's device,
-  handed to the engine as a `kFlutterDesktopGpuSurfaceTypeVkImage` texture.
+* Vulkan backends (wayland-vulkan, drm-kms-vulkan): a compute shader converts
+  each NV12 or I420 frame into a VkImage on the shell's device, handed to the
+  engine as a `kFlutterDesktopGpuSurfaceTypeVkImage` texture.
 
 The Vulkan path needs:
 
@@ -50,6 +50,16 @@ The Vulkan path needs:
 * A `video_player_linux` Dart side recent enough to wrap texture ids above
   the audio-only range in a `Texture`; the shell numbers VkImage textures
   from 2^48.
+
+The shader reads the decoder's dma-buf in place when the device can import it
+and its planes and strides are multiples of 16 bytes; any other frame is copied
+to the GPU first.  The log says which (`Vulkan: reading the decoder's ...` or
+`Vulkan: copying ...`), and `VIDEO_PLAYER_DMABUF=0` always copies.
+
+On a small GPU the conversion takes much of its time.  An i.MX 8M Plus needs
+about 26 ms for a 1080p frame read in place, and plays 1080p30 at full speed
+with the app drawing at under 30 fps.  Copying the frame first is slower there:
+1080p30 plays at about 0.7 of its speed.
 
 ## GL upload
 

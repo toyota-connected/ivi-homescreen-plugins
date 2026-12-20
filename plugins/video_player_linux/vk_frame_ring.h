@@ -17,22 +17,29 @@
 #pragma once
 
 #include <array>
-#include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
-
-#include <vulkan/vulkan_core.h>
+#include <vector>
 
 #include <flutter_texture_registrar.h>
+#include <gst/gst.h>
+#include <gst/video/video.h>
+#include <ihs/platform_view.h>
+#include <vulkan/vulkan.h>
 
 namespace video_player_linux {
 
-// RGBA video frames as VkImage textures on the shell's Vulkan device, for the
+// Video frames as RGBA VkImage textures on the shell's Vulkan device, for the
 // Vulkan backends (kFlutterDesktopGpuSurfaceTypeVkImage).  A ring of images:
-// the streaming thread uploads each frame into one the engine is not holding,
-// and the raster thread hands the engine the newest.  See
+// the streaming thread has the GPU convert each frame into one the engine is
+// not holding, and the raster thread hands the engine the newest.  See
 // flutter_texture_registrar.h for the contract this follows.
+//
+// The conversion (shaders/yuv_to_rgba.comp) reads the frame from a buffer, not
+// an image: the decoder's own dma-buf, which then needs no format modifiers,
+// or else a copy of the planes.
 class VkFrameRing {
  public:
   // nullptr when the active backend is not Vulkan, or setup fails (logged).
@@ -42,11 +49,12 @@ class VkFrameRing {
   VkFrameRing(const VkFrameRing&) = delete;
   VkFrameRing& operator=(const VkFrameRing&) = delete;
 
-  // Streaming thread.  Copies one RGBA frame, |stride| bytes per row, into a
-  // free image and waits for the upload, so the image is complete when the
-  // caller marks the frame available.  False when every image is still held
-  // by the engine (the frame is dropped) or the upload failed.
-  bool Upload(const uint8_t* rgba, size_t stride);
+  // Streaming thread.  Converts |buffer|, an NV12 or I420 frame as |info|
+  // describes it (the colors too), into a free image and waits for the GPU,
+  // so the image is complete when the caller marks the frame available.
+  // False when every image is still held by the engine (the frame is dropped)
+  // or the conversion failed.
+  bool Draw(GstBuffer* buffer, const GstVideoInfo& info);
 
   // Raster thread, from the GPU-surface callback: the newest uploaded image,
   // or nullptr before the first one.  Each non-null return is released once
@@ -58,17 +66,21 @@ class VkFrameRing {
   struct Slot {
     VkImage image{VK_NULL_HANDLE};
     VkDeviceMemory image_memory{VK_NULL_HANDLE};
+    VkImageView view{VK_NULL_HANDLE};
+    // Holds a frame that is not imported; made when the first one comes.
     VkBuffer staging{VK_NULL_HANDLE};
     VkDeviceMemory staging_memory{VK_NULL_HANDLE};
     uint8_t* mapped{nullptr};
+    VkDescriptorSet set{VK_NULL_HANDLE};
     VkCommandBuffer cmd{VK_NULL_HANDLE};
     VkFence fence{VK_NULL_HANDLE};
     FlutterDesktopVulkanImage vk_image{};
     FlutterDesktopGpuSurfaceDescriptor descriptor{};
     int engine_refs{0};  // under VkFrameRing::mutex_
-    // A submit whose fence wait timed out: the GPU may still be copying into
-    // the image or reading the staging buffer.  Under VkFrameRing::mutex_.
+    // A submit whose fence wait timed out: the GPU may still be reading the
+    // frame or writing the image.  Under VkFrameRing::mutex_.
     bool in_flight{false};
+    GstBuffer* held{nullptr};  // the imported frame of that submit
     VkFrameRing* ring{nullptr};
   };
 
@@ -76,10 +88,52 @@ class VkFrameRing {
   // and its GPU work retires, and the contract asks for at least two.
   static constexpr size_t kSlots = 3;
 
+  // Where the planes of a frame are in a buffer, in bytes.
+  struct Layout {
+    std::array<uint32_t, 3> start{};  // Y, U and V (as U when interleaved)
+    uint32_t y_stride{0};
+    uint32_t uv_stride{0};
+    uint32_t uv_step{0};  // from one U to the next: 2 when interleaved
+    uint64_t end{0};      // one past the last byte read
+  };
+  // A dma-buf of the decoder's as a buffer on the device.
+  struct Import {
+    uint64_t dev{0};
+    uint64_t ino{0};
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    VkDeviceSize size{0};
+    uint64_t last_used{0};
+    // Set when the decoder frees the memory (any thread).
+    std::shared_ptr<std::atomic<bool>> gone;
+  };
+
   VkFrameRing(uint32_t width, uint32_t height);
   bool Init();
+  bool InitImport(const IhsVulkanContext& ctx);
+  bool InitPipeline();
+  // Null when the pipeline could not be created.
+  VkPipeline PipelineFor(bool nv12);
   bool InitSlot(Slot& slot);
-  bool RecordAndSubmit(Slot& slot);
+  bool InitStaging(Slot& slot);
+  // A slot neither the engine nor the GPU uses, or -1.
+  int FreeSlot();
+  // The frame's dma-buf as a buffer, or null when it has to be copied.
+  const Import* ImportFrame(GstBuffer* buffer,
+                            const GstVideoInfo& info,
+                            Layout& layout);
+  bool CreateImport(int fd, VkDeviceSize size, Import& import);
+  void DestroyImport(const Import& import);
+  bool CopyFrame(GstBuffer* buffer,
+                 const GstVideoInfo& info,
+                 Slot& slot,
+                 Layout& layout);
+  // |held| is the frame when |source| is its own memory, else null.
+  bool Convert(Slot& slot,
+               VkBuffer source,
+               const Layout& layout,
+               const GstVideoColorimetry& color,
+               GstBuffer* held);
   static void Release(void* release_context);
 
   const uint32_t width_;
@@ -90,6 +144,25 @@ class VkFrameRing {
   VkQueue queue_{VK_NULL_HANDLE};
   uint32_t queue_family_{0};
   VkCommandPool pool_{VK_NULL_HANDLE};
+  VkDescriptorSetLayout set_layout_{VK_NULL_HANDLE};
+  VkDescriptorPool set_pool_{VK_NULL_HANDLE};
+  VkPipelineLayout pipeline_layout_{VK_NULL_HANDLE};
+  struct Pipeline {
+    VkPipeline pipeline{VK_NULL_HANDLE};
+    bool tried{false};
+  };
+  std::array<Pipeline, 2> pipelines_{};  // for I420 and NV12
+
+  // Streaming thread only.
+  static constexpr size_t kMaxImports = 32;
+  std::vector<Import> imports_;
+  bool can_import_{false};
+  uint32_t foreign_family_{VK_QUEUE_FAMILY_EXTERNAL};
+  int import_failures_{0};
+  uint64_t tick_{0};
+  bool logged_import_{false};
+  bool logged_copy_{false};
+
   std::array<Slot, kSlots> slots_{};
 
   std::mutex mutex_;

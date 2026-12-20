@@ -188,16 +188,14 @@ class VideoPlayer {
   std::shared_ptr<flutter::TextureVariant> vk_texture_;
   // Set once the shell refuses Vulkan work (shutting down); under gst_mutex_.
   bool vk_stopped_{false};
-  // The raw format the sink bin delivers: RGBA for the Vulkan path, NV12 for
-  // the GL shader.
   dmabuf_probe::EglCaps dmabuf_caps_;
   // Imports dma-buf frames in place of the upload (GL path); null when the
   // context cannot, or VIDEO_PLAYER_DMABUF=0.  Used under the texture context.
   std::unique_ptr<dmabuf_import::Importer> dmabuf_import_;
-  // Set when OnSinkCaps routes I420 straight to the sink (GL path): frames
+  // Set when OnSinkCaps routes I420 straight to the sink: frames
   // then arrive as I420, not the NV12 info_ describes.
   std::atomic<bool> sink_i420_{false};
-  // The colorimetry of the frames as they reach the sink (GL path).  Not the
+  // The colorimetry of the frames as they reach the sink.  Not the
   // stream's: videoconvert picks its own for RGB or gray video, and a stream
   // may change it on the way.  Under gst_mutex_.
   GstVideoColorimetry frame_color_{};
@@ -207,9 +205,10 @@ class VideoPlayer {
   // streaming thread's probe before it reads dmabuf_caps_.
   std::atomic<bool> dmabuf_caps_ready_{false};
 
-  const char* FrameFormat() const { return vk_ring_ ? "RGBA" : "NV12"; }
+  // The raw format the sink bin delivers.
+  static constexpr const char* kFrameFormat = "NV12";
   // True when |caps| carry the frame format, as system memory or dma-buf.
-  bool IsFrameFormat(const GstCaps* caps) const;
+  static bool IsFrameFormat(const GstCaps* caps);
 
   GMainContext* context_;
 
@@ -448,14 +447,14 @@ class VideoPlayer {
                                       GstPadProbeInfo* info,
                                       gpointer user_data);
 
-  // Keeps frame_color_ up to date (GL path).
+  // Keeps frame_color_ up to date.
   static GstPadProbeReturn OnFrameCaps(GstPad* pad,
                                        GstPadProbeInfo* info,
                                        gpointer user_data);
 
   // Tells videoconvert the colors of frames whose caps do not, see
   // dmabuf_import::FillColorimetry.  |user_data| is the filter that sets what
-  // it converts to (GL path), or null.
+  // it converts to.
   static GstPadProbeReturn OnConvertCaps(GstPad* pad,
                                          GstPadProbeInfo* info,
                                          gpointer user_data);
