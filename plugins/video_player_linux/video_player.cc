@@ -358,7 +358,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     }
 
     GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
-                                        FrameFormat(), nullptr);
+                                        kFrameFormat, nullptr);
 
     // A V4L2 memory-to-memory converter (the ISP on a Raspberry Pi, for one)
     // converts to NV12 in hardware.  Without it videoconvert does the
@@ -436,15 +436,12 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
 
     GstPad* convert_sink = gst_element_get_static_pad(video_convert_, "sink");
     gst_pad_add_probe(convert_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-                      OnConvertCaps, vk_ring_ ? nullptr : frame_filter_,
-                      nullptr);
+                      OnConvertCaps, frame_filter_, nullptr);
     gst_object_unref(convert_sink);
-    if (!vk_ring_) {
-      GstPad* frame_pad = gst_element_get_static_pad(sink_, "sink");
-      gst_pad_add_probe(frame_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-                        OnFrameCaps, this, nullptr);
-      gst_object_unref(frame_pad);
-    }
+    GstPad* frame_pad = gst_element_get_static_pad(sink_, "sink");
+    gst_pad_add_probe(frame_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                      OnFrameCaps, this, nullptr);
+    gst_object_unref(frame_pad);
     if (!gst_element_link_many(video_convert_, frame_filter_, video_scale_,
                                nullptr)) {
       ihs::log::error(
@@ -1611,24 +1608,22 @@ void VideoPlayer::OnTag(const GstTagList* list,
 // the decoder's output is not NV12 already, and the converter accepts the
 // caps.  Otherwise the bin's input is pointed straight at videoconvert,
 // which is the path without a converter.
-bool VideoPlayer::IsFrameFormat(const GstCaps* caps) const {
+bool VideoPlayer::IsFrameFormat(const GstCaps* caps) {
   if (gst_caps_get_size(caps) == 0) {
     return false;
   }
   const GstStructure* st = gst_caps_get_structure(caps, 0);
   const gchar* format = gst_structure_get_string(st, "format");
   // dma-buf caps carry the pixel format as a DRM fourcc in drm-format, with
-  // an optional ":<modifier>": NV12 is "NV12", GStreamer's RGBA is "AB24".
-  std::string_view want = FrameFormat();
+  // an optional ":<modifier>"; NV12 is "NV12" there too.
   if (format && std::string_view(format) == "DMA_DRM") {
     format = gst_structure_get_string(st, "drm-format");
-    want = vk_ring_ ? "AB24" : "NV12";
   }
   if (format == nullptr) {
     return false;
   }
   const std::string_view f(format);
-  return f.substr(0, 4) == want && (f.size() == 4 || f[4] == ':');
+  return f.substr(0, 4) == kFrameFormat && (f.size() == 4 || f[4] == ':');
 }
 
 GstPadProbeReturn VideoPlayer::OnFirstBuffer(GstPad* pad,
@@ -1667,7 +1662,7 @@ GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
     }
     GstCaps* caps = nullptr;
     gst_query_parse_accept_caps(query, &caps);
-    if (caps != nullptr && obj->IsFrameFormat(caps)) {
+    if (caps != nullptr && IsFrameFormat(caps)) {
       GstPad* vc_sink = gst_element_get_static_pad(obj->video_convert_, "sink");
       gst_query_set_accept_caps_result(
           query, gst_pad_query_accept_caps(vc_sink, caps));
@@ -1699,7 +1694,7 @@ GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
   GstCaps* vc_caps = gst_pad_query_caps(vc_sink, filter);
   gst_object_unref(vc_sink);
   GstCaps* want = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
-                                      obj->FrameFormat(), nullptr);
+                                      kFrameFormat, nullptr);
   GstCaps* preferred =
       gst_caps_intersect_full(vc_caps, want, GST_CAPS_INTERSECT_FIRST);
   gst_caps_unref(want);
@@ -1723,11 +1718,9 @@ GstPadProbeReturn VideoPlayer::OnConvertCaps(GstPad* /* pad */,
   }
   GstCaps* caps = nullptr;
   gst_event_parse_caps(event, &caps);
-  if (user_data) {
-    GstCaps* yuv = dmabuf_import::YuvCaps(caps, "NV12");
-    g_object_set(user_data, "caps", yuv, nullptr);
-    gst_caps_unref(yuv);
-  }
+  GstCaps* yuv = dmabuf_import::YuvCaps(caps, kFrameFormat);
+  g_object_set(user_data, "caps", yuv, nullptr);
+  gst_caps_unref(yuv);
   GstVideoColorimetry color{};
   if (!dmabuf_import::FillColorimetry(caps, color)) {
     return GST_PAD_PROBE_OK;
@@ -1784,19 +1777,19 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
   if (format && std::string_view(format) == "DMA_DRM") {
     format = gst_structure_get_string(st, "drm-format");
   }
-  const bool already_nv12 = obj->IsFrameFormat(caps);
+  const bool already_nv12 = IsFrameFormat(caps);
 
-  // I420 on the GL path goes straight to the sink, converted by no one: the
-  // GL setup imports it (YU12, or three R8 planes) or, failing that, the
-  // upload path interleaves it on the CPU.  A V4L2 decoder keeps the format
-  // its driver picked when the stream was set whenever downstream accepts
-  // it, and playbin always lets it (it adds the decoder's own formats to the
-  // sink's answer), so a Pi 4's YU12 cannot be steered to NV12; this spares
-  // converting every frame in the ISP.
+  // I420 goes straight to the sink, converted by no one: the GL setup imports
+  // it (YU12, or three R8 planes) or, failing that, the upload path interleaves
+  // it on the CPU; the Vulkan shader takes it as it is.  A V4L2 decoder keeps
+  // the format its driver picked when the stream was set whenever downstream
+  // accepts it, and playbin always lets it (it adds the decoder's own formats
+  // to the sink's answer), so a Pi 4's YU12 cannot be steered to NV12; this
+  // spares converting every frame in the ISP.
   const bool i420 =
       format != nullptr && (std::string_view(format) == "I420" ||
                             std::string_view(format).substr(0, 4) == "YU12");
-  if (i420 && !obj->vk_ring_) {
+  if (i420) {
     GstPad* sink_pad = gst_element_get_static_pad(obj->sink_, "sink");
     if (GstPad* peer = gst_pad_get_peer(sink_pad)) {
       gst_pad_unlink(peer, sink_pad);
@@ -1824,7 +1817,7 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
   if (hw_ok && !(already_nv12 && vc_ok)) {
     gst_object_unref(vc_sink);
     ihs::log::info("[VideoPlayer] v4l2convert converts {} to {}",
-                   format ? format : "?", obj->FrameFormat());
+                   format ? format : "?", kFrameFormat);
     return GST_PAD_PROBE_REMOVE;
   }
   if (!vc_ok) {
@@ -1872,40 +1865,6 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
   if (!obj->m_valid || obj->info_.finfo == nullptr) {
     return;
   }
-  if (obj->vk_ring_) {
-    if (obj->vk_stopped_) {
-      return;
-    }
-    // The upload records and submits on the shell's VkDevice.  BeginWork
-    // keeps the shell from destroying the device until EndWork; it refuses
-    // once the shell has begun shutting down, and the registrar is freed
-    // soon after, so stop touching it from then on.
-    auto* registrar = obj->m_registrar->texture_registrar();
-    if (!registrar->TextureBeginWork()) {
-      obj->vk_stopped_ = true;
-      return;
-    }
-    GstVideoFrame frame;
-    bool uploaded = false;
-    if (gst_video_frame_map(&frame, &obj->info_, buffer, GST_MAP_READ)) {
-      uploaded = obj->vk_ring_->Upload(
-          static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0)),
-          static_cast<size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0)));
-      gst_video_frame_unmap(&frame);
-    } else {
-      ihs::log::error("[VideoPlayer] Cannot read video frame out from buffer");
-    }
-    // Not uploaded: every image is still in use (the frame is dropped), or
-    // the upload failed.
-    if (uploaded) {
-      registrar->MarkTextureFrameAvailable(obj->m_texture_id);
-    }
-    registrar->TextureEndWork();
-    return;
-  }
-  if (!obj->shader_) {
-    return;
-  }
   // The frame as it arrives: info_ (NV12), or I420 when OnSinkCaps routed
   // it straight to the sink.
   GstVideoInfo info = obj->info_;
@@ -1915,6 +1874,30 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
                               GST_VIDEO_INFO_HEIGHT(&obj->info_));
   }
   GST_VIDEO_INFO_COLORIMETRY(&info) = obj->frame_color_;
+  if (obj->vk_ring_) {
+    if (obj->vk_stopped_) {
+      return;
+    }
+    // The conversion records and submits on the shell's VkDevice.  BeginWork
+    // keeps the shell from destroying the device until EndWork; it refuses
+    // once the shell has begun shutting down, and the registrar is freed
+    // soon after, so stop touching it from then on.
+    auto* registrar = obj->m_registrar->texture_registrar();
+    if (!registrar->TextureBeginWork()) {
+      obj->vk_stopped_ = true;
+      return;
+    }
+    // Not drawn: every image is still in use (the frame is dropped), or the
+    // conversion failed.
+    if (obj->vk_ring_->Draw(buffer, info)) {
+      registrar->MarkTextureFrameAvailable(obj->m_texture_id);
+    }
+    registrar->TextureEndWork();
+    return;
+  }
+  if (!obj->shader_) {
+    return;
+  }
   const bool i420 = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_I420;
   // Zero copy where the context allows it: sample the decoder's dma-buf in
   // place.  A frame that cannot be imported takes the upload path below.
@@ -2325,15 +2308,12 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
   gst_caps_unref(caps);
   IHS_DEBUG("[VideoPlayer] original video width: {}, height: {}",
             user_data->info_.width, user_data->info_.height);
-  // Set to what the sink bin delivers: RGBA for the Vulkan path, NV12 for
-  // the GL shader.
-  const GstVideoFormat target =
-      user_data->vk_ring_ ? GST_VIDEO_FORMAT_RGBA : GST_VIDEO_FORMAT_NV12;
-  if (!gst_video_info_set_format(&user_data->info_, target,
+  // Set to what the sink bin delivers.
+  if (!gst_video_info_set_format(&user_data->info_, GST_VIDEO_FORMAT_NV12,
                                  static_cast<guint>(user_data->width_),
                                  static_cast<guint>(user_data->height_))) {
     ihs::log::error("[VideoPlayer] Failed to set the video info to target {}",
-                    user_data->FrameFormat());
+                    kFrameFormat);
   }
 }
 

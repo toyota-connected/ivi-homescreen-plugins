@@ -16,24 +16,78 @@
 
 #include "vk_frame_ring.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <type_traits>
 
-#include <ihs/platform_view.h>
+#include <gst/allocators/gstdmabuf.h>
 
-#include "plugins/common/common.h"
+#include "dmabuf_import.h"
+#include "logging/logging.h"
 
 namespace video_player_linux {
 
 namespace {
 
-// How long an upload may take before the frame is given up on.  An upload
-// is one buffer-to-image copy; this only bounds a wedged queue.  It runs
-// inside TextureBeginWork/EndWork, and shutdown waits at most 500 ms for open
-// work, so stay well below that.
-constexpr uint64_t kUploadTimeoutNs = 200'000'000;
-// How long teardown waits for an upload that timed out.
+// How long a conversion may take before the frame is given up on.  It is one
+// small dispatch; this only bounds a wedged queue.  It runs inside
+// TextureBeginWork/EndWork, and shutdown waits at most 500 ms for open work, so
+// stay well below that.
+constexpr uint64_t kConvertTimeoutNs = 200'000'000;
+// How long teardown waits for a conversion that timed out.
 constexpr uint64_t kTeardownWaitNs = 1'000'000'000;
+// Frames in a row that cannot be imported before it is no longer tried.
+constexpr int kMaxImportFailures = 10;
+
+constexpr uint32_t kNv12Shader[] =
+#include "shaders/nv12_to_rgba.inc"
+    ;
+constexpr uint32_t kI420Shader[] =
+#include "shaders/i420_to_rgba.inc"
+    ;
+
+// What the shader reads at once: where a plane starts and its stride have to
+// be multiples of it.
+constexpr uint32_t kReadSize = 16;
+
+// The shader's push constants.
+struct Params {
+  std::array<float, 4> base;
+  float y;
+  float v_r;
+  float u_g;
+  float v_g;
+  float u_b;
+  uint32_t unused;  // the shader's |size| starts at a multiple of 8
+  std::array<uint32_t, 2> size;
+  uint32_t y_start;
+  uint32_t y_stride;
+  uint32_t u_start;
+  uint32_t v_start;
+  uint32_t uv_stride;
+};
+// What every Vulkan device takes.
+static_assert(sizeof(Params) <= 128);
+
+GQuark BufferQuark() {
+  static const GQuark quark =
+      g_quark_from_static_string("video-player-vulkan-buffer");
+  return quark;
+}
+
+// Marks an import's memory as freed by the decoder.  |data| is the import's
+// flag, owned by the memory's qdata.
+void OnMemoryFreed(gpointer data) {
+  auto* gone = static_cast<std::shared_ptr<std::atomic<bool>>*>(data);
+  (*gone)->store(true);
+  delete gone;
+}
 
 }  // namespace
 
@@ -61,13 +115,32 @@ struct VkFrameRing::Fn {
   PFN_vkBeginCommandBuffer BeginCommandBuffer;
   PFN_vkEndCommandBuffer EndCommandBuffer;
   PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
-  PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
+  PFN_vkCreateImageView CreateImageView;
+  PFN_vkDestroyImageView DestroyImageView;
+  PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
+  PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
+  PFN_vkCreateDescriptorPool CreateDescriptorPool;
+  PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
+  PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
+  PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
+  PFN_vkCreateShaderModule CreateShaderModule;
+  PFN_vkDestroyShaderModule DestroyShaderModule;
+  PFN_vkCreatePipelineLayout CreatePipelineLayout;
+  PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
+  PFN_vkCreateComputePipelines CreateComputePipelines;
+  PFN_vkDestroyPipeline DestroyPipeline;
+  PFN_vkCmdBindPipeline CmdBindPipeline;
+  PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
+  PFN_vkCmdPushConstants CmdPushConstants;
+  PFN_vkCmdDispatch CmdDispatch;
   PFN_vkCreateFence CreateFence;
   PFN_vkDestroyFence DestroyFence;
   PFN_vkResetFences ResetFences;
   PFN_vkWaitForFences WaitForFences;
   PFN_vkGetFenceStatus GetFenceStatus;
   PFN_vkQueueSubmit QueueSubmit;
+  // Only for importing dma-bufs; may be null.
+  PFN_vkGetMemoryFdPropertiesKHR GetMemoryFdPropertiesKHR;
 };
 
 std::shared_ptr<VkFrameRing> VkFrameRing::Create(const uint32_t width,
@@ -141,7 +214,24 @@ bool VkFrameRing::Init() {
   IHS_VP_DEVICE_FN(BeginCommandBuffer);
   IHS_VP_DEVICE_FN(EndCommandBuffer);
   IHS_VP_DEVICE_FN(CmdPipelineBarrier);
-  IHS_VP_DEVICE_FN(CmdCopyBufferToImage);
+  IHS_VP_DEVICE_FN(CreateImageView);
+  IHS_VP_DEVICE_FN(DestroyImageView);
+  IHS_VP_DEVICE_FN(CreateDescriptorSetLayout);
+  IHS_VP_DEVICE_FN(DestroyDescriptorSetLayout);
+  IHS_VP_DEVICE_FN(CreateDescriptorPool);
+  IHS_VP_DEVICE_FN(DestroyDescriptorPool);
+  IHS_VP_DEVICE_FN(AllocateDescriptorSets);
+  IHS_VP_DEVICE_FN(UpdateDescriptorSets);
+  IHS_VP_DEVICE_FN(CreateShaderModule);
+  IHS_VP_DEVICE_FN(DestroyShaderModule);
+  IHS_VP_DEVICE_FN(CreatePipelineLayout);
+  IHS_VP_DEVICE_FN(DestroyPipelineLayout);
+  IHS_VP_DEVICE_FN(CreateComputePipelines);
+  IHS_VP_DEVICE_FN(DestroyPipeline);
+  IHS_VP_DEVICE_FN(CmdBindPipeline);
+  IHS_VP_DEVICE_FN(CmdBindDescriptorSets);
+  IHS_VP_DEVICE_FN(CmdPushConstants);
+  IHS_VP_DEVICE_FN(CmdDispatch);
   IHS_VP_DEVICE_FN(CreateFence);
   IHS_VP_DEVICE_FN(DestroyFence);
   IHS_VP_DEVICE_FN(ResetFences);
@@ -154,6 +244,22 @@ bool VkFrameRing::Init() {
     return false;
   }
 
+  const auto queue_families =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+          gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+  uint32_t family_count = 0;
+  std::vector<VkQueueFamilyProperties> families;
+  if (queue_families != nullptr) {
+    queue_families(physical_device_, &family_count, nullptr);
+    families.resize(family_count);
+    queue_families(physical_device_, &family_count, families.data());
+  }
+  if (queue_family_ >= families.size() ||
+      (families[queue_family_].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) {
+    ihs::log::error("[VideoPlayer] the Vulkan queue runs no compute shaders");
+    return false;
+  }
+
   VkCommandPoolCreateInfo pool_info{};
   pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
   pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -162,14 +268,148 @@ bool VkFrameRing::Init() {
     ihs::log::error("[VideoPlayer] vkCreateCommandPool failed");
     return false;
   }
+  if (!InitPipeline()) {
+    return false;  // the destructor frees what was made
+  }
   for (auto& slot : slots_) {
     if (!InitSlot(slot)) {
-      return false;  // the destructor frees what was made
+      return false;
     }
   }
-  ihs::log::info("[VideoPlayer] Vulkan textures: {}x{} RGBA, {} images", width_,
-                 height_, kSlots);
+  can_import_ = InitImport(ctx);
+  ihs::log::info(
+      "[VideoPlayer] Vulkan textures: {}x{} RGBA, {} images, converted on the "
+      "GPU; dma-buf import {}",
+      width_, height_, kSlots, can_import_ ? "on" : "off");
   return true;
+}
+
+bool VkFrameRing::InitPipeline() {
+  auto& f = *fn_;
+  std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+  bindings[0].binding = 0;
+  bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  bindings[0].descriptorCount = 1;
+  bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  bindings[1] = bindings[0];
+  bindings[1].binding = 1;
+  bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  VkDescriptorSetLayoutCreateInfo set_info{};
+  set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  set_info.bindingCount = static_cast<uint32_t>(bindings.size());
+  set_info.pBindings = bindings.data();
+
+  const std::array<VkDescriptorPoolSize, 2> sizes{{
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(kSlots)},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<uint32_t>(kSlots)},
+  }};
+  VkDescriptorPoolCreateInfo pool_info{};
+  pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+  pool_info.maxSets = static_cast<uint32_t>(kSlots);
+  pool_info.poolSizeCount = static_cast<uint32_t>(sizes.size());
+  pool_info.pPoolSizes = sizes.data();
+  if (f.CreateDescriptorSetLayout(device_, &set_info, nullptr, &set_layout_) !=
+          VK_SUCCESS ||
+      f.CreateDescriptorPool(device_, &pool_info, nullptr, &set_pool_) !=
+          VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] descriptor setup failed");
+    return false;
+  }
+
+  const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                  sizeof(Params)};
+  VkPipelineLayoutCreateInfo layout_info{};
+  layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  layout_info.setLayoutCount = 1;
+  layout_info.pSetLayouts = &set_layout_;
+  layout_info.pushConstantRangeCount = 1;
+  layout_info.pPushConstantRanges = &range;
+  if (f.CreatePipelineLayout(device_, &layout_info, nullptr,
+                             &pipeline_layout_) != VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] vkCreatePipelineLayout failed");
+    return false;
+  }
+  return true;
+}
+
+// Compiling takes most of a second on a small GPU, so only the format in use.
+VkPipeline VkFrameRing::PipelineFor(const bool nv12) {
+  auto& entry = pipelines_[nv12 ? 1 : 0];
+  if (entry.tried) {
+    return entry.pipeline;
+  }
+  entry.tried = true;
+  auto& f = *fn_;
+  VkShaderModuleCreateInfo module_info{};
+  module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  module_info.codeSize = nv12 ? sizeof(kNv12Shader) : sizeof(kI420Shader);
+  module_info.pCode = nv12 ? kNv12Shader : kI420Shader;
+  VkShaderModule shader = VK_NULL_HANDLE;
+  if (f.CreateShaderModule(device_, &module_info, nullptr, &shader) !=
+      VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] vkCreateShaderModule failed");
+    return VK_NULL_HANDLE;
+  }
+  VkComputePipelineCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  info.stage.module = shader;
+  info.stage.pName = "main";
+  info.layout = pipeline_layout_;
+  if (f.CreateComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
+                               &entry.pipeline) != VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] vkCreateComputePipelines failed");
+    entry.pipeline = VK_NULL_HANDLE;
+  }
+  f.DestroyShaderModule(device_, shader, nullptr);
+  return entry.pipeline;
+}
+
+bool VkFrameRing::InitImport(const IhsVulkanContext& ctx) {
+  const char* env = std::getenv("VIDEO_PLAYER_DMABUF");
+  if (env != nullptr && std::string_view(env) == "0") {
+    return false;
+  }
+  const auto enabled = [&ctx](const std::string_view name) {
+    for (size_t i = 0; i < ctx.device_extension_count; ++i) {
+      if (name == ctx.device_extensions[i]) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (ctx.api_version < VK_API_VERSION_1_1 ||
+      !enabled(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
+      !enabled(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+    return false;
+  }
+  if (enabled(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+    foreign_family_ = VK_QUEUE_FAMILY_FOREIGN_EXT;
+  }
+  const auto gipa =
+      reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx.get_instance_proc_addr);
+  const auto instance = static_cast<VkInstance>(ctx.instance);
+  const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+      gipa(instance, "vkGetDeviceProcAddr"));
+  const auto properties =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+          gipa(instance, "vkGetPhysicalDeviceExternalBufferProperties"));
+  fn_->GetMemoryFdPropertiesKHR =
+      reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+          gdpa(device_, "vkGetMemoryFdPropertiesKHR"));
+  if (properties == nullptr || fn_->GetMemoryFdPropertiesKHR == nullptr) {
+    return false;
+  }
+  VkPhysicalDeviceExternalBufferInfo want{};
+  want.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+  want.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  want.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  VkExternalBufferProperties got{};
+  got.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+  properties(physical_device_, &want, &got);
+  return (got.externalMemoryProperties.externalMemoryFeatures &
+          VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
 }
 
 namespace {
@@ -183,6 +423,11 @@ uint64_t HandleBits(Handle handle) {
   } else {
     return static_cast<uint64_t>(handle);
   }
+}
+
+// |bytes| rounded up to what the shader reads at once.
+constexpr uint32_t Aligned(const uint32_t bytes) {
+  return (bytes + kReadSize - 1) & ~(kReadSize - 1);
 }
 
 int32_t FindMemoryType(const VkPhysicalDeviceMemoryProperties& props,
@@ -214,8 +459,7 @@ bool VkFrameRing::InitSlot(Slot& slot) {
   image_info.arrayLayers = 1;
   image_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_info.usage =
-      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
   image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   if (f.CreateImage(device_, &image_info, nullptr, &slot.image) != VK_SUCCESS) {
@@ -242,10 +486,81 @@ bool VkFrameRing::InitSlot(Slot& slot) {
     return false;
   }
 
+  VkImageViewCreateInfo view_info{};
+  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_info.image = slot.image;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+  view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  VkDescriptorSetAllocateInfo set_info{};
+  set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  set_info.descriptorPool = set_pool_;
+  set_info.descriptorSetCount = 1;
+  set_info.pSetLayouts = &set_layout_;
+  if (f.CreateImageView(device_, &view_info, nullptr, &slot.view) !=
+          VK_SUCCESS ||
+      f.AllocateDescriptorSets(device_, &set_info, &slot.set) != VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] texture view or descriptor set failed");
+    return false;
+  }
+  VkDescriptorImageInfo target{};
+  target.imageView = slot.view;
+  target.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+  VkWriteDescriptorSet write{};
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = slot.set;
+  write.dstBinding = 1;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  write.pImageInfo = &target;
+  f.UpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+
+  VkCommandBufferAllocateInfo cmd_info{};
+  cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cmd_info.commandPool = pool_;
+  cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cmd_info.commandBufferCount = 1;
+  VkFenceCreateInfo fence_info{};
+  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  if (f.AllocateCommandBuffers(device_, &cmd_info, &slot.cmd) != VK_SUCCESS ||
+      f.CreateFence(device_, &fence_info, nullptr, &slot.fence) != VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] command buffer or fence creation failed");
+    return false;
+  }
+
+  slot.vk_image.struct_size = sizeof(FlutterDesktopVulkanImage);
+  slot.vk_image.image = HandleBits(slot.image);
+  slot.vk_image.format = VK_FORMAT_R8G8B8A8_UNORM;
+  slot.descriptor.struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor);
+  slot.descriptor.handle = &slot.vk_image;
+  slot.descriptor.width = width_;
+  slot.descriptor.height = height_;
+  slot.descriptor.visible_width = width_;
+  slot.descriptor.visible_height = height_;
+  slot.descriptor.format = kFlutterDesktopPixelFormatRGBA8888;
+  slot.descriptor.release_callback = &VkFrameRing::Release;
+  slot.descriptor.release_context = &slot;
+  return true;
+}
+
+bool VkFrameRing::InitStaging(Slot& slot) {
+  if (slot.mapped != nullptr) {
+    return true;
+  }
+  auto& f = *fn_;
+  if (slot.staging != VK_NULL_HANDLE) {
+    return false;  // failed before
+  }
+  VkPhysicalDeviceMemoryProperties props{};
+  f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
   VkBufferCreateInfo buffer_info{};
   buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  buffer_info.size = VkDeviceSize{width_} * height_ * 4;
-  buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  // Y, then U and V at half the size, each row a multiple of kReadSize.
+  // U and V take the most apart.
+  const VkDeviceSize chroma_row = Aligned((width_ + 1) / 2);
+  buffer_info.size = VkDeviceSize{Aligned(width_)} * height_ +
+                     2 * chroma_row * ((height_ + 1) / 2);
+  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   if (f.CreateBuffer(device_, &buffer_info, nullptr, &slot.staging) !=
       VK_SUCCESS) {
@@ -277,32 +592,6 @@ bool VkFrameRing::InitSlot(Slot& slot) {
     return false;
   }
   slot.mapped = static_cast<uint8_t*>(mapped);
-
-  VkCommandBufferAllocateInfo cmd_info{};
-  cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  cmd_info.commandPool = pool_;
-  cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cmd_info.commandBufferCount = 1;
-  VkFenceCreateInfo fence_info{};
-  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-  if (f.AllocateCommandBuffers(device_, &cmd_info, &slot.cmd) != VK_SUCCESS ||
-      f.CreateFence(device_, &fence_info, nullptr, &slot.fence) != VK_SUCCESS) {
-    ihs::log::error("[VideoPlayer] command buffer or fence creation failed");
-    return false;
-  }
-
-  slot.vk_image.struct_size = sizeof(FlutterDesktopVulkanImage);
-  slot.vk_image.image = HandleBits(slot.image);
-  slot.vk_image.format = VK_FORMAT_R8G8B8A8_UNORM;
-  slot.descriptor.struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor);
-  slot.descriptor.handle = &slot.vk_image;
-  slot.descriptor.width = width_;
-  slot.descriptor.height = height_;
-  slot.descriptor.visible_width = width_;
-  slot.descriptor.visible_height = height_;
-  slot.descriptor.format = kFlutterDesktopPixelFormatRGBA8888;
-  slot.descriptor.release_callback = &VkFrameRing::Release;
-  slot.descriptor.release_context = &slot;
   return true;
 }
 
@@ -312,7 +601,7 @@ VkFrameRing::~VkFrameRing() {
     return;
   }
   // The engine released every frame before the texture's unregistration
-  // completed, which is what destroys this ring.  An upload whose wait timed
+  // completed, which is what destroys this ring.  A conversion whose wait timed
   // out may still be running: give it a bounded wait, and if it has not
   // finished, leave its objects (and the pool its command buffer came from)
   // allocated rather than free memory the GPU may still write.
@@ -323,6 +612,9 @@ VkFrameRing::~VkFrameRing() {
       leaked = true;
       continue;
     }
+    if (slot.held != nullptr) {
+      gst_buffer_unref(slot.held);
+    }
     if (slot.fence != VK_NULL_HANDLE) {
       f.DestroyFence(device_, slot.fence, nullptr);
     }
@@ -331,6 +623,9 @@ VkFrameRing::~VkFrameRing() {
     }
     if (slot.staging_memory != VK_NULL_HANDLE) {
       f.FreeMemory(device_, slot.staging_memory, nullptr);  // unmaps too
+    }
+    if (slot.view != VK_NULL_HANDLE) {
+      f.DestroyImageView(device_, slot.view, nullptr);
     }
     if (slot.image != VK_NULL_HANDLE) {
       f.DestroyImage(device_, slot.image, nullptr);
@@ -341,54 +636,74 @@ VkFrameRing::~VkFrameRing() {
   }
   if (leaked) {
     ihs::log::error(
-        "[VideoPlayer] Vulkan upload still running at teardown; its buffers "
-        "are left allocated");
+        "[VideoPlayer] Vulkan conversion still running at teardown; its "
+        "buffers are left allocated");
     return;
+  }
+  for (const Import& import : imports_) {
+    DestroyImport(import);
+  }
+  for (const auto& entry : pipelines_) {
+    if (entry.pipeline != VK_NULL_HANDLE) {
+      f.DestroyPipeline(device_, entry.pipeline, nullptr);
+    }
+  }
+  if (pipeline_layout_ != VK_NULL_HANDLE) {
+    f.DestroyPipelineLayout(device_, pipeline_layout_, nullptr);
+  }
+  if (set_pool_ != VK_NULL_HANDLE) {
+    f.DestroyDescriptorPool(device_, set_pool_, nullptr);  // frees the sets
+  }
+  if (set_layout_ != VK_NULL_HANDLE) {
+    f.DestroyDescriptorSetLayout(device_, set_layout_, nullptr);
   }
   if (pool_ != VK_NULL_HANDLE) {
     f.DestroyCommandPool(device_, pool_, nullptr);  // frees the buffers
   }
 }
 
-bool VkFrameRing::Upload(const uint8_t* rgba, const size_t stride) {
-  const size_t row_bytes = size_t{width_} * 4;
-  if (rgba == nullptr || stride < row_bytes) {
+int VkFrameRing::FreeSlot() {
+  std::scoped_lock lock(mutex_);
+  int free = -1;
+  for (int i = 0; i < static_cast<int>(kSlots); ++i) {
+    Slot& slot = slots_[static_cast<size_t>(i)];
+    // A conversion that timed out is over once its fence has signaled; until
+    // then the frame, the image and the command buffer are the GPU's.
+    if (slot.in_flight &&
+        fn_->GetFenceStatus(device_, slot.fence) == VK_SUCCESS) {
+      slot.in_flight = false;
+      gst_clear_buffer(&slot.held);
+    }
+    if (free < 0 && i != current_ && slot.engine_refs == 0 && !slot.in_flight) {
+      free = i;
+    }
+  }
+  return free;
+}
+
+bool VkFrameRing::Draw(GstBuffer* buffer, const GstVideoInfo& info) {
+  const GstVideoFormat format = GST_VIDEO_INFO_FORMAT(&info);
+  if ((format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420) ||
+      static_cast<uint32_t>(GST_VIDEO_INFO_WIDTH(&info)) != width_ ||
+      static_cast<uint32_t>(GST_VIDEO_INFO_HEIGHT(&info)) != height_) {
     return false;
   }
-  int index = -1;
-  {
-    std::scoped_lock lock(mutex_);
-    for (int i = 0; i < static_cast<int>(kSlots); ++i) {
-      Slot& candidate = slots_[static_cast<size_t>(i)];
-      if (i == current_ || candidate.engine_refs != 0) {
-        continue;
-      }
-      // An upload that timed out is reusable once its fence has signaled;
-      // until then its staging buffer and command buffer are the GPU's.
-      if (candidate.in_flight) {
-        if (fn_->GetFenceStatus(device_, candidate.fence) != VK_SUCCESS) {
-          continue;
-        }
-        candidate.in_flight = false;
-      }
-      index = i;
-      break;
-    }
-    if (index < 0) {
-      return false;  // every other image is held or still uploading: drop it
-    }
+  const int index = FreeSlot();
+  if (index < 0) {
+    return false;  // every other image is held or being written: drop it
   }
   Slot& slot = slots_[static_cast<size_t>(index)];
 
-  if (stride == row_bytes) {
-    std::memcpy(slot.mapped, rgba, row_bytes * height_);
+  Layout layout;
+  layout.uv_step = format == GST_VIDEO_FORMAT_NV12 ? 2 : 1;
+  const GstVideoColorimetry& color = GST_VIDEO_INFO_COLORIMETRY(&info);
+  bool ok = false;
+  if (const Import* import = ImportFrame(buffer, info, layout)) {
+    ok = Convert(slot, import->buffer, layout, color, buffer);
   } else {
-    for (uint32_t y = 0; y < height_; ++y) {
-      std::memcpy(slot.mapped + y * row_bytes, rgba + y * stride, row_bytes);
-    }
+    ok = CopyFrame(buffer, info, slot, layout) &&
+         Convert(slot, slot.staging, layout, color, nullptr);
   }
-  const bool ok = RecordAndSubmit(slot);
-
   if (ok) {
     std::scoped_lock lock(mutex_);
     current_ = index;
@@ -396,8 +711,307 @@ bool VkFrameRing::Upload(const uint8_t* rgba, const size_t stride) {
   return ok;
 }
 
-bool VkFrameRing::RecordAndSubmit(Slot& slot) {
+const VkFrameRing::Import* VkFrameRing::ImportFrame(GstBuffer* buffer,
+                                                    const GstVideoInfo& info,
+                                                    Layout& layout) {
+  if (!can_import_) {
+    return nullptr;
+  }
+  // One dma-buf with all the planes, which is what a decoder hands over.
+  if (gst_buffer_n_memory(buffer) != 1) {
+    return nullptr;
+  }
+  GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
+  if (!gst_is_dmabuf_memory(memory)) {
+    return nullptr;
+  }
+  const int fd = gst_dmabuf_memory_get_fd(memory);
+  struct stat st {};
+  const off_t held = lseek(fd, 0, SEEK_END);
+  if (held <= 0 || fstat(fd, &st) != 0) {
+    return nullptr;
+  }
+
+  // Each plane's place: GstVideoMeta when the decoder padded or offset its
+  // planes, the negotiated layout otherwise.  The shader reads what it is
+  // told to, so nothing may reach past the end.
+  const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
+  const bool nv12 = layout.uv_step == 2;
+  std::array<uint64_t, 3> start{};
+  std::array<uint64_t, 3> stride{};
+  const uint64_t cw = (width_ + 1) / 2;
+  const uint64_t ch = (height_ + 1) / 2;
+  layout.end = 0;
+  for (guint p = 0; p < (nv12 ? 2U : 3U); ++p) {
+    const gint plane_stride = meta != nullptr
+                                  ? meta->stride[p]
+                                  : GST_VIDEO_INFO_PLANE_STRIDE(&info, p);
+    const uint64_t offset = meta != nullptr
+                                ? meta->offset[p]
+                                : GST_VIDEO_INFO_PLANE_OFFSET(&info, p);
+    const uint64_t row = p == 0 ? width_ : cw * layout.uv_step;
+    const uint64_t rows = p == 0 ? height_ : ch;
+    if (plane_stride < 0 || static_cast<uint64_t>(plane_stride) < row ||
+        offset > static_cast<uint64_t>(held)) {
+      return nullptr;
+    }
+    stride[p] = static_cast<uint64_t>(plane_stride);
+    start[p] = memory->offset + offset;
+    layout.end = std::max(layout.end, start[p] + stride[p] * (rows - 1) + row);
+  }
+  if (nv12) {
+    start[2] = start[1];
+  } else if (stride[1] != stride[2]) {
+    return nullptr;
+  }
+  for (const uint64_t v :
+       {start[0], start[1], start[2], stride[0], stride[1]}) {
+    if (v % kReadSize != 0) {
+      return nullptr;
+    }
+  }
+  const uint64_t size = static_cast<uint64_t>(held) & ~uint64_t{kReadSize - 1};
+  if (layout.end > size || size > UINT32_MAX) {
+    return nullptr;
+  }
+  for (size_t p = 0; p < start.size(); ++p) {
+    layout.start[p] = static_cast<uint32_t>(start[p]);
+  }
+  layout.y_stride = static_cast<uint32_t>(stride[0]);
+  layout.uv_stride = static_cast<uint32_t>(stride[1]);
+
+  // Buffers on memory the decoder has freed (a new pool, a flush) pin it.
+  // The GPU is done with every one unless a conversion timed out.
+  const bool idle = std::none_of(slots_.begin(), slots_.end(),
+                                 [](const Slot& s) { return s.in_flight; });
+  if (idle) {
+    for (auto it = imports_.begin(); it != imports_.end();) {
+      if (it->gone->load()) {
+        DestroyImport(*it);
+        it = imports_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (Import& import : imports_) {
+    if (import.dev == static_cast<uint64_t>(st.st_dev) &&
+        import.ino == static_cast<uint64_t>(st.st_ino) && import.size == size &&
+        !import.gone->load()) {
+      import.last_used = ++tick_;
+      return &import;
+    }
+  }
+  if (imports_.size() >= kMaxImports) {
+    if (!idle) {
+      return nullptr;
+    }
+    const auto oldest = std::min_element(imports_.begin(), imports_.end(),
+                                         [](const Import& a, const Import& b) {
+                                           return a.last_used < b.last_used;
+                                         });
+    DestroyImport(*oldest);
+    imports_.erase(oldest);
+  }
+
+  Import import;
+  if (!CreateImport(fd, size, import)) {
+    DestroyImport(import);
+    if (++import_failures_ >= kMaxImportFailures) {
+      ihs::log::warn("[VideoPlayer] dma-buf import disabled for this player");
+      can_import_ = false;
+    }
+    return nullptr;
+  }
+  import_failures_ = 0;
+  import.dev = static_cast<uint64_t>(st.st_dev);
+  import.ino = static_cast<uint64_t>(st.st_ino);
+  import.size = size;
+  import.last_used = ++tick_;
+  import.gone = std::make_shared<std::atomic<bool>>(false);
+  // Replaces (and so marks gone) an older entry for the same memory.
+  gst_mini_object_set_qdata(GST_MINI_OBJECT_CAST(memory), BufferQuark(),
+                            new std::shared_ptr<std::atomic<bool>>(import.gone),
+                            OnMemoryFreed);
+  if (!logged_import_) {
+    logged_import_ = true;
+    ihs::log::info(
+        "[VideoPlayer] Vulkan: reading the decoder's {} frames in place",
+        GST_VIDEO_INFO_NAME(&info));
+  }
+  imports_.push_back(std::move(import));
+  return &imports_.back();
+}
+
+bool VkFrameRing::CreateImport(const int fd,
+                               const VkDeviceSize size,
+                               Import& import) {
   auto& f = *fn_;
+  VkExternalMemoryBufferCreateInfo external{};
+  external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+  external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  VkBufferCreateInfo buffer_info{};
+  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  buffer_info.pNext = &external;
+  buffer_info.size = size;
+  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VkMemoryFdPropertiesKHR fd_props{};
+  fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+  VkResult rc = f.CreateBuffer(device_, &buffer_info, nullptr, &import.buffer);
+  if (rc == VK_SUCCESS) {
+    rc = f.GetMemoryFdPropertiesKHR(
+        device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
+  }
+  if (rc != VK_SUCCESS) {
+    ihs::log::warn("[VideoPlayer] dma-buf import failed ({}); copying instead",
+                   static_cast<int>(rc));
+    return false;
+  }
+  VkMemoryRequirements req{};
+  f.GetBufferMemoryRequirements(device_, import.buffer, &req);
+  VkPhysicalDeviceMemoryProperties props{};
+  f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
+  const int32_t type =
+      FindMemoryType(props, req.memoryTypeBits & fd_props.memoryTypeBits, 0);
+  // On success the device owns the descriptor it is given.
+  const int own = type < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (own < 0) {
+    ihs::log::warn("[VideoPlayer] dma-buf import: no memory type; copying");
+    return false;
+  }
+  // The dedicated allocation comes first in the chain: VeriSilicon sees it
+  // only there, and otherwise imports, without an error, memory that is not
+  // the dma-buf's.
+  VkImportMemoryFdInfoKHR import_info{};
+  import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+  import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  import_info.fd = own;
+  VkMemoryDedicatedAllocateInfo dedicated{};
+  dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+  dedicated.pNext = &import_info;
+  dedicated.buffer = import.buffer;
+  VkMemoryAllocateInfo alloc{};
+  alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  alloc.pNext = &dedicated;
+  alloc.allocationSize = req.size;
+  alloc.memoryTypeIndex = static_cast<uint32_t>(type);
+  rc = f.AllocateMemory(device_, &alloc, nullptr, &import.memory);
+  if (rc != VK_SUCCESS) {
+    close(own);
+  } else {
+    rc = f.BindBufferMemory(device_, import.buffer, import.memory, 0);
+  }
+  if (rc != VK_SUCCESS) {
+    ihs::log::warn(
+        "[VideoPlayer] dma-buf import failed ({}): {} bytes, the device wants "
+        "{}; copying instead",
+        static_cast<int>(rc), size, req.size);
+    return false;
+  }
+  return true;
+}
+
+void VkFrameRing::DestroyImport(const Import& import) {
+  if (import.buffer != VK_NULL_HANDLE) {
+    fn_->DestroyBuffer(device_, import.buffer, nullptr);
+  }
+  if (import.memory != VK_NULL_HANDLE) {
+    fn_->FreeMemory(device_, import.memory, nullptr);  // closes its descriptor
+  }
+}
+
+bool VkFrameRing::CopyFrame(GstBuffer* buffer,
+                            const GstVideoInfo& info,
+                            Slot& slot,
+                            Layout& layout) {
+  if (!InitStaging(slot)) {
+    return false;
+  }
+  GstVideoFrame frame;
+  if (!gst_video_frame_map(&frame, &info, buffer, GST_MAP_READ)) {
+    ihs::log::error("[VideoPlayer] Cannot read video frame out from buffer");
+    return false;
+  }
+  const uint32_t cw = (width_ + 1) / 2;
+  const uint32_t ch = (height_ + 1) / 2;
+  size_t at = 0;
+  for (guint p = 0; p < GST_VIDEO_FRAME_N_PLANES(&frame); ++p) {
+    const uint32_t row = p == 0 ? width_ : cw * layout.uv_step;
+    const uint32_t rows = p == 0 ? height_ : ch;
+    const size_t to_stride = Aligned(row);
+    const auto stride = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, p);
+    const auto* from =
+        static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, p));
+    layout.start[p] = static_cast<uint32_t>(at);
+    if (static_cast<size_t>(stride) == to_stride && to_stride == row) {
+      std::memcpy(slot.mapped + at, from, to_stride * rows);
+    } else {
+      for (uint32_t y = 0; y < rows; ++y) {
+        std::memcpy(slot.mapped + at + y * to_stride,
+                    from + static_cast<ptrdiff_t>(y) * stride, row);
+      }
+    }
+    at += to_stride * rows;
+  }
+  gst_video_frame_unmap(&frame);
+  if (layout.uv_step == 2) {
+    layout.start[2] = layout.start[1];
+  }
+  layout.y_stride = Aligned(width_);
+  layout.uv_stride = Aligned(cw * layout.uv_step);
+  if (!logged_copy_) {
+    logged_copy_ = true;
+    ihs::log::info("[VideoPlayer] Vulkan: copying {} frames to the GPU",
+                   GST_VIDEO_INFO_NAME(&info));
+  }
+  return true;
+}
+
+bool VkFrameRing::Convert(Slot& slot,
+                          VkBuffer source,
+                          const Layout& layout,
+                          const GstVideoColorimetry& color,
+                          GstBuffer* held) {
+  VkPipeline pipeline = PipelineFor(layout.uv_step == 2);
+  if (pipeline == VK_NULL_HANDLE) {
+    return false;
+  }
+  auto& f = *fn_;
+  VkDescriptorBufferInfo frame{};
+  frame.buffer = source;
+  frame.range = VK_WHOLE_SIZE;
+  VkWriteDescriptorSet write{};
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = slot.set;
+  write.dstBinding = 0;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write.pBufferInfo = &frame;
+  f.UpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+
+  std::array<float, 9> matrix{};
+  std::array<float, 3> offset{};
+  dmabuf_import::YuvToRgb(color, matrix, offset);
+  Params params{};
+  // For samples as bytes, with the offsets multiplied out.  The matrix is by
+  // columns, and has no U in red and no V in blue.
+  for (size_t i = 0; i < 3; ++i) {
+    params.base[i] = -(matrix[i] * offset[0] + matrix[3 + i] * offset[1] +
+                       matrix[6 + i] * offset[2]);
+  }
+  params.y = matrix[0] / 255.0f;
+  params.v_r = matrix[6] / 255.0f;
+  params.u_g = matrix[4] / 255.0f;
+  params.v_g = matrix[7] / 255.0f;
+  params.u_b = matrix[5] / 255.0f;
+  params.size = {width_, height_};
+  params.y_start = layout.start[0] / kReadSize;
+  params.y_stride = layout.y_stride / kReadSize;
+  params.u_start = layout.start[1] / kReadSize;
+  params.v_start = layout.start[2] / kReadSize;
+  params.uv_stride = layout.uv_stride / kReadSize;
+
   if (f.ResetFences(device_, 1, &slot.fence) != VK_SUCCESS ||
       f.ResetCommandBuffer(slot.cmd, 0) != VK_SUCCESS) {
     return false;
@@ -409,36 +1023,54 @@ bool VkFrameRing::RecordAndSubmit(Slot& slot) {
     return false;
   }
 
-  VkImageMemoryBarrier to_dst{};
-  to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  // The decoder wrote its memory outside Vulkan: take it over, and give it
+  // back after.  A copy needs neither; submitting makes host writes visible.
+  VkBufferMemoryBarrier acquire{};
+  acquire.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+  acquire.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  acquire.srcQueueFamilyIndex = foreign_family_;
+  acquire.dstQueueFamilyIndex = queue_family_;
+  acquire.buffer = source;
+  acquire.size = VK_WHOLE_SIZE;
+  VkBufferMemoryBarrier release = acquire;
+  release.srcAccessMask = 0;
+  release.dstAccessMask = 0;
+  release.srcQueueFamilyIndex = queue_family_;
+  release.dstQueueFamilyIndex = foreign_family_;
+  const uint32_t buffers = held != nullptr ? 1 : 0;
+
+  VkImageMemoryBarrier to_write{};
+  to_write.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
   // The whole image is overwritten, so its old contents can be discarded.
   // The engine has released it and its sampling work has retired.
-  to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-  to_dst.srcAccessMask = 0;
-  to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  to_dst.image = slot.image;
-  to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  to_write.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  to_write.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  to_write.srcAccessMask = 0;
+  to_write.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  to_write.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_write.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_write.image = slot.image;
+  to_write.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   f.CmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                       nullptr, 1, &to_dst);
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                       buffers, &acquire, 1, &to_write);
 
-  VkBufferImageCopy region{};
-  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  region.imageExtent = {width_, height_, 1};
-  f.CmdCopyBufferToImage(slot.cmd, slot.staging, slot.image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  f.CmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+  f.CmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          pipeline_layout_, 0, 1, &slot.set, 0, nullptr);
+  f.CmdPushConstants(slot.cmd, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                     sizeof(params), &params);
+  // Groups of 8x8 invocations of 16x2 pixels, as the shader has them.
+  f.CmdDispatch(slot.cmd, (width_ + 127) / 128, (height_ + 15) / 16, 1);
 
-  VkImageMemoryBarrier to_read = to_dst;
-  to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  VkImageMemoryBarrier to_read = to_write;
+  to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
   to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  f.CmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
-                       nullptr, 1, &to_read);
+  f.CmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                       buffers, &release, 1, &to_read);
   if (f.EndCommandBuffer(slot.cmd) != VK_SUCCESS) {
     return false;
   }
@@ -453,22 +1085,19 @@ bool VkFrameRing::RecordAndSubmit(Slot& slot) {
     ihs::log::error("[VideoPlayer] vkQueueSubmit failed");
     return false;
   }
-  {
+  // The engine samples with no further synchronization, so the image must be
+  // complete before the frame is marked available.
+  const bool done = f.WaitForFences(device_, 1, &slot.fence, VK_TRUE,
+                                    kConvertTimeoutNs) == VK_SUCCESS;
+  if (!done) {
+    // FreeSlot will not hand this slot out until its fence signals, and
+    // teardown waits for it.  Until then the decoder must not reuse the frame.
+    ihs::log::error("[VideoPlayer] Vulkan conversion did not complete");
     std::scoped_lock lock(mutex_);
     slot.in_flight = true;
+    slot.held = held != nullptr ? gst_buffer_ref(held) : nullptr;
   }
-  // The engine samples with no further synchronization, so the copy must be
-  // complete before the frame is marked available.
-  if (f.WaitForFences(device_, 1, &slot.fence, VK_TRUE, kUploadTimeoutNs) !=
-      VK_SUCCESS) {
-    // Left in flight: Upload will not reuse this slot until its fence
-    // signals, and teardown waits for it.
-    ihs::log::error("[VideoPlayer] Vulkan upload did not complete");
-    return false;
-  }
-  std::scoped_lock lock(mutex_);
-  slot.in_flight = false;
-  return true;
+  return done;
 }
 
 const FlutterDesktopGpuSurfaceDescriptor* VkFrameRing::Acquire() {
