@@ -43,6 +43,7 @@ std::string Pick(const std::vector<std::string>& names,
 void ForgetOutputs();
 
 // A new |name| element with |device| set, floating; null if there is none.
+// It waits for the clock, whatever the element's default: see fakesink.
 GstElement* Make(const std::string& name, const char* device);
 
 // Notes whether the local audio device, under every sink that is not a sound

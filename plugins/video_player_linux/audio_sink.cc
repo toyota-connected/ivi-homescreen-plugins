@@ -378,6 +378,14 @@ GstElement* Make(const std::string& name, const char* device) {
       g_object_class_find_property(G_OBJECT_GET_CLASS(element), "device")) {
     g_object_set(element, "device", device, nullptr);
   }
+  // A sink that does not wait for the clock takes audio as fast as it is
+  // decoded: fakesink, named for a silent test.  The pipeline then reports the
+  // audio's position, minutes ahead of the picture or already at the end.
+  // The sinks for real devices wait already.
+  if (element &&
+      g_object_class_find_property(G_OBJECT_GET_CLASS(element), "sync")) {
+    g_object_set(element, "sync", TRUE, nullptr);
+  }
   return element;
 }
 

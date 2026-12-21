@@ -129,7 +129,9 @@ video. Its `slave-method=resample` would correct it, but makes the pitch waver.
 
 Environment variables:
 
-* `VIDEO_PLAYER_AUDIO_SINK` names a sink element to try first.
+* `VIDEO_PLAYER_AUDIO_SINK` names a sink element to try first.  `fakesink`
+  plays without sound; it is made to wait for the clock, so position and speed
+  read as they do with a device.
 * `VIDEO_PLAYER_AUDIO_DEVICE` sets the sink's `device` (an ALSA PCM name for
   `alsasink`).
 * `VIDEO_PLAYER_AUDIO_PROVIDE_CLOCK=0` paces playback by the system clock with
