@@ -1,5 +1,23 @@
 # Changelog
 
+## v3.0.7
+
+Fixes for `audioplayers_linux`, `video_player_linux` and the shared GLib
+loop. Update if an app plays sound with audioplayers 6.8, or if a shell
+logs GLib criticals or hangs on exit.
+
+- `audioplayers_linux` answers `setAudioContext` on a player, as upstream
+  audioplayers_linux 4.3.0 does. audioplayers 6.8 sends it before each sound;
+  without it a flame_audio game played nothing. `init` now disposes the
+  players, and `emitError` keeps its message (#340)
+- the shared GLib loop no longer logs two GLib criticals at every exit, and no
+  longer hangs on exit when the shell shuts down before the loop's thread has
+  started. This affects any shell built with `video_player_linux`,
+  `audioplayers_linux` or `secure_storage` (#337)
+- `video_player_linux`: a silent run with `VIDEO_PLAYER_AUDIO_SINK=fakesink`
+  plays in real time, so the position and speed read from it are right.
+  Playback on a real device was not affected (#338)
+
 ## v3.0.6
 
 One fix for `video_player_linux`, and a correction to its docs. Update if an
