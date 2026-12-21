@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.0.6
+
+One fix for `video_player_linux`, and a correction to its docs. Update if an
+app plays video on a Vulkan backend on a Raspberry Pi 4.
+
+- with a Vulkan backend, the GPU conversion uses the work size that suits the
+  GPU. On a Raspberry Pi 4 a 1080p frame takes 23 ms instead of 36, and 1080p30
+  H.264 plays at full speed with DRM Vulkan instead of about 0.8x. Other GPUs
+  are unchanged. `VIDEO_PLAYER_VK_GROUP` overrides the choice, for trying sizes
+  on another GPU (#335)
+- the README and the v3.0.5 notes gave the 1080p speed under Wayland on an
+  i.MX 8M Plus wrong; it is about 0.9x (#334)
+
 ## v3.0.5
 
 Three fixes for `video_player_linux`. Update if an app plays video on a Vulkan
