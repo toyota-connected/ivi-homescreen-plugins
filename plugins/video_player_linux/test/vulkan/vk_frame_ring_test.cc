@@ -281,6 +281,8 @@ struct Case {
   const char* colorimetry;
   bool dmabuf;
   const char* group = nullptr;  // VIDEO_PLAYER_VK_GROUP
+  // Picture settings, applied in the conversion.
+  video_player_linux::dmabuf_import::Balance balance{};
 };
 
 class VkFrameRingTest : public testing::TestWithParam<Case> {
@@ -376,7 +378,7 @@ TEST_P(VkFrameRingTest, ConvertsLikeTheFormula) {
   ASSERT_NE(ring, nullptr);
   // More frames than images, so that every one is used again.
   for (int i = 0; i < 5; ++i) {
-    ASSERT_TRUE(ring->Draw(buffer, info));
+    ASSERT_TRUE(ring->Draw(buffer, info, c.balance));
   }
   const std::vector<uint8_t> got = Read(*ring);
   gst_buffer_unref(buffer);
@@ -386,6 +388,7 @@ TEST_P(VkFrameRingTest, ConvertsLikeTheFormula) {
   std::array<float, 3> o{};
   video_player_linux::dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&info),
                                               m, o);
+  video_player_linux::dmabuf_import::ApplyBalance(c.balance, m, o);
   const auto chroma = [&](const int plane, int x, int y) {
     x = std::clamp(x, 0, cw - 1);
     y = std::clamp(y, 0, ch - 1);
@@ -449,7 +452,54 @@ INSTANTIATE_TEST_SUITE_P(
         // last group.
         Case{GST_VIDEO_FORMAT_NV12, 101, 67, 27, 5, "bt709", false, "16x16"},
         Case{GST_VIDEO_FORMAT_I420, 101, 67, 13, 3, "bt709", false, "4x2"},
-        Case{GST_VIDEO_FORMAT_NV12, 250, 66, 6, 1, "bt709", true, "1x1"}));
+        Case{GST_VIDEO_FORMAT_NV12, 250, 66, 6, 1, "bt709", true, "1x1"},
+        // Picture settings: without a hue, then with one, which takes the
+        // other shader.
+        Case{GST_VIDEO_FORMAT_NV12,
+             101,
+             67,
+             27,
+             5,
+             "bt709",
+             false,
+             nullptr,
+             {0.15f, 1.3f, 0.6f, 0.0f}},
+        Case{GST_VIDEO_FORMAT_I420,
+             64,
+             48,
+             0,
+             0,
+             "bt709",
+             false,
+             nullptr,
+             {-0.1f, 0.8f, 1.4f, 0.0f}},
+        Case{GST_VIDEO_FORMAT_NV12,
+             101,
+             67,
+             27,
+             5,
+             "bt709",
+             false,
+             nullptr,
+             {0.0f, 1.0f, 1.0f, 0.3f}},
+        Case{GST_VIDEO_FORMAT_I420,
+             101,
+             67,
+             13,
+             3,
+             "bt601",
+             false,
+             nullptr,
+             {0.1f, 1.2f, 0.7f, -0.6f}},
+        Case{GST_VIDEO_FORMAT_NV12,
+             256,
+             130,
+             0,
+             6,
+             "bt709",
+             true,
+             nullptr,
+             {0.0f, 1.0f, 1.0f, 1.0f}}));
 
 // Planes that reach past the end of the dma-buf are not read by the GPU.
 TEST_F(VkFrameRingTest, RefusesPlanesPastTheEnd) {

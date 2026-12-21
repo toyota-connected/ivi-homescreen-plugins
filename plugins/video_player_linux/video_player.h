@@ -247,7 +247,6 @@ class VideoPlayer {
   GstElement* audio_scaletempo_{};  // time-stretch for playback rate changes
   GstElement* audio_capsfilter_{};
   GstElement* equalizer_{};     // optional, inserted on first SetEqualizer
-  GstElement* videobalance_{};  // optional, inserted on first SetVideoBalance
   GstElement* frame_filter_{};  // sets what videoconvert converts to
 
   // What the app asked for, kept for a new audio sink.  Set on the platform
@@ -263,8 +262,11 @@ class VideoPlayer {
   void ApplyAudioSettings(const AudioSettings& settings);
   void InsertEqualizer();
   void SetEqualizerBands(const std::vector<double>& bands);
-  void InsertVideoBalance();
   void SetBalance(const VideoBalance& balance);
+  // The picture settings for the next frame drawn.  Any thread.
+  dmabuf_import::Balance DrawBalance();
+  std::mutex balance_mutex_;
+  dmabuf_import::Balance draw_balance_;
 
   gulong handoff_handler_id_{};
   gulong preroll_handler_id_{};
@@ -347,8 +349,8 @@ class VideoPlayer {
   // Runs |change| with the pipeline in READY, where elements can be added or
   // replaced, and goes on from the same position.  context_'s thread.
   void Restart(const std::function<void()>& change);
-  // Decodes the paused picture again, so that it passes through videobalance
-  // with its new settings.  context_'s thread.
+  // Decodes the paused picture again, so that it is drawn with its new
+  // picture settings.  context_'s thread.
   void Redraw();
   // Where Restart or Redraw will go on from, or -1.  Meanwhile this is the
   // position: the pipeline has none, and could not take a seek.

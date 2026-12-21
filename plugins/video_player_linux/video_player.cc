@@ -38,7 +38,6 @@
 
 #include <gst/audio/audio.h>
 #include <gst/tag/tag.h>
-#include <gst/video/colorbalance.h>
 
 #include <backend/backend.h>
 #include <plugins/common/common.h>
@@ -666,7 +665,7 @@ void VideoPlayer::ReleasePipeline() {
   // The rest went with the pipeline that owned them.
   sink_ = hw_convert_ = video_convert_ = video_scale_ = pipeline_ = nullptr;
   audio_bin_ = audio_convert_ = audio_resample_ = audio_scaletempo_ = nullptr;
-  audio_capsfilter_ = equalizer_ = videobalance_ = frame_filter_ = nullptr;
+  audio_capsfilter_ = equalizer_ = frame_filter_ = nullptr;
 
   {
     std::lock_guard event_lock(event_mutex_);
@@ -1197,7 +1196,7 @@ void VideoPlayer::Restart(const std::function<void()>& change) {
 }
 
 void VideoPlayer::Redraw() {
-  // A seek in progress may have its frame past videobalance already.
+  // A seek in progress may have drawn its frame already.
   gst_element_get_state(playbin_, nullptr, nullptr, 2 * GST_SECOND);
   GstSample* sample = nullptr;
   if (!is_live_) {
@@ -1276,22 +1275,16 @@ gboolean VideoPlayer::OnSettings(gpointer user_data) {
                            audio.preset != self->audio_applied_.preset ||
                            audio.mix != self->audio_applied_.mix ||
                            (!audio.equalizer.empty() && !self->equalizer_));
-  const bool add_balance = balance && !self->videobalance_;
   const bool balance_changed = !(balance == self->balance_applied_);
   if (balance_changed) {
     self->SetBalance(*balance);
     self->balance_applied_ = balance;
   }
-  if (audio_changed || add_balance) {
-    self->Restart([&] {
-      if (audio_changed) {
-        self->ApplyAudioSettings(audio);
-      }
-      if (add_balance) {
-        self->InsertVideoBalance();
-      }
-    });
-  } else if (balance_changed && self->target_state_ != GST_STATE_PLAYING) {
+  if (audio_changed) {
+    self->Restart([&] { self->ApplyAudioSettings(audio); });
+  }
+  // A playing video shows the settings with its next frame.
+  if (balance_changed && self->target_state_ != GST_STATE_PLAYING) {
     self->Redraw();
   }
   if (self->equalizer_ && !audio.equalizer.empty()) {
@@ -1911,7 +1904,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
     }
     // Not drawn: every image is still in use (the frame is dropped), or the
     // conversion failed.
-    if (obj->vk_ring_->Draw(buffer, info)) {
+    if (obj->vk_ring_->Draw(buffer, info, obj->DrawBalance())) {
       registrar->MarkTextureFrameAvailable(obj->m_texture_id);
     }
     registrar->TextureEndWork();
@@ -1937,12 +1930,17 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
       bool ok = false;
       if (tex != 0) {
         if (obj->dmabuf_import_->mode() == dmabuf_import::Mode::kExternal) {
-          ok = obj->shader_->draw_external(tex);
+          std::array<float, 9> matrix{};
+          std::array<float, 3> offset{};
+          dmabuf_import::RgbBalance(GST_VIDEO_INFO_COLORIMETRY(&info),
+                                    obj->DrawBalance(), matrix, offset);
+          ok = obj->shader_->draw_external(tex, matrix.data(), offset.data());
         } else {
           std::array<float, 9> matrix{};
           std::array<float, 3> offset{};
           dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&info), matrix,
                                   offset);
+          dmabuf_import::ApplyBalance(obj->DrawBalance(), matrix, offset);
           ok = i420
                    ? obj->shader_->draw_planes3(tex, frame.tex[1], frame.tex[2],
                                                 matrix.data(), offset.data())
@@ -2047,6 +2045,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
       std::array<float, 3> offset{};
       dmabuf_import::YuvToRgb(GST_VIDEO_INFO_COLORIMETRY(&info), matrix,
                               offset);
+      dmabuf_import::ApplyBalance(obj->DrawBalance(), matrix, offset);
       obj->shader_->draw_core(matrix.data(), offset.data());
 
       // When double-buffered, blit back→front to avoid tearing
@@ -2932,44 +2931,20 @@ void VideoPlayer::SetVideoBalance(double brightness,
 }
 
 void VideoPlayer::SetBalance(const VideoBalance& balance) {
-  // Through playbin, which hands its own values to the element each time the
-  // pipeline starts.  A channel goes from -1000 to 1000.
-  const std::map<std::string_view, double> values = {
-      {"BRIGHTNESS", balance.brightness},
-      {"CONTRAST", balance.contrast - 1.0},
-      {"SATURATION", balance.saturation - 1.0},
-      {"HUE", balance.hue}};
-  auto* control = GST_COLOR_BALANCE(playbin_);
-  for (const GList* item = gst_color_balance_list_channels(control); item;
-       item = item->next) {
-    auto* channel = static_cast<GstColorBalanceChannel*>(item->data);
-    const auto value = values.find(channel->label);
-    if (value != values.end()) {
-      gst_color_balance_set_value(
-          control, channel,
-          static_cast<gint>(
-              std::lround(std::clamp(value->second, -1.0, 1.0) * 1000)));
-    }
-  }
+  // Applied where each frame is converted to RGB, on the GPU: no element in
+  // the pipeline, so no copy of the frame and no restart to add one.
+  const dmabuf_import::Balance next{
+      static_cast<float>(std::clamp(balance.brightness, -1.0, 1.0)),
+      static_cast<float>(std::clamp(balance.contrast, 0.0, 2.0)),
+      static_cast<float>(std::clamp(balance.saturation, 0.0, 2.0)),
+      static_cast<float>(std::clamp(balance.hue, -1.0, 1.0))};
+  std::lock_guard lock(balance_mutex_);
+  draw_balance_ = next;
 }
 
-void VideoPlayer::InsertVideoBalance() {
-  GstElement* vb = gst_element_factory_make("videobalance", "video-balance");
-  if (!vb) {
-    ihs::log::warn("[VideoPlayer] videobalance element unavailable");
-    return;
-  }
-  // After the filter, so that it gets the frame format, and passes it on.
-  gst_element_unlink(frame_filter_, video_scale_);
-  gst_bin_add(GST_BIN(pipeline_), vb);
-  if (!gst_element_link_many(frame_filter_, vb, video_scale_, nullptr)) {
-    ihs::log::error("[VideoPlayer] Failed to splice videobalance");
-    gst_bin_remove(GST_BIN(pipeline_), vb);
-    gst_element_link(frame_filter_, video_scale_);
-    return;
-  }
-  gst_element_sync_state_with_parent(vb);
-  videobalance_ = vb;
+dmabuf_import::Balance VideoPlayer::DrawBalance() {
+  std::lock_guard lock(balance_mutex_);
+  return draw_balance_;
 }
 
 void VideoPlayer::SetAudioPassthrough(bool enabled) {

@@ -36,6 +36,18 @@ The plugin follows the shell's backend; there is nothing to configure.
   each NV12 or I420 frame into a VkImage on the shell's device, handed to the
   engine as a `kFlutterDesktopGpuSurfaceTypeVkImage` texture.
 
+Brightness, contrast, saturation and hue (`setVideoBalance`) are applied in
+the same conversion, on the GPU: they are folded into its color matrix, so they
+cost nothing and the frame is never copied for them.  The results match
+GStreamer's `videobalance`.  Two things to know:
+
+* Where the driver converts an imported frame itself (an external texture on
+  an i.MX 8M Plus), it has clipped strongly saturated colors before the
+  settings apply, so those differ a little from the other paths.
+* On the Vulkan backends a hue takes a second shader, used only while a hue is
+  set.  It is compiled with the first hue setting, which then takes about a
+  second to show, and it adds 2 ms to a 1080p frame's 29 on an i.MX 8M Plus.
+
 A Raspberry Pi's HEVC decoder (`v4l2slh265dec`) produces NV12 in 128-pixel
 columns.  The EGL backends sample it in place when the driver lists the
 SAND128 modifier for NV12: 1080p30 on a Pi 4 with no conversion.  Otherwise,

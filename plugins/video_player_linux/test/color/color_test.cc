@@ -21,6 +21,7 @@
 #include "dmabuf_import.h"
 
 #include <array>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -231,6 +232,166 @@ TEST(FillColorimetry, FillsOnlyWhatIsMissing) {
   EXPECT_EQ(Filled((hd + "NV12,colorimetry=(string)1:0:0:0").c_str()),
             "1:3:0:0");
   EXPECT_EQ(Filled((hd + "NV12,colorimetry=(string)0:3:5:1").c_str()), "bt709");
+}
+
+// Picture settings, against what GStreamer's videobalance computes for a
+// pixel: y' = 16 + (y - 16) * contrast + 255 * brightness, and the color
+// turned by pi * hue and scaled by the saturation, about 128.
+using video_player_linux::dmabuf_import::ApplyBalance;
+using video_player_linux::dmabuf_import::Balance;
+using video_player_linux::dmabuf_import::RgbBalance;
+using video_player_linux::dmabuf_import::YuvToRgb;
+
+using Rgb = std::array<double, 3>;
+
+GstVideoColorimetry Bt709() {
+  GstVideoColorimetry color{};
+  gst_video_colorimetry_from_string(&color, GST_VIDEO_COLORIMETRY_BT709);
+  return color;
+}
+
+Rgb Convert(const std::array<float, 9>& m,
+            const std::array<float, 3>& offset,
+            const double y,
+            const double u,
+            const double v) {
+  const std::array<double, 3> yuv = {
+      y / 255.0 - offset[0], u / 255.0 - offset[1], v / 255.0 - offset[2]};
+  Rgb rgb{};
+  for (size_t row = 0; row < 3; ++row) {
+    rgb[row] = m[row] * yuv[0] + m[3 + row] * yuv[1] + m[6 + row] * yuv[2];
+  }
+  return rgb;
+}
+
+// What videobalance gives for the pixel, converted with the plain matrix.
+Rgb ByVideoBalance(const Balance& b,
+                   const double y,
+                   const double u,
+                   const double v) {
+  std::array<float, 9> m{};
+  std::array<float, 3> offset{};
+  YuvToRgb(Bt709(), m, offset);
+  const double c = std::cos(G_PI * b.hue);
+  const double s = std::sin(G_PI * b.hue);
+  return Convert(m, offset, 16 + (y - 16) * b.contrast + 255 * b.brightness,
+                 128 + ((u - 128) * c + (v - 128) * s) * b.saturation,
+                 128 + (-(u - 128) * s + (v - 128) * c) * b.saturation);
+}
+
+Rgb ByMatrix(const Balance& b, const double y, const double u, const double v) {
+  std::array<float, 9> m{};
+  std::array<float, 3> offset{};
+  YuvToRgb(Bt709(), m, offset);
+  ApplyBalance(b, m, offset);
+  return Convert(m, offset, y, u, v);
+}
+
+void ExpectNear(const Rgb& a, const Rgb& b) {
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR(a[i], b[i], 1e-4) << "channel " << i;
+  }
+}
+
+TEST(Balance, DefaultLeavesTheConversionAlone) {
+  std::array<float, 9> m{};
+  std::array<float, 3> offset{};
+  YuvToRgb(Bt709(), m, offset);
+  const auto m0 = m;
+  const auto offset0 = offset;
+  ApplyBalance(Balance{}, m, offset);
+  EXPECT_EQ(m, m0);
+  EXPECT_EQ(offset, offset0);
+  EXPECT_TRUE(Balance{}.IsDefault());
+  EXPECT_FALSE((Balance{0.0f, 1.0f, 1.0f, 0.1f}).IsDefault());
+}
+
+TEST(Balance, MatchesVideoBalance) {
+  const std::array<Balance, 7> settings = {{
+      {0.2f, 1.0f, 1.0f, 0.0f},
+      {-0.3f, 1.0f, 1.0f, 0.0f},
+      {0.0f, 1.6f, 1.0f, 0.0f},
+      {0.0f, 1.0f, 0.4f, 0.0f},
+      {0.0f, 1.0f, 1.0f, 0.25f},
+      {0.0f, 1.0f, 1.0f, -1.0f},
+      {0.1f, 0.7f, 1.5f, -0.4f},
+  }};
+  const std::array<std::array<double, 3>, 4> pixels = {
+      {{126, 128, 128}, {81, 90, 240}, {145, 54, 34}, {41, 240, 110}}};
+  for (const Balance& b : settings) {
+    for (const auto& p : pixels) {
+      SCOPED_TRACE(testing::Message() << b.brightness << " " << b.contrast
+                                      << " " << b.saturation << " " << b.hue);
+      ExpectNear(ByMatrix(b, p[0], p[1], p[2]),
+                 ByVideoBalance(b, p[0], p[1], p[2]));
+    }
+  }
+}
+
+TEST(Balance, NoSaturationIsGray) {
+  const Rgb rgb = ByMatrix({0.0f, 1.0f, 0.0f, 0.0f}, 81, 90, 240);
+  EXPECT_NEAR(rgb[0], rgb[1], 1e-5);
+  EXPECT_NEAR(rgb[1], rgb[2], 1e-5);
+}
+
+TEST(Balance, NoContrastIsFlat) {
+  const Balance b{0.25f, 0.0f, 1.0f, 0.0f};
+  const Rgb dark = ByMatrix(b, 16, 128, 128);
+  const Rgb light = ByMatrix(b, 235, 128, 128);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR(dark[i], light[i], 0.01);
+    // Black moved by a quarter of full scale, as luma.
+    EXPECT_NEAR(dark[i], 0.25 * 255.0 / 219.0, 0.01);
+  }
+}
+
+TEST(Balance, HueOnlyTurnsColorIntoRedAndBlue) {
+  std::array<float, 9> m{};
+  std::array<float, 3> offset{};
+  YuvToRgb(Bt709(), m, offset);
+  // What the Vulkan shader's two extra terms rest on.
+  EXPECT_EQ(m[3], 0.0f);
+  EXPECT_EQ(m[8], 0.0f);
+  ApplyBalance({0.3f, 1.4f, 0.6f, 0.0f}, m, offset);
+  EXPECT_EQ(m[3], 0.0f);
+  EXPECT_EQ(m[8], 0.0f);
+  ApplyBalance({0.0f, 1.0f, 1.0f, 0.25f}, m, offset);
+  EXPECT_NE(m[3], 0.0f);
+  EXPECT_NE(m[8], 0.0f);
+}
+
+// For a frame the driver converted: the same picture as converting with the
+// settings folded in.
+TEST(RgbBalance, MatchesTheYuvFold) {
+  std::array<float, 9> plain{};
+  std::array<float, 3> plain_offset{};
+  YuvToRgb(Bt709(), plain, plain_offset);
+  for (const Balance& b :
+       {Balance{0.2f, 1.0f, 1.0f, 0.0f}, Balance{0.0f, 1.5f, 0.5f, 0.3f},
+        Balance{-0.1f, 0.6f, 1.8f, -0.7f}}) {
+    std::array<float, 9> a{};
+    std::array<float, 3> t{};
+    RgbBalance(Bt709(), b, a, t);
+    for (const auto& p : std::array<std::array<double, 3>, 3>{
+             {{126, 128, 128}, {81, 90, 240}, {145, 54, 34}}}) {
+      const Rgb rgb = Convert(plain, plain_offset, p[0], p[1], p[2]);
+      Rgb moved{};
+      for (size_t row = 0; row < 3; ++row) {
+        moved[row] = a[row] * rgb[0] + a[3 + row] * rgb[1] +
+                     a[6 + row] * rgb[2] + t[row];
+      }
+      ExpectNear(moved, ByMatrix(b, p[0], p[1], p[2]));
+    }
+  }
+}
+
+TEST(RgbBalance, DefaultIsIdentity) {
+  std::array<float, 9> a{};
+  std::array<float, 3> t{};
+  RgbBalance(Bt709(), Balance{}, a, t);
+  const std::array<float, 9> identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  EXPECT_EQ(a, identity);
+  EXPECT_EQ(t, (std::array<float, 3>{0, 0, 0}));
 }
 
 }  // namespace

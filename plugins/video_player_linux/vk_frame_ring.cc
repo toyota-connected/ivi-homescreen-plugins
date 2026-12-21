@@ -53,6 +53,13 @@ constexpr uint32_t kNv12Shader[] =
 constexpr uint32_t kI420Shader[] =
 #include "shaders/i420_to_rgba.inc"
     ;
+// The same, with the terms a hue setting needs.
+constexpr uint32_t kNv12HueShader[] =
+#include "shaders/nv12_hue_to_rgba.inc"
+    ;
+constexpr uint32_t kI420HueShader[] =
+#include "shaders/i420_hue_to_rgba.inc"
+    ;
 
 // What the shader reads at once: where a plane starts and its stride have to
 // be multiples of it.
@@ -66,6 +73,8 @@ struct Params {
   float u_g;
   float v_g;
   float u_b;
+  float u_r;
+  float v_b;
   uint32_t unused;  // the shader's |size| starts at a multiple of 8
   std::array<uint32_t, 2> size;
   uint32_t y_start;
@@ -349,8 +358,8 @@ bool VkFrameRing::InitPipeline() {
 }
 
 // Compiling takes most of a second on a small GPU, so only the format in use.
-VkPipeline VkFrameRing::PipelineFor(const bool nv12) {
-  auto& entry = pipelines_[nv12 ? 1 : 0];
+VkPipeline VkFrameRing::PipelineFor(const bool nv12, const bool hue) {
+  auto& entry = pipelines_[(nv12 ? 1U : 0U) + (hue ? 2U : 0U)];
   if (entry.tried) {
     return entry.pipeline;
   }
@@ -358,8 +367,14 @@ VkPipeline VkFrameRing::PipelineFor(const bool nv12) {
   auto& f = *fn_;
   VkShaderModuleCreateInfo module_info{};
   module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  module_info.codeSize = nv12 ? sizeof(kNv12Shader) : sizeof(kI420Shader);
-  module_info.pCode = nv12 ? kNv12Shader : kI420Shader;
+  if (hue) {
+    module_info.codeSize =
+        nv12 ? sizeof(kNv12HueShader) : sizeof(kI420HueShader);
+    module_info.pCode = nv12 ? kNv12HueShader : kI420HueShader;
+  } else {
+    module_info.codeSize = nv12 ? sizeof(kNv12Shader) : sizeof(kI420Shader);
+    module_info.pCode = nv12 ? kNv12Shader : kI420Shader;
+  }
   VkShaderModule shader = VK_NULL_HANDLE;
   if (f.CreateShaderModule(device_, &module_info, nullptr, &shader) !=
       VK_SUCCESS) {
@@ -704,7 +719,9 @@ int VkFrameRing::FreeSlot() {
   return free;
 }
 
-bool VkFrameRing::Draw(GstBuffer* buffer, const GstVideoInfo& info) {
+bool VkFrameRing::Draw(GstBuffer* buffer,
+                       const GstVideoInfo& info,
+                       const dmabuf_import::Balance& balance) {
   const GstVideoFormat format = GST_VIDEO_INFO_FORMAT(&info);
   if ((format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420) ||
       static_cast<uint32_t>(GST_VIDEO_INFO_WIDTH(&info)) != width_ ||
@@ -722,10 +739,10 @@ bool VkFrameRing::Draw(GstBuffer* buffer, const GstVideoInfo& info) {
   const GstVideoColorimetry& color = GST_VIDEO_INFO_COLORIMETRY(&info);
   bool ok = false;
   if (const Import* import = ImportFrame(buffer, info, layout)) {
-    ok = Convert(slot, import->buffer, layout, color, buffer);
+    ok = Convert(slot, import->buffer, layout, color, balance, buffer);
   } else {
     ok = CopyFrame(buffer, info, slot, layout) &&
-         Convert(slot, slot.staging, layout, color, nullptr);
+         Convert(slot, slot.staging, layout, color, balance, nullptr);
   }
   if (ok) {
     std::scoped_lock lock(mutex_);
@@ -995,8 +1012,10 @@ bool VkFrameRing::Convert(Slot& slot,
                           VkBuffer source,
                           const Layout& layout,
                           const GstVideoColorimetry& color,
+                          const dmabuf_import::Balance& balance,
                           GstBuffer* held) {
-  VkPipeline pipeline = PipelineFor(layout.uv_step == 2);
+  // Made when the first frame needs it, the hue one with the first hue.
+  VkPipeline pipeline = PipelineFor(layout.uv_step == 2, balance.hue != 0.0f);
   if (pipeline == VK_NULL_HANDLE) {
     return false;
   }
@@ -1016,9 +1035,11 @@ bool VkFrameRing::Convert(Slot& slot,
   std::array<float, 9> matrix{};
   std::array<float, 3> offset{};
   dmabuf_import::YuvToRgb(color, matrix, offset);
+  dmabuf_import::ApplyBalance(balance, matrix, offset);
   Params params{};
   // For samples as bytes, with the offsets multiplied out.  The matrix is by
-  // columns, and has no U in red and no V in blue.
+  // columns, and has U in red and V in blue only with a hue setting, which
+  // the hue shader alone reads.
   for (size_t i = 0; i < 3; ++i) {
     params.base[i] = -(matrix[i] * offset[0] + matrix[3 + i] * offset[1] +
                        matrix[6 + i] * offset[2]);
@@ -1028,6 +1049,8 @@ bool VkFrameRing::Convert(Slot& slot,
   params.u_g = matrix[4] / 255.0f;
   params.v_g = matrix[7] / 255.0f;
   params.u_b = matrix[5] / 255.0f;
+  params.u_r = matrix[3] / 255.0f;
+  params.v_b = matrix[8] / 255.0f;
   params.size = {width_, height_};
   params.y_start = layout.start[0] / kReadSize;
   params.y_stride = layout.y_stride / kReadSize;

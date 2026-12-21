@@ -3,9 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Converts one NV12 or I420 frame, read from a plain buffer, to RGBA.  Built
-// once for each format:
-//   glslc -O -mfmt=c -DINTERLEAVED=true yuv_to_rgba.comp -o nv12_to_rgba.inc
-//   glslc -O -mfmt=c -DINTERLEAVED=false yuv_to_rgba.comp -o i420_to_rgba.inc
+// for each format, with and without a hue setting:
+//   glslc -O -mfmt=c -DINTERLEAVED=true -DHUE=0 -o nv12_to_rgba.inc
+//   glslc -O -mfmt=c -DINTERLEAVED=false -DHUE=0 -o i420_to_rgba.inc
+//   glslc -O -mfmt=c -DINTERLEAVED=true -DHUE=1 -o nv12_hue_to_rgba.inc
+//   glslc -O -mfmt=c -DINTERLEAVED=false -DHUE=1 -o i420_hue_to_rgba.inc
+// each with yuv_to_rgba.comp as its input.
 //
 // On a small GPU the reads take nearly all the time, however little each one
 // returns.  So read 16 bytes at a time: one invocation converts 16x2 pixels,
@@ -20,15 +23,20 @@ layout(local_size_x = 8, local_size_y = 8, local_size_x_id = 0,
 // specialization constant: drivers may leave the other format's code in.
 const bool interleaved = INTERLEAVED;
 
+// HUE: a hue setting turns the color, which puts U in red and V in blue.  Two
+// terms more for every pixel, 2 ms of a 1080p frame's 29 on an i.MX 8M Plus:
+// so only in the shader used while a hue is set.
+
 layout(std430, set = 0, binding = 0) readonly buffer Source {
   uvec4 data[];
 };
 layout(rgba8, set = 0, binding = 1) writeonly uniform highp image2D target;
 
 // For Y, U and V as bytes:
-//   r = y * Y          + v_r * V + base.r
+//   r = y * Y + u_r * U + v_r * V + base.r
 //   g = y * Y + u_g * U + v_g * V + base.g
-//   b = y * Y + u_b * U          + base.b
+//   b = y * Y + u_b * U + v_b * V + base.b
+// u_r and v_b are 0 until a hue setting turns the color (see HUE).
 // Where each plane starts and its stride are in units of 16 bytes.
 layout(push_constant) uniform Params {
   vec4 base;
@@ -37,6 +45,8 @@ layout(push_constant) uniform Params {
   float u_g;
   float v_g;
   float u_b;
+  float u_r;
+  float v_b;
   uvec2 size;
   uint y_start;
   uint y_stride;
@@ -135,9 +145,19 @@ void convert(uvec2 pos, mat4 u, mat4 v) {
   const uvec4 luma = data[p.y_start + pos.y * p.y_stride + pos.x / 16u];
   for (uint k = 0u; k < 4u; ++k) {
     const vec4 y = p.y * vec4((luma >> (k * 8u)) & 255u);
+    // In this order: with blue before green the i.MX 8M Plus driver takes 37
+    // ms for a 1080p frame, not 30.
+#if HUE
+    const vec4 r = y + p.u_r * u[k] + p.v_r * v[k] + p.base.r;
+#else
     const vec4 r = y + p.v_r * v[k] + p.base.r;
+#endif
     const vec4 g = y + p.u_g * u[k] + p.v_g * v[k] + p.base.g;
+#if HUE
+    const vec4 b = y + p.u_b * u[k] + p.v_b * v[k] + p.base.b;
+#else
     const vec4 b = y + p.u_b * u[k] + p.base.b;
+#endif
     const ivec2 at = ivec2(pos) + ivec2(k, 0);
     // A store past the edge of the image does nothing.
     imageStore(target, at, vec4(r.x, g.x, b.x, 1.0));
