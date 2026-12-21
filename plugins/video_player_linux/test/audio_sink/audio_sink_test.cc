@@ -384,6 +384,28 @@ TEST(Pick, ManyAtOnceShareAProbe) {
 }
 
 // ALSA's null device keeps no time, and PipeWire's clock jumps after a pause.
+// fakesink does not wait for the clock unless told to.  Named as the sink for
+// a silent run, it would let audio run ahead of the picture.
+TEST(MakeSink, SinkWaitsForTheClock) {
+  GstElement* plain = gst_element_factory_make("fakesink", nullptr);
+  ASSERT_NE(plain, nullptr);
+  gboolean sync = TRUE;
+  g_object_get(plain, "sync", &sync, nullptr);
+  EXPECT_FALSE(sync) << "fakesink's default changed; the test proves nothing";
+  gst_object_unref(plain);
+
+  GstElement* made = Make("fakesink", nullptr);
+  ASSERT_NE(made, nullptr);
+  sync = FALSE;
+  g_object_get(made, "sync", &sync, nullptr);
+  EXPECT_TRUE(sync);
+  gst_object_unref(gst_object_ref_sink(made));
+}
+
+TEST(MakeSink, UnknownElementIsNull) {
+  EXPECT_EQ(Make("no-such-sink-element", nullptr), nullptr);
+}
+
 TEST(NeedsSystemClock, AllButPulse) {
   EXPECT_FALSE(NeedsSystemClock("pulsesink"));
   EXPECT_TRUE(NeedsSystemClock("pipewiresink"));
