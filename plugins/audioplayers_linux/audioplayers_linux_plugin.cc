@@ -90,6 +90,17 @@ void AudioplayersLinuxPlugin::DisposePlayer(const std::string& playerId) {
   player->Dispose();
 }
 
+void AudioplayersLinuxPlugin::DisposeAllPlayers() {
+  std::map<std::string, std::unique_ptr<AudioPlayer>> players;
+  {
+    std::lock_guard<std::mutex> lock(audioPlayers_mutex_);
+    players.swap(audioPlayers_);
+  }
+  for (const auto& [id, player] : players) {
+    player->Dispose();
+  }
+}
+
 AudioPlayer* AudioplayersLinuxPlugin::CreatePlayer(
     const std::string& playerId,
     flutter::BinaryMessenger* messenger) {

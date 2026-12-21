@@ -36,6 +36,7 @@ class AudioplayersLinuxPlugin final : public Plugin {
   static AudioPlayer* CreatePlayer(const std::string& playerId,
                                    flutter::BinaryMessenger* messenger);
   static void DisposePlayer(const std::string& playerId);
+  static void DisposeAllPlayers();
 
   AudioplayersLinuxPlugin(const AudioplayersLinuxPlugin&) = delete;
   AudioplayersLinuxPlugin& operator=(const AudioplayersLinuxPlugin&) = delete;

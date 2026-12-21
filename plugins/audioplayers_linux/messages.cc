@@ -201,6 +201,8 @@ void SetupMethodChannel(flutter::BinaryMessenger* messenger) {
       } else if (method_name == "setPlayerMode") {
         // TODO check support for low latency mode:
         // https://gstreamer.freedesktop.org/documentation/additional/design/latency.html?gi-language=c
+      } else if (method_name == "setAudioContext") {
+        player->OnLog("Setting AudioContext is not supported on Linux");
       } else if (method_name == "setBalance") {
         EncodableValue valueBalance;
         for (const auto& [fst, snd] : *args) {
@@ -229,11 +231,8 @@ void SetupMethodChannel(flutter::BinaryMessenger* messenger) {
         for (const auto& [fst, snd] : *args) {
           if ("code" == std::get<std::string>(fst)) {
             valueCode = snd;
-            break;
-          }
-          if ("message" == std::get<std::string>(fst)) {
+          } else if ("message" == std::get<std::string>(fst)) {
             valueMessage = snd;
-            break;
           }
         }
 
@@ -266,12 +265,15 @@ void SetupGlobalMethodChannel(flutter::BinaryMessenger* messenger) {
       messenger, "xyz.luan/audioplayers.global",
       &StandardMethodCodec::GetInstance());
 
-  channel->SetMethodCallHandler([](const MethodCall<>& /* call */,
-                                   std::unique_ptr<MethodResult<>> result) {
-    // Global audio context is currently a no-op on Linux. Always reply
-    // success or Dart's setAudioContext future hangs forever.
-    result->Success();
-  });
+  channel->SetMethodCallHandler(
+      [](const MethodCall<>& call, std::unique_ptr<MethodResult<>> result) {
+        // init starts over, as on hot restart.  Audio context is a no-op on
+        // Linux.  Always reply success or the Dart future hangs.
+        if (call.method_name() == "init") {
+          AudioplayersLinuxPlugin::DisposeAllPlayers();
+        }
+        result->Success();
+      });
 }
 
 void SetupGlobalEventChannel(flutter::BinaryMessenger* messenger) {
