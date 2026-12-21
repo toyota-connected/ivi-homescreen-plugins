@@ -16,6 +16,7 @@
 
 add_executable(video_player_linux_color_test
         color_test.cc
+        column_test.cc
         ../../dmabuf_import.cc
         ../../dmabuf_probe.cc
 )

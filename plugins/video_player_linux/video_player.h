@@ -195,6 +195,10 @@ class VideoPlayer {
   // Set when OnSinkCaps routes I420 straight to the sink: frames
   // then arrive as I420, not the NV12 info_ describes.
   std::atomic<bool> sink_i420_{false};
+  // The sink takes a Raspberry Pi HEVC decoder's column NV12 as it is: only
+  // the dma-buf import draws it.
+  std::atomic<bool> sink_column_{false};
+  bool column_warned_{false};  // under gst_mutex_
   // The colorimetry of the frames as they reach the sink.  Not the
   // stream's: videoconvert picks its own for RGB or gray video, and a stream
   // may change it on the way.  Under gst_mutex_.

@@ -1653,8 +1653,12 @@ GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
   GstQuery* query = GST_PAD_PROBE_INFO_QUERY(info);
   const auto obj = static_cast<VideoPlayer*>(user_data);
   if (GST_QUERY_TYPE(query) == GST_QUERY_ACCEPT_CAPS) {
-    // Accept what the caps answer below offers first even when v4l2convert
-    // does not: OnSinkCaps routes it around v4l2convert to videoconvert.
+    // Accept what videoconvert takes even when v4l2convert does not: OnSinkCaps
+    // routes it around v4l2convert.  That is the frame format the caps answer
+    // below offers first, and any format a decoder insists on: playbin adds a
+    // decoder's own formats to the answer, so a Pi 4's HEVC decoder settles on
+    // its column format, which the ISP does not take, and the stream ended
+    // not-negotiated.
     gboolean accepted = FALSE;
     gst_query_parse_accept_caps_result(query, &accepted);
     if (accepted) {
@@ -1662,7 +1666,7 @@ GstPadProbeReturn VideoPlayer::OnSinkCapsQuery(GstPad* /* pad */,
     }
     GstCaps* caps = nullptr;
     gst_query_parse_accept_caps(query, &caps);
-    if (caps != nullptr && IsFrameFormat(caps)) {
+    if (caps != nullptr) {
       GstPad* vc_sink = gst_element_get_static_pad(obj->video_convert_, "sink");
       gst_query_set_accept_caps_result(
           query, gst_pad_query_accept_caps(vc_sink, caps));
@@ -1789,16 +1793,28 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
   const bool i420 =
       format != nullptr && (std::string_view(format) == "I420" ||
                             std::string_view(format).substr(0, 4) == "YU12");
-  if (i420) {
+  // Column NV12, a Pi's HEVC decoder's, goes straight to the sink too when the
+  // GL setup can import it: the ISP does not take it, and videoconvert turns
+  // 1080p into NV12 at about half speed on a Pi 4.  Otherwise it is left to
+  // videoconvert below.
+  const bool column = format != nullptr &&
+                      std::string_view(format) == "NV12_128C8" &&
+                      !obj->vk_ring_ &&
+                      obj->dmabuf_caps_ready_.load(std::memory_order_acquire) &&
+                      obj->dmabuf_import_ != nullptr &&
+                      dmabuf_import::Importer::ColumnUsable(obj->dmabuf_caps_);
+  if (i420 || column) {
     GstPad* sink_pad = gst_element_get_static_pad(obj->sink_, "sink");
     if (GstPad* peer = gst_pad_get_peer(sink_pad)) {
       gst_pad_unlink(peer, sink_pad);
       gst_object_unref(peer);
     }
     if (gst_ghost_pad_set_target(GST_GHOST_PAD(pad), sink_pad)) {
-      obj->sink_i420_.store(true, std::memory_order_release);
+      (column ? obj->sink_column_ : obj->sink_i420_)
+          .store(true, std::memory_order_release);
       obj->ReleaseHwConvert();
-      ihs::log::info("[VideoPlayer] v4l2convert bypassed (I420 to the sink)");
+      ihs::log::info("[VideoPlayer] v4l2convert bypassed ({} to the sink)",
+                     column ? "column NV12" : "I420");
     } else {
       ihs::log::error("[VideoPlayer] Failed to bypass v4l2convert");
     }
@@ -1873,6 +1889,12 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
                               GST_VIDEO_INFO_WIDTH(&obj->info_),
                               GST_VIDEO_INFO_HEIGHT(&obj->info_));
   }
+  const bool column = obj->sink_column_.load(std::memory_order_acquire);
+  if (column) {
+    gst_video_info_set_format(&info, gst_video_format_from_string("NV12_128C8"),
+                              GST_VIDEO_INFO_WIDTH(&obj->info_),
+                              GST_VIDEO_INFO_HEIGHT(&obj->info_));
+  }
   GST_VIDEO_INFO_COLORIMETRY(&info) = obj->frame_color_;
   if (obj->vk_ring_) {
     if (obj->vk_stopped_) {
@@ -1937,7 +1959,8 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
         drawn = true;
       }
       obj->dmabuf_import_->Count(drawn);
-      if (!drawn && (tex != 0 || obj->dmabuf_import_->failures() >= 10)) {
+      if (!drawn && !column &&
+          (tex != 0 || obj->dmabuf_import_->failures() >= 10)) {
         ihs::log::warn("[VideoPlayer] dma-buf import disabled for this player");
         obj->dmabuf_import_->Clear();
         obj->dmabuf_import_.reset();
@@ -1949,6 +1972,16 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
           obj->m_texture_id);
       return;
     }
+  }
+  if (column) {
+    // Nothing else draws this format; OnSinkCaps checked that the import can.
+    if (!obj->column_warned_) {
+      obj->column_warned_ = true;
+      ihs::log::error(
+          "[VideoPlayer] column NV12 frame not imported ({}); no picture",
+          obj->dmabuf_import_ ? obj->dmabuf_import_->last_reason() : "off");
+    }
+    return;
   }
   GstVideoFrame frame;
   if (gst_video_frame_map(&frame, &info, buffer, GST_MAP_READ)) {

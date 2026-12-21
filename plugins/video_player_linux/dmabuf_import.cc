@@ -17,11 +17,13 @@
 #include "dmabuf_import.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 #include <gst/allocators/gstdmabuf.h>
 
@@ -34,6 +36,16 @@ constexpr EGLint kNv12 = 0x3231564e;  // DRM_FORMAT_NV12
 constexpr EGLint kR8 = 0x20203852;    // DRM_FORMAT_R8
 constexpr EGLint kGr88 = 0x38385247;  // DRM_FORMAT_GR88
 constexpr EGLint kYu12 = 0x32315559;  // DRM_FORMAT_YUV420
+
+// DRM_FORMAT_MOD_BROADCOM_SAND128: the vendor in the top byte, the layout in
+// the low one, and the column height in between.
+constexpr uint64_t kSand128 = 0x0700000000000004;
+constexpr uint64_t kSandParamMask = 0x00ffffffffffff00;
+constexpr EGLint kColumnWidth = 128;
+
+uint64_t Sand128(const EGLint column_height) {
+  return kSand128 | (static_cast<uint64_t>(column_height) << 8);
+}
 
 bool Lists(const dmabuf_probe::EglCaps& caps, const EGLint fourcc) {
   // An empty list: the driver did not say; let the import decide.
@@ -147,6 +159,42 @@ GstCaps* YuvCaps(const GstCaps* caps, const char* format) {
   return yuv;
 }
 
+bool IsColumnNv12(const GstVideoFormat format) {
+  const gchar* name = gst_video_format_to_string(format);
+  return name != nullptr && std::string_view(name) == "NV12_128C8";
+}
+
+ColumnLayout ColumnNv12Layout(const EGLint width,
+                              const EGLint height,
+                              const EGLint y_tiles,
+                              const bool split) {
+  ColumnLayout layout;
+  layout.columns_width =
+      (width + kColumnWidth - 1) / kColumnWidth * kColumnWidth;
+  const EGLint luma_rows = (y_tiles > 0 ? y_tiles : (height + 7) / 8) * 8;
+  const EGLint chroma_rows = luma_rows / 2;
+  if (split) {
+    layout.modifier = kSand128;
+    layout.rows = {luma_rows, chroma_rows};
+    layout.pitch = layout.rows;
+  } else {
+    layout.modifier = Sand128(luma_rows + chroma_rows);
+    layout.rows = {luma_rows + chroma_rows, 0};
+    layout.offset = {0, luma_rows * kColumnWidth};
+    layout.pitch = {layout.columns_width, layout.columns_width};
+  }
+  return layout;
+}
+
+bool Importer::ColumnUsable(const dmabuf_probe::EglCaps& caps) {
+  if (!Usable(caps, Mode::kExternal) || !caps.egl_modifiers) {
+    return false;
+  }
+  return std::any_of(
+      caps.nv12_modifiers.begin(), caps.nv12_modifiers.end(),
+      [](const uint64_t m) { return (m & ~kSandParamMask) == kSand128; });
+}
+
 bool Importer::Usable(const dmabuf_probe::EglCaps& caps, const Mode mode) {
   if (!caps.egl_import || !caps.gl_image) {
     return false;
@@ -227,8 +275,14 @@ GLuint Importer::BindTexture(const GLenum target, EGLImageKHR image) {
 
 Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   const GstVideoFormat format = GST_VIDEO_INFO_FORMAT(&info);
-  if (format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420) {
+  const bool column = IsColumnNv12(format);
+  if (format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420 &&
+      !column) {
     last_reason_ = "not NV12 or I420";
+    return {};
+  }
+  if (column && mode_ != Mode::kExternal) {
+    last_reason_ = "column NV12 needs an external texture";
     return {};
   }
   const bool i420 = format == GST_VIDEO_FORMAT_I420;
@@ -276,6 +330,47 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
     offset[p] = static_cast<EGLint>(mem->offset + skip);
   }
 
+  // Column NV12: GStreamer describes it as tiles, and its plane offsets are
+  // those of plain NV12, of no use here.  See ColumnLayout.
+  uint64_t modifier = 0;
+  if (column) {
+    const bool split = n_mem == 2;
+    const ColumnLayout layout = ColumnNv12Layout(
+        width, height,
+        meta != nullptr ? GST_VIDEO_TILE_Y_TILES(meta->stride[0]) : 0, split);
+    modifier = layout.modifier;
+    if (split) {
+      for (guint p = 0; p < 2; ++p) {
+        GstMemory* mem = gst_buffer_peek_memory(buffer, p);
+        fd[p] = gst_dmabuf_memory_get_fd(mem);
+        offset[p] = static_cast<EGLint>(mem->offset);
+      }
+    } else {
+      fd[1] = fd[0];
+      offset[1] = offset[0];
+    }
+    // Against each dma-buf's real size: the driver reads by these numbers.
+    for (guint p = 0; p < 2; ++p) {
+      offset[p] += layout.offset[p];
+      pitch[p] = layout.pitch[p];
+      const off_t needed = static_cast<off_t>(layout.rows[p]) *
+                               static_cast<off_t>(layout.columns_width) +
+                           (split ? offset[p] : offset[0]);
+      const off_t size = lseek(fd[p], 0, SEEK_END);
+      if (n_mem > 2 || (layout.rows[p] != 0 && size >= 0 && size < needed)) {
+        last_reason_ = "column NV12 in an unexpected layout";
+        if (failures_++ == 0) {
+          ihs::log::warn(
+              "[VideoPlayer] dma-buf import: column NV12 buffer {} of {} rows "
+              "a column needs {} bytes and has {} ({} memories)",
+              p, layout.rows[p], static_cast<long long>(needed),
+              static_cast<long long>(size), n_mem);
+        }
+        return {};
+      }
+    }
+  }
+
   struct stat st {};
   if (fstat(fd[0], &st) != 0) {
     ++failures_;
@@ -287,7 +382,7 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
       static_cast<uint64_t>(format),    static_cast<uint64_t>(offset[0]),
       static_cast<uint64_t>(offset[1]), static_cast<uint64_t>(offset[2]),
       static_cast<uint64_t>(pitch[0]),  static_cast<uint64_t>(pitch[1]),
-      static_cast<uint64_t>(pitch[2])};
+      static_cast<uint64_t>(pitch[2]),  modifier};
   // Images whose memory the decoder has freed (a new pool, a flush) pin
   // that memory until destroyed.
   for (auto it = cache_.begin(); it != cache_.end();) {
@@ -347,6 +442,15 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
                                EGL_DMA_BUF_PLANE2_OFFSET_EXT, offset[2],
                                EGL_DMA_BUF_PLANE2_PITCH_EXT,  pitch[2]};
       std::copy(std::begin(plane2), std::end(plane2), extra.begin() + 10);
+    }
+    if (column) {
+      const auto lo = static_cast<EGLint>(modifier & 0xffffffff);
+      const auto hi = static_cast<EGLint>(modifier >> 32);
+      const EGLint modifiers[] = {EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, lo,
+                                  EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, hi,
+                                  EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, lo,
+                                  EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT, hi};
+      std::copy(std::begin(modifiers), std::end(modifiers), extra.begin() + 10);
     }
     e.images[0] = CreateImage(i420 ? kYu12 : kNv12, width, height, fd[0],
                               offset[0], pitch[0], extra.data());

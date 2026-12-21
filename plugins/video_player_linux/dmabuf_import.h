@@ -78,10 +78,43 @@ struct Frame {
   std::array<GLuint, 3> tex{};
 };
 
+// GStreamer's name for NV12 in 128-pixel columns (Broadcom SAND128), what a
+// Raspberry Pi's HEVC decoder produces.  Compared by name: only GStreamer
+// builds for those boards have the format.
+bool IsColumnNv12(GstVideoFormat format);
+
+// How to describe a column NV12 frame to EGL.  Each plane is a run of
+// 128-pixel columns, |rows| rows each.  Two layouts exist:
+// - a buffer a plane (Raspberry Pi kernel 6.12 and later): the modifier
+//   carries no height, and each plane's pitch is its own rows a column;
+// - one buffer, each column its luma rows and then its chroma rows: the
+//   modifier carries the rows a column, and the chroma plane begins where
+//   the first column's does.  Not met on a board yet.
+struct ColumnLayout {
+  uint64_t modifier{0};
+  std::array<EGLint, 2> offset{};  // added to each plane's place in its buffer
+  std::array<EGLint, 2> pitch{};
+  std::array<EGLint, 2> rows{};  // a column, by buffer; the second is 0 for one
+  EGLint columns_width{0};       // the width in whole columns
+};
+
+// The layout of a |width| by |height| frame.  |y_tiles| is the tile count of
+// GStreamer's video meta (GST_VIDEO_TILE_Y_TILES of the stride), 8 luma rows
+// each, or 0 when there is none; |split| is a buffer a plane.
+ColumnLayout ColumnNv12Layout(EGLint width,
+                              EGLint height,
+                              EGLint y_tiles,
+                              bool split);
+
 class Importer {
  public:
   // Whether |caps| allow importing NV12 in |mode|.
   static bool Usable(const dmabuf_probe::EglCaps& caps, Mode mode);
+
+  // Whether |caps| allow importing column NV12: as an external texture, with
+  // the SAND128 modifier listed for NV12.  No other path draws that format, so
+  // the caller asks before sending it to the sink unconverted.
+  static bool ColumnUsable(const dmabuf_probe::EglCaps& caps);
 
   // Resolves the entry points.  False if one is missing.
   bool Init(Mode mode, const dmabuf_probe::EglCaps& caps);
@@ -94,15 +127,18 @@ class Importer {
   // this waits for the draw (glFinish) and holds nothing.
   void Submitted(GstBuffer* buffer);
 
-  // The textures holding |buffer|, an NV12 or I420 frame; tex[0] is 0 when
-  // it cannot be imported (not all dma-buf, another format, or the driver
-  // refused), and the caller then takes the upload path for this frame.
+  // The textures holding |buffer|, an NV12, I420 or column NV12 frame; tex[0]
+  // is 0 when it cannot be imported (not all dma-buf, another format, or the
+  // driver refused), and the caller then takes the upload path for this frame.
   Frame Import(GstBuffer* buffer, const GstVideoInfo& info);
 
   // Counts the frame's outcome and logs the totals every 300 frames:
   // imported, or uploaded because the buffer was not a dma-buf / not NV12
   // / failed to import.
   void Count(bool imported);
+
+  // Why the last frame was not imported.
+  [[nodiscard]] const char* last_reason() const { return last_reason_; }
 
   // Consecutive failed imports; the caller gives up past a limit.
   [[nodiscard]] int failures() const { return failures_; }

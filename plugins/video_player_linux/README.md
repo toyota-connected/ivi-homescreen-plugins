@@ -36,6 +36,12 @@ The plugin follows the shell's backend; there is nothing to configure.
   each NV12 or I420 frame into a VkImage on the shell's device, handed to the
   engine as a `kFlutterDesktopGpuSurfaceTypeVkImage` texture.
 
+A Raspberry Pi's HEVC decoder (`v4l2slh265dec`) produces NV12 in 128-pixel
+columns.  The EGL backends sample it in place when the driver lists the
+SAND128 modifier for NV12: 1080p30 on a Pi 4 with no conversion.  Otherwise,
+and on the Vulkan backends, `videoconvert` converts each frame on the CPU,
+about half speed for 1080p on a Pi 4.
+
 The Vulkan path needs:
 
 * A Flutter engine of 3.50.0 or later.  Older engines have no Vulkan external
