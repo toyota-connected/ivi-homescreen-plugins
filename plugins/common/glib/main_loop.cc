@@ -19,48 +19,36 @@
 namespace plugin_common_glib {
 
 MainLoop::MainLoop()
-    : gthread_(std::make_unique<std::thread>(main_loop, this)) {}
+    : context_(g_main_context_default()),
+      gthread_(std::make_unique<std::thread>(main_loop, this)) {}
 
 MainLoop::~MainLoop() {
   if (gthread_ && gthread_->joinable()) {
-    // The loop polls g_main_context_iteration(context_, TRUE) which may
-    // block forever inside ppoll waiting for a glib event. Without the
-    // exit_loop_ flip + a wakeup, ~MainLoop's join() hangs at atexit
-    // (the singleton instance is destructed by the C++ runtime after
-    // main() returns).
-    exit_loop_ = true;
-    if (context_ != nullptr) {
-      g_main_context_wakeup(context_);
-    }
+    // The thread blocks in g_main_context_iteration(context_, TRUE), inside
+    // ppoll, until glib has an event.  Without the flag and a wakeup the join
+    // below hangs at atexit: the shared instance is destroyed by the C++
+    // runtime after main() returns.
+    ExitLoop();
     gthread_->join();
   }
 }
 
-const MainLoop& MainLoop::GetInstance() {
+void MainLoop::ExitLoop() {
+  exit_loop_ = true;
+  // A wakeup is kept until an iteration takes it, so it does not matter
+  // whether the thread is about to test the flag or already blocked.
+  g_main_context_wakeup(context_);
+}
+
+MainLoop& MainLoop::GetInstance() {
   static MainLoop sInstance;
   return sInstance;
-};
+}
 
-void MainLoop::main_loop(MainLoop* data) {
-  data->context_ = g_main_context_default();
-
-  data->is_running_ = true;
-  while (data->is_running_) {
-    // Block until a glib event or ~MainLoop's g_main_context_wakeup(). Check
-    // the exit flag AFTER the iteration, not before: ~MainLoop sets exit_loop_
-    // and issues a single wakeup that unblocks exactly one iteration. Checking
-    // before would set is_running_ = false and then fall into another blocking
-    // g_main_context_iteration(TRUE) that never returns (the wakeup is already
-    // consumed), parking the thread forever and hanging ~MainLoop's join() at
-    // atexit. Checking after lets the wakeup-returning iteration exit the loop.
+void MainLoop::main_loop(const MainLoop* data) {
+  while (!data->exit_loop_) {
     g_main_context_iteration(data->context_, TRUE);
-    if (data->exit_loop_) {
-      data->is_running_ = false;
-    }
   }
-
-  g_main_loop_quit(data->main_loop_);
-  g_main_loop_unref(data->main_loop_);
 }
 
 }  // namespace plugin_common_glib

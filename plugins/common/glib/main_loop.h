@@ -17,6 +17,7 @@
 #ifndef PLUGINS_COMMON_GLIB_MAIN_LOOP_H_
 #define PLUGINS_COMMON_GLIB_MAIN_LOOP_H_
 
+#include <atomic>
 #include <memory>
 #include <thread>
 
@@ -29,9 +30,11 @@ class MainLoop {
   virtual ~MainLoop();
 
   // Returns the shared MainLoop instance.
-  static const MainLoop& GetInstance();
+  static MainLoop& GetInstance();
 
-  void ExitLoop() { exit_loop_ = true; }
+  // Ends the loop's thread; the destructor does it too.  Safe to call from
+  // any thread, and more than once.
+  void ExitLoop();
 
   // Prevent copying.
   MainLoop(MainLoop const&) = delete;
@@ -42,14 +45,12 @@ class MainLoop {
   MainLoop();
 
  private:
+  // Declared before the thread, which reads both as soon as it starts.
+  GMainContext* const context_;
+  std::atomic<bool> exit_loop_{false};
   std::unique_ptr<std::thread> gthread_;
-  GMainLoop* main_loop_{};
-  GMainContext* context_{};
 
-  bool exit_loop_{};
-  volatile bool is_running_{};
-
-  static void main_loop(MainLoop* data);
+  static void main_loop(const MainLoop* data);
 };
 
 }  // namespace plugin_common_glib
