@@ -13,7 +13,6 @@ on:
       - "plugins/*.c"
       - "plugins/*.cc.in"
       # plugin path
-      - "plugins/common/**"
       - "plugins/secure_storage/**"
       # patches
       - "patches/**/*.patch"

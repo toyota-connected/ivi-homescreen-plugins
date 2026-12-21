@@ -13,7 +13,6 @@ on:
       - "plugins/*.c"
       - "plugins/*.cc.in"
       # plugin path
-      - "plugins/common/**"
       - "plugins/google_sign_in/**"
       # patches
       - "patches/**/*.patch"
