@@ -51,6 +51,36 @@ const char* ModeName(Mode mode);
 // The YUV to RGB conversion for |color|: rgb = matrix * (yuv - offset), with
 // |matrix| column-major (for glUniformMatrix3fv) and yuv each in [0, 1].
 // An unknown matrix is taken as BT.601, as the external mode's hint does.
+// Picture settings, as GStreamer's videobalance takes them: brightness and
+// hue in [-1, 1], contrast and saturation in [0, 2].
+struct Balance {
+  float brightness{0.0f};
+  float contrast{1.0f};
+  float saturation{1.0f};
+  float hue{0.0f};
+
+  [[nodiscard]] bool IsDefault() const {
+    return brightness == 0.0f && contrast == 1.0f && saturation == 1.0f &&
+           hue == 0.0f;
+  }
+};
+
+// Folds |balance| into a conversion YuvToRgb gave, so that the shader which
+// converts a frame applies it at no cost: luma scaled by the contrast about
+// black and moved by the brightness, color turned by the hue (1 is half a
+// turn) and scaled by the saturation.
+void ApplyBalance(const Balance& balance,
+                  std::array<float, 9>& matrix,
+                  std::array<float, 3>& offset);
+
+// The same settings for a frame that is RGB already (an external texture,
+// which the driver converts): rgb' = matrix * rgb + offset, with |matrix|
+// column-major.  |color| is what the frame was converted by.
+void RgbBalance(const GstVideoColorimetry& color,
+                const Balance& balance,
+                std::array<float, 9>& matrix,
+                std::array<float, 3>& offset);
+
 void YuvToRgb(const GstVideoColorimetry& color,
               std::array<float, 9>& matrix,
               std::array<float, 3>& offset);

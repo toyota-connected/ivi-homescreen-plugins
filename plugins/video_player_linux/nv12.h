@@ -174,15 +174,20 @@ static const GLchar* kFragmentSource100 = R"glsl(#version 100
 )glsl";
 
 // An imported dma-buf, sampled as an external texture: the driver converts
-// YUV to RGB.  GLSL ES 1.00, which both GLES 2 and 3 contexts accept.
+// YUV to RGB.  The picture settings come in as uniforms, for RGB
+// (dmabuf_import::RgbBalance).  GLSL ES 1.00, which both GLES 2 and 3
+// contexts accept.
 static const GLchar* kFragmentSourceExternal = R"glsl(#version 100
   #extension GL_OES_EGL_image_external : require
   precision mediump float;
   varying vec2 Texcoord;
   uniform samplerExternalOES textureExt;
+  uniform mat3 rgbMatrix;
+  uniform vec3 rgbOffset;
   void main() {
     vec2 coord = vec2(Texcoord.x, 1.0 - Texcoord.y);
-    gl_FragColor = vec4(texture2D(textureExt, coord).rgb, 1.0);
+    vec3 rgb = rgbMatrix * texture2D(textureExt, coord).rgb + rgbOffset;
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
   }
 )glsl";
 
@@ -594,9 +599,9 @@ class Shader {
   }
 
   // Draws external texture |tex| (an imported dma-buf) into the render
-  // target.  False if the external program cannot be built; the caller then
-  // stops importing.
-  bool draw_external(GLuint tex) {
+  // target, its RGB put through |matrix| (column-major) and |offset|.  False
+  // if the external program cannot be built; the caller then stops importing.
+  bool draw_external(GLuint tex, const GLfloat* matrix, const GLfloat* offset) {
     if (external_program_ == 0) {
       if (external_failed_) {
         return false;
@@ -608,12 +613,16 @@ class Shader {
         return false;
       }
       external_sampler_ = glGetUniformLocation(external_program_, "textureExt");
+      external_matrix_ = glGetUniformLocation(external_program_, "rgbMatrix");
+      external_offset_ = glGetUniformLocation(external_program_, "rgbOffset");
     }
     glBindFramebuffer(GL_FRAMEBUFFER, render_target());
     glUseProgram(external_program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
     glUniform1i(external_sampler_, 0);
+    glUniformMatrix3fv(external_matrix_, 1, GL_FALSE, matrix);
+    glUniform3fv(external_offset_, 1, offset);
     draw_with(external_program_);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
     return true;
@@ -865,6 +874,8 @@ class Shader {
 
   bool gles3_{false};
   GLuint external_program_{0};
+  GLint external_matrix_{-1};
+  GLint external_offset_{-1};
   GLint external_sampler_{-1};
   bool external_failed_{false};
   GLuint planes_program_{0};

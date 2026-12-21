@@ -29,6 +29,7 @@
 #include <ihs/platform_view.h>
 #include <vulkan/vulkan.h>
 
+#include "dmabuf_import.h"
 #include "group_size.h"
 
 namespace video_player_linux {
@@ -55,8 +56,11 @@ class VkFrameRing {
   // describes it (the colors too), into a free image and waits for the GPU,
   // so the image is complete when the caller marks the frame available.
   // False when every image is still held by the engine (the frame is dropped)
-  // or the conversion failed.
-  bool Draw(GstBuffer* buffer, const GstVideoInfo& info);
+  // or the conversion failed.  |balance| is the picture settings, applied in
+  // the conversion.
+  bool Draw(GstBuffer* buffer,
+            const GstVideoInfo& info,
+            const dmabuf_import::Balance& balance = {});
 
   // Raster thread, from the GPU-surface callback: the newest uploaded image,
   // or nullptr before the first one.  Each non-null return is released once
@@ -115,7 +119,7 @@ class VkFrameRing {
   bool InitImport(const IhsVulkanContext& ctx);
   bool InitPipeline();
   // Null when the pipeline could not be created.
-  VkPipeline PipelineFor(bool nv12);
+  VkPipeline PipelineFor(bool nv12, bool hue);
   bool InitSlot(Slot& slot);
   bool InitStaging(Slot& slot);
   // A slot neither the engine nor the GPU uses, or -1.
@@ -135,6 +139,7 @@ class VkFrameRing {
                VkBuffer source,
                const Layout& layout,
                const GstVideoColorimetry& color,
+               const dmabuf_import::Balance& balance,
                GstBuffer* held);
   static void Release(void* release_context);
 
@@ -153,7 +158,8 @@ class VkFrameRing {
     VkPipeline pipeline{VK_NULL_HANDLE};
     bool tried{false};
   };
-  std::array<Pipeline, 2> pipelines_{};  // for I420 and NV12
+  // For I420 and NV12, then the same two with a hue setting.
+  std::array<Pipeline, 4> pipelines_{};
   GroupSize group_{};
 
   // Streaming thread only.

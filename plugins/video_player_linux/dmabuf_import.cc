@@ -18,6 +18,7 @@
 
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cmath>
 
 #include <algorithm>
 #include <array>
@@ -116,6 +117,82 @@ void YuvToRgb(const GstVideoColorimetry& color,
       static_cast<float>(-cs * 2.0 * kr * (1.0 - kr) / kg),
       0.0f,
   };
+}
+
+void ApplyBalance(const Balance& balance,
+                  std::array<float, 9>& matrix,
+                  std::array<float, 3>& offset) {
+  if (balance.IsDefault()) {
+    return;
+  }
+  // No contrast at all would leave nothing to move by the brightness.
+  const float contrast = std::max(balance.contrast, 1.0f / 256.0f);
+  const float turn = balance.hue * static_cast<float>(G_PI);
+  const float c = balance.saturation * std::cos(turn);
+  const float s = balance.saturation * std::sin(turn);
+  // u' = c * u + s * v and v' = c * v - s * u, so the U column takes part of
+  // the V column and the reverse.
+  for (size_t row = 0; row < 3; ++row) {
+    const float u = matrix[3 + row];
+    const float v = matrix[6 + row];
+    matrix[row] *= contrast;
+    matrix[3 + row] = c * u - s * v;
+    matrix[6 + row] = s * u + c * v;
+  }
+  // Brightness is a share of full scale, added to the luma after its scale.
+  offset[0] -= balance.brightness / contrast;
+}
+
+void RgbBalance(const GstVideoColorimetry& color,
+                const Balance& balance,
+                std::array<float, 9>& matrix,
+                std::array<float, 3>& offset) {
+  matrix = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+  offset = {0.0f, 0.0f, 0.0f};
+  if (balance.IsDefault()) {
+    return;
+  }
+  // rgb = m * yuv, with yuv less its offset.  So yuv = inverse(m) * rgb, and
+  // the picture wanted is b * yuv + a brightness, b being m with the settings
+  // folded in: rgb' = b * inverse(m) * rgb + what the brightness adds.
+  std::array<float, 9> m{};
+  std::array<float, 3> plain{};
+  YuvToRgb(color, m, plain);
+  std::array<float, 9> b = m;
+  std::array<float, 3> moved = plain;
+  ApplyBalance(balance, b, moved);
+  const auto at = [&m](const size_t row, const size_t col) {
+    return static_cast<double>(m[col * 3 + row]);
+  };
+  const double det = at(0, 0) * (at(1, 1) * at(2, 2) - at(1, 2) * at(2, 1)) -
+                     at(0, 1) * (at(1, 0) * at(2, 2) - at(1, 2) * at(2, 0)) +
+                     at(0, 2) * (at(1, 0) * at(2, 1) - at(1, 1) * at(2, 0));
+  if (std::abs(det) < 1e-9) {
+    return;
+  }
+  std::array<double, 9> inv{};  // column-major
+  for (size_t row = 0; row < 3; ++row) {
+    for (size_t col = 0; col < 3; ++col) {
+      // The cofactor of (col, row), over the determinant.
+      const size_t r0 = (col + 1) % 3;
+      const size_t r1 = (col + 2) % 3;
+      const size_t c0 = (row + 1) % 3;
+      const size_t c1 = (row + 2) % 3;
+      inv[col * 3 + row] =
+          (at(r0, c0) * at(r1, c1) - at(r0, c1) * at(r1, c0)) / det;
+    }
+  }
+  for (size_t row = 0; row < 3; ++row) {
+    for (size_t col = 0; col < 3; ++col) {
+      double sum = 0.0;
+      for (size_t k = 0; k < 3; ++k) {
+        sum += static_cast<double>(b[k * 3 + row]) * inv[col * 3 + k];
+      }
+      matrix[col * 3 + row] = static_cast<float>(sum);
+    }
+    // The luma column times what the offset moved by.
+    offset[row] = b[row] * (plain[0] - moved[0]);
+  }
 }
 
 bool FillColorimetry(const GstCaps* caps, GstVideoColorimetry& color) {
