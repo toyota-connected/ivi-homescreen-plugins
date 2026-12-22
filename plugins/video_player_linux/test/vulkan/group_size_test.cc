@@ -31,11 +31,14 @@ TEST(GroupSize, TakesTheMeasuredSize) {
   const auto v3d = ChooseGroupSize(0x14e4, "V3D 4.2.14.0", kRoomy, nullptr);
   EXPECT_EQ(v3d.x, 16U);
   EXPECT_EQ(v3d.y, 16U);
+  const auto v3d7 = ChooseGroupSize(0x14e4, "V3D 7.1.7.0", kRoomy, nullptr);
+  EXPECT_EQ(v3d7.x, 16U);
+  EXPECT_EQ(v3d7.y, 16U);
 }
 
 TEST(GroupSize, Takes8x8ForOtherGpus) {
   for (const auto& [vendor, name] :
-       {std::pair{0x14e4U, "V3D 7.1.10.2"}, std::pair{0x1002U, "AMD"}}) {
+       {std::pair{0x14e4U, "V3D 3.3.0.0"}, std::pair{0x1002U, "AMD"}}) {
     const auto g = ChooseGroupSize(vendor, name, kRoomy, nullptr);
     EXPECT_EQ(g.x, 8U) << name;
     EXPECT_EQ(g.y, 8U) << name;

@@ -84,8 +84,9 @@ The best workgroup size for the shader differs from GPU to GPU, so the player
 picks it from a table of measured GPUs (`group_size.h`) and logs it
 (`converted on the GPU in groups of ...`).  Others get 8x8.  On a Raspberry
 Pi 4 (V3D 4.2) 16x16 takes 23 ms a 1080p frame against 36 ms for 8x8, which
-lifts a software-decoded 1080p30 file from 0.8 to full speed.  On the i.MX 8M
-Plus 8x8 is best.  `VIDEO_PLAYER_VK_GROUP=16x16` (or any WxH) overrides the
+lifts a software-decoded 1080p30 file from 0.8 to full speed.  On a Raspberry
+Pi 5 (V3D 7.1) 16x16 takes 10 ms against 18 ms.  On the i.MX 8M Plus 8x8 is
+best.  `VIDEO_PLAYER_VK_GROUP=16x16` (or any WxH) overrides the
 table, for trying sizes on a new GPU or driver; a size the device does not
 allow is ignored.
 

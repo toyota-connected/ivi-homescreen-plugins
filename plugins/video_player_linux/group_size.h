@@ -51,6 +51,10 @@ inline bool Fits(const GroupSize& g, const GroupLimits& limits) {
 //     4x8 28 ms, 32x4 43 ms; a decoder's frames, read in place.
 //   V3D 4.2 (Raspberry Pi 4), Mesa 26.2: 16x16 23 ms, 8x16 27 ms, 8x8 36 ms,
 //     4x8 61 ms; a software decoder's frames, copied.
+//   V3D 7.1 (Raspberry Pi 5), Mesa 26.2: 16x16 10 ms, 32x8 10 ms, 64x4 10 ms,
+//     8x16 12 ms, 32x4 12 ms, 16x8 13 ms, 8x8 18 ms, 16x4 19 ms, 4x8 31 ms,
+//     4x4 61 ms; copied frames, the same from a software decoder and from
+//     the HEVC one.
 // Unlisted GPUs get 8x8.
 inline GroupSize ChooseGroupSize(const uint32_t vendor,
                                  const std::string_view device_name,
@@ -70,6 +74,7 @@ inline GroupSize ChooseGroupSize(const uint32_t vendor,
   static constexpr Known kKnown[] = {
       {0x10002, "", {8, 8, "measured for VeriSilicon"}},
       {0x14e4, "V3D 4.2", {16, 16, "measured for V3D 4.2"}},
+      {0x14e4, "V3D 7.1", {16, 16, "measured for V3D 7.1"}},
   };
   for (const auto& known : kKnown) {
     if (known.vendor == vendor &&
