@@ -104,13 +104,49 @@ runs:
       echo "total_hash=$TOTAL_HASH" >> $GITHUB_OUTPUT
   
 
-  # TODO: cache OS dependencies!
-  - name: Install OS dependencies
+  # The packages come from the runner's Ubuntu mirror and from apt.llvm.org.
+  # When either is slow every job waits on it, so the downloaded .deb files
+  # are kept in a cache: apt then fetches the package lists and only the
+  # packages that changed.  The key changes each week so the cache follows
+  # the mirror; an older cache is still used as a start.
+  - name: Key for the apt cache
+    id: apt-key
     shell: bash
     env:
       CLANG_VERSION: ${{ inputs.clang-version }}
       APT_PACKAGES: ${{ inputs.apt-packages }}
     run: |
+      extra=$(printf '%s' "${APT_PACKAGES}" | sha256sum | cut -c1-12)
+      echo "prefix=${RUNNER_OS}-${ImageOS:-linux}-apt-llvm${CLANG_VERSION}-${extra}-" >> "$GITHUB_OUTPUT"
+      echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+  - name: Cache restore - apt
+    id: cache-apt
+    uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      key: ${{ steps.apt-key.outputs.prefix }}${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml') }}-${{ steps.apt-key.outputs.week }}
+      restore-keys: |
+        ${{ steps.apt-key.outputs.prefix }}${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml') }}-
+        ${{ steps.apt-key.outputs.prefix }}
+      path: |
+        ${{ runner.temp }}/apt-archives/*.deb
+  - name: Install OS dependencies
+    shell: bash
+    env:
+      CLANG_VERSION: ${{ inputs.clang-version }}
+      APT_PACKAGES: ${{ inputs.apt-packages }}
+      APT_ARCHIVES: ${{ runner.temp }}/apt-archives
+    run: |
+      # Keep what apt downloads where the cache steps can reach it, and give
+      # up on a stalled connection instead of waiting on it.
+      mkdir -p "${APT_ARCHIVES}/partial"
+      sudo tee /etc/apt/apt.conf.d/99ci-cache <<EOF
+      Dir::Cache::archives "${APT_ARCHIVES}";
+      APT::Keep-Downloaded-Packages "true";
+      Acquire::Retries "5";
+      Acquire::http::Timeout "30";
+      Acquire::https::Timeout "30";
+      EOF
+
       # Disable man-db (massive speed-up!)
       sudo apt-get remove --purge man-db -yq
 
@@ -193,6 +229,22 @@ runs:
       # - GStreamer only checks for presence
       # - ABI is already correct
       # - No runtime impact
+
+      # Drop the .deb files the mirror no longer offers, so the cache does
+      # not grow with every package update.
+      sudo apt-get autoclean -yq
+      ls "${APT_ARCHIVES}"/*.deb | wc -l
+      sudo du -sh "${APT_ARCHIVES}"
+  # A pull request can read the caches of its base branch but saves into
+  # its own scope.  Save there only when it had nothing to start from, so
+  # that pull requests do not each keep a copy.
+  - name: Cache save - apt
+    if: ${{ steps.cache-apt.outputs.cache-hit != 'true' && (github.event_name == 'push' || steps.cache-apt.outputs.cache-matched-key == '') }}
+    uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      key: ${{ steps.cache-apt.outputs.cache-primary-key }}
+      path: |
+        ${{ runner.temp }}/apt-archives/*.deb
 
   - name: Install python dependencies
     shell: bash

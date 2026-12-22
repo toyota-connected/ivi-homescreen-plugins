@@ -30,6 +30,7 @@ on:
 jobs:
   install:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +50,7 @@ jobs:
 
   format:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,9 +71,11 @@ jobs:
           # Add LLVM apt repo
           RELEASE_NAME=$(lsb_release -sc 2> /dev/null || echo "noble")
           echo "deb http://apt.llvm.org/${RELEASE_NAME}/ llvm-toolchain-${RELEASE_NAME}-${CLANG_VERSION} main" | sudo tee /etc/apt/sources.list.d/llvm.list
-          # Update and install dependencies
-          sudo apt-get update -yq
-          sudo apt-get install -yq clang-format-18
+          # Update and install dependencies; give up on a stalled connection
+          # instead of waiting on it.
+          APT_NET="-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          sudo apt-get ${APT_NET} update -yq
+          sudo apt-get ${APT_NET} install -yq clang-format-18
 
       - name: find
         working-directory: "${{ github.workspace }}/plugins_source/plugins"
@@ -104,6 +108,7 @@ jobs:
 
   tidy:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: install
 
     steps:
@@ -162,6 +167,7 @@ jobs:
       pull-requests: write
     needs: install
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -199,6 +205,7 @@ jobs:
     #   - https://gh.io/using-larger-runners (GitHub.com only)
     # Consider using larger runners or machines with greater resources for possible analysis time improvements.
     runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     # skip if repository is private
     if: github.event.repository.visibility == 'public'
     needs: install
