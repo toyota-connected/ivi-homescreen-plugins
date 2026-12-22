@@ -3,10 +3,9 @@
 
 #pragma once
 
+#include <charconv>
 #include <cstdint>
-#include <cstdio>
 #include <optional>
-#include <string>
 #include <string_view>
 
 namespace video_player_linux {
@@ -26,14 +25,22 @@ struct GroupLimits {
   uint32_t y{128};
 };
 
-// "16x16" and the like.
+// "16x16" and the like: two decimal numbers from 1 to 1024 with an 'x'
+// between them and nothing else.
 inline std::optional<GroupSize> ParseGroupSize(const std::string_view text) {
-  unsigned x = 0;
-  unsigned y = 0;
-  char end = 0;
-  const std::string s(text);
-  if (std::sscanf(s.c_str(), "%ux%u%c", &x, &y, &end) != 2 || x == 0 ||
-      y == 0 || x > 1024 || y > 1024) {
+  const auto number = [](const std::string_view digits) -> uint32_t {
+    uint32_t value = 0;
+    const char* const end = digits.data() + digits.size();
+    const auto [stop, error] = std::from_chars(digits.data(), end, value);
+    return error == std::errc() && stop == end ? value : 0;
+  };
+  const auto split = text.find('x');
+  if (split == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const uint32_t x = number(text.substr(0, split));
+  const uint32_t y = number(text.substr(split + 1));
+  if (x == 0 || y == 0 || x > 1024 || y > 1024) {
     return std::nullopt;
   }
   return GroupSize{x, y, "VIDEO_PLAYER_VK_GROUP"};
