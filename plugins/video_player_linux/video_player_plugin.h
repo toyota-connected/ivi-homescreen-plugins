@@ -17,10 +17,20 @@
 #ifndef PLUGINS_VIDEO_PLAYER_LINUX_PLUGIN_H_
 #define PLUGINS_VIDEO_PLAYER_LINUX_PLUGIN_H_
 
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include <flutter/method_channel.h>
 #include <flutter/plugin_registrar_homescreen.h>
 
 #include "flutter_desktop_plugin_registrar.h"
+#include "media_discovery.h"
 #include "messages.g.h"
 #include "video_player.h"
 
@@ -43,9 +53,10 @@ class VideoPlayerPlugin final : public flutter::Plugin,
 
   // VideoPlayerApi methods.
   std::optional<FlutterError> Initialize() override;
-  ErrorOr<int64_t> Create(const std::string* asset,
-                          const std::string* uri,
-                          const flutter::EncodableMap& http_headers) override;
+  void Create(const std::string* asset,
+              const std::string* uri,
+              const flutter::EncodableMap& http_headers,
+              std::function<void(ErrorOr<int64_t> reply)> result) override;
   std::optional<FlutterError> Dispose(int64_t texture_id) override;
   std::optional<FlutterError> SetLooping(int64_t texture_id,
                                          bool is_looping) override;
@@ -110,10 +121,61 @@ class VideoPlayerPlugin final : public flutter::Plugin,
 
   flutter::PluginRegistrarDesktop* registrar_{};
 
-  // Probes the media at [url] for video, audio, embedded album art and
-  // text metadata. Returns false only when neither audio nor video streams
-  // can be found (i.e. nothing playable).
-  static bool discover_media_info(const char* url, MediaInfo& info);
+  using CreateResult = std::function<void(ErrorOr<int64_t> reply)>;
+
+  // One create() from the call to its reply.
+  struct CreateRequest {
+    std::string uri;
+    std::map<std::string, std::string> http_headers;
+    CreateResult result;
+  };
+
+  // A probe the worker has finished, on its way to the platform thread.
+  struct Discovered {
+    uint64_t id{0};
+    bool found{false};
+    MediaInfo info;
+  };
+
+  // Turns the arguments of create() into what to play.  Returns the error to
+  // reply with when they name nothing playable.
+  std::optional<FlutterError> ResolveSource(
+      const std::string* asset,
+      const std::string* uri,
+      const flutter::EncodableMap& http_headers,
+      CreateRequest& request) const;
+
+  // Builds the player for a probed source and returns the reply to create().
+  // Platform thread.
+  ErrorOr<int64_t> FinishCreate(CreateRequest& request,
+                                bool found,
+                                const MediaInfo& info);
+
+  // Replies to every create() whose probe has finished.  Platform thread.
+  void FinishDiscovered();
+
+  // Replies with an error to every create() still waiting and stops their
+  // probes.  Platform thread.
+  void CancelPendingCreates();
+
+  // The task the worker posts to the platform thread; |user_data| is token_.
+  static void OnPlatformTask(void* user_data);
+
+  // create() calls waiting for their probe, by request id.  Platform thread
+  // only.
+  std::map<uint64_t, CreateRequest> pending_;
+  uint64_t next_request_{1};
+
+  // Finished probes, written by the worker's thread.
+  std::mutex discovered_mutex_;
+  std::vector<Discovered> discovered_;
+
+  // Names this plugin to OnPlatformTask, which may run after it is gone.
+  uintptr_t token_{0};
+
+  // Started by the first create() that can be answered later.  Last, so its
+  // thread ends before anything it writes to.
+  std::unique_ptr<DiscoveryWorker> worker_;
 };
 
 }  // namespace video_player_linux

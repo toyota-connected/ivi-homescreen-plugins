@@ -70,10 +70,10 @@ class LinuxVideoPlayerApi {
   virtual std::optional<FlutterError> Initialize() = 0;
   // Creates a new instance of the video player.
   // Returns the textureId of the created player.
-  virtual ErrorOr<int64_t> Create(
-      const std::string* asset,
-      const std::string* uri,
-      const flutter::EncodableMap& http_headers) = 0;
+  virtual void Create(const std::string* asset,
+                      const std::string* uri,
+                      const flutter::EncodableMap& http_headers,
+                      std::function<void(ErrorOr<int64_t> reply)> result) = 0;
   // Disposes the video player with the given textureId.
   virtual std::optional<FlutterError> Dispose(int64_t texture_id) = 0;
   // Sets the looping state of the video player with the given textureId.

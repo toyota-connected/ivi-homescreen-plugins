@@ -2555,7 +2555,7 @@ void VideoPlayer::HandleAlbumArt(GstSample* sample) {
   GstMapInfo map;
   if (!gst_buffer_map(buffer, &map, GST_MAP_READ))
     return;
-  // 10 MB cap (see discover_media_info for rationale).
+  // 10 MB cap (see ReadMediaInfo for rationale).
   constexpr size_t kMaxAlbumArtBytes = static_cast<size_t>(10) * 1024 * 1024;
   if (map.size == 0 || map.size > kMaxAlbumArtBytes) {
     if (map.size > kMaxAlbumArtBytes) {
