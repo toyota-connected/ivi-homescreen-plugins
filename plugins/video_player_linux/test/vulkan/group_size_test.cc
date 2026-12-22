@@ -53,6 +53,21 @@ TEST(GroupSize, TakesTheEnvironmentFirst) {
   EXPECT_EQ(ChooseGroupSize(0x14e4, "V3D 4.2", kRoomy, "big").x, 16U);
 }
 
+TEST(GroupSize, ReadsOnlyPlainSizes) {
+  const auto g = video_player_linux::ParseGroupSize("32x8");
+  ASSERT_TRUE(g.has_value());
+  EXPECT_EQ(g->x, 32U);
+  EXPECT_EQ(g->y, 8U);
+  EXPECT_TRUE(video_player_linux::ParseGroupSize("1024x1").has_value());
+  for (const char* text :
+       {"", "x", "8", "8x", "x8", "8x8x8", "8x8 ", " 8x8", "+8x8", "-8x8",
+        "8x-8", "0x8", "8x0", "1025x1", "0x10x8", "8X8", "8.0x8",
+        // Wraps to 8 when read as a 32-bit number.
+        "4294967304x8", "-4294967288x8", "99999999999999999999x8"}) {
+    EXPECT_FALSE(video_player_linux::ParseGroupSize(text).has_value()) << text;
+  }
+}
+
 // Nothing past what the device allows, wherever the size comes from.
 TEST(GroupSize, StaysWithinTheDevicesLimits) {
   constexpr GroupLimits kSmall{128, 128, 128};
