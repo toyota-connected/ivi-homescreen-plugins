@@ -27,6 +27,13 @@ include_directories(
 
 find_package(PkgConfig REQUIRED)
 
+# The shell adds this folder before it calls enable_testing(), and a folder
+# only inherits that from its parent when it is added.  Without this the
+# plugins' add_test() calls are dropped and ctest never lists them.
+if (BUILD_UNIT_TESTS)
+    enable_testing()
+endif ()
+
 macro(ENABLE_PLUGIN plugin)
 
     string(TOUPPER ${plugin} ucase_plugin)
