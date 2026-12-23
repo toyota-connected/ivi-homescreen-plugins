@@ -16,6 +16,7 @@
 
 #include "video_player.h"
 #include "audio_sink.h"
+#include "seeking.h"
 #include "vk_frame_ring.h"
 
 #include <flutter/event_channel.h>
@@ -834,6 +835,14 @@ void VideoPlayer::OnAsyncDone() {
 void VideoPlayer::Seek(const gint64 position) {
   // Exact: the key frame before it can be seconds early.  Sets the speed as
   // well, which a seek resets.
+  const Seekable seekable = SourceSeekable(playbin_);
+  if (seekable == Seekable::kNo) {
+    // A live source: there is nowhere else to go, and nothing has failed.
+    IHS_DEBUG("[VideoPlayer] Seek to {} ignored: the source cannot seek",
+              position);
+    ApplyPlaybackSpeed();
+    return;
+  }
   const double pending = pending_rate_.load();
   const double rate = pending > 0 ? pending : 1.0;
   if (gst_element_seek(playbin_, rate, GST_FORMAT_TIME,
@@ -842,6 +851,10 @@ void VideoPlayer::Seek(const gint64 position) {
                        GST_SEEK_TYPE_SET, position, GST_SEEK_TYPE_NONE,
                        static_cast<gint64>(GST_CLOCK_TIME_NONE))) {
     rate_.store(rate);
+  } else if (seekable == Seekable::kUnknown && is_live_) {
+    // A live source that is not playing yet, which is when it would have
+    // said that it cannot seek.
+    IHS_DEBUG("[VideoPlayer] Seek to {} refused by a live source", position);
   } else {
     ihs::log::error("[VideoPlayer] Seek Failed");
   }
@@ -1002,6 +1015,24 @@ void VideoPlayer::ApplyPlaybackSpeed() {
   }
 
   const auto playbackSpeed = pending;
+  const Seekable seekable = SourceSeekable(playbin_);
+  if (seekable == Seekable::kUnknown && is_live_) {
+    // A live source says whether it can seek once it plays, and video_player
+    // sets the speed right after play().  Applied when PLAYING is reached.
+    return;
+  }
+  if (seekable == Seekable::kNo) {
+    // Speed is set with a seek, which a live source refuses.  It plays at
+    // 1.0, so that much is already so; video_player asks for it on every
+    // play().  Recorded either way, so the request is not sent again.
+    if (playbackSpeed != 1.0) {
+      ihs::log::warn(
+          "[VideoPlayer] Playback speed {} ignored: the source cannot seek",
+          playbackSpeed);
+    }
+    rate_.store(playbackSpeed);
+    return;
+  }
   gint64 pos = 0;
   if (!gst_element_query_position(playbin_, GST_FORMAT_TIME, &pos)) {
     pos = position_.load();
