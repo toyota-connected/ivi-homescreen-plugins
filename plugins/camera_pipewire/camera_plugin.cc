@@ -184,6 +184,11 @@ void CameraPlugin::Create(
               });
         };
 
+    if (new_camera->texture_id() < 0) {
+      result(ErrorOr<int64_t>(FlutterError(
+          "texture_failed", "Could not register the preview texture.")));
+      return;
+    }
     CameraId_CameraStream.insert({camera_id, new_camera});
     TextureId_CameraStream.insert({new_camera->texture_id(), new_camera});
   }

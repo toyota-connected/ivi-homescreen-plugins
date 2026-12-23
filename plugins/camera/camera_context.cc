@@ -169,8 +169,12 @@ std::string CameraContext::Initialize(
       });
 
   flutter::TextureVariant texture = *mPreview.gpu_surface_texture;
-  texture_registrar_->RegisterTexture(&texture);
-  texture_registrar_->MarkTextureFrameAvailable(mPreview.textureId);
+  mPreview.registeredTextureId = texture_registrar_->RegisterTexture(&texture);
+  if (mPreview.registeredTextureId < 0) {
+    ihs::log::error("[camera_plugin] texture registration failed");
+  } else {
+    texture_registrar_->MarkTextureFrameAvailable(mPreview.registeredTextureId);
+  }
 
   auto props = mCamera->properties();
 

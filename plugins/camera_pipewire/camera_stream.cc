@@ -194,11 +194,11 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   glGenFramebuffers(1, &framebuffer_);
   glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
 
-  glGenTextures(1, &texture_id_);
+  glGenTextures(1, &gl_texture_);
   glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT);
 
-  glBindTexture(GL_TEXTURE_2D, texture_id_);
+  glBindTexture(GL_TEXTURE_2D, gl_texture_);
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -207,7 +207,7 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
                GL_UNSIGNED_BYTE, nullptr);
   glBindTexture(GL_TEXTURE_2D, 0);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                         texture_id_, 0);
+                         gl_texture_, 0);
 
   if (auto status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
       status != GL_FRAMEBUFFER_COMPLETE) {
@@ -221,7 +221,7 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
 
   descriptor = {
       .struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor),
-      .handle = &texture_id_,
+      .handle = &gl_texture_,
       .width = static_cast<size_t>(width),
       .height = static_cast<size_t>(height),
       .visible_width = static_cast<size_t>(width),
@@ -237,7 +237,13 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
           -> const FlutterDesktopGpuSurfaceDescriptor* { return &descriptor; });
 
   flutter::TextureVariant texture = *gpu_surface_texture;
-  registrar_->texture_registrar()->RegisterTexture(&texture);
+  // The id is the one the registrar returns.  It is not the GL name, which
+  // the driver hands out again once a texture is deleted.
+  texture_id_ = registrar_->texture_registrar()->RegisterTexture(&texture);
+  if (texture_id_ < 0) {
+    ihs::log::error("[camera_plugin] texture registration failed");
+    return;
+  }
   registrar_->texture_registrar()->MarkTextureFrameAvailable(texture_id_);
 }
 
@@ -544,7 +550,7 @@ void camera_stream::HandleProcess() {
       glViewport(0, 0, width_, height_);
 
       glActiveTexture(GL_TEXTURE0);
-      glBindTexture(GL_TEXTURE_2D, texture_id_);
+      glBindTexture(GL_TEXTURE_2D, gl_texture_);
       glUniform1i(0, 0);
       glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
