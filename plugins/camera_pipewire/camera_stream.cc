@@ -238,12 +238,16 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
       [&](size_t /* width */, size_t /* height */)
           -> const FlutterDesktopGpuSurfaceDescriptor* { return &descriptor; });
 
-  flutter::TextureVariant texture = *gpu_surface_texture;
+  // A member: the registrar keeps a pointer into the variant.
+  texture_variant_ =
+      std::make_unique<flutter::TextureVariant>(*gpu_surface_texture);
   // The id is the one the registrar returns.  It is not the GL name, which
   // the driver hands out again once a texture is deleted.
-  texture_id_ = registrar_->texture_registrar()->RegisterTexture(&texture);
+  texture_id_ =
+      registrar_->texture_registrar()->RegisterTexture(texture_variant_.get());
   if (texture_id_ < 0) {
     ihs::log::error("[camera_plugin] texture registration failed");
+    ReleaseTexture();
     return;
   }
   registrar_->texture_registrar()->MarkTextureFrameAvailable(texture_id_);
@@ -254,6 +258,30 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
 //------------------------------------------------------------------------------
 camera_stream::~camera_stream() {
   Stop();
+  ReleaseTexture();
+}
+
+//------------------------------------------------------------------------------
+// Give the preview texture back: its GL objects and its registration.  Only
+// with the stream stopped, so that no frame is being uploaded.
+//------------------------------------------------------------------------------
+void camera_stream::ReleaseTexture() {
+  std::lock_guard lock(frame_mutex_);
+  auto* textures = registrar_->texture_registrar();
+  if (gl_texture_ != 0 || framebuffer_ != 0) {
+    // Without a context (the shell is shutting down) the objects go with it.
+    if (textures->TextureMakeCurrent()) {
+      glDeleteFramebuffers(1, &framebuffer_);
+      glDeleteTextures(1, &gl_texture_);
+      textures->TextureClearCurrent();
+    }
+    framebuffer_ = 0;
+    gl_texture_ = 0;
+  }
+  if (texture_id_ >= 0) {
+    textures->UnregisterTexture(texture_id_);
+    texture_id_ = -1;
+  }
 }
 
 //------------------------------------------------------------------------------

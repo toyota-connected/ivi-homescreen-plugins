@@ -110,6 +110,8 @@ class CameraContext : public flutter::Plugin {
 
     // The Surface Descriptor sent to Flutter when a texture frame is available.
     std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture;
+    // What the registrar was given; it keeps a pointer into it.
+    std::unique_ptr<flutter::TextureVariant> texture_variant;
     FlutterDesktopGpuSurfaceDescriptor descriptor{};
   } mPreview;
 
