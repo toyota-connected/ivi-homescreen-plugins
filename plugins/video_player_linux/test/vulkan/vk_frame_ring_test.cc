@@ -376,6 +376,10 @@ TEST_P(VkFrameRingTest, ConvertsLikeTheFormula) {
                                         static_cast<uint32_t>(c.height));
   unsetenv("VIDEO_PLAYER_VK_GROUP");
   ASSERT_NE(ring, nullptr);
+  // A hue shader is compiled in the background, and the frames before it is
+  // ready are drawn without the hue: draw one to ask for it, and wait.
+  ASSERT_TRUE(ring->Draw(buffer, info, c.balance));
+  ring->WaitForPipelines();
   // More frames than images, so that every one is used again.
   for (int i = 0; i < 5; ++i) {
     ASSERT_TRUE(ring->Draw(buffer, info, c.balance));

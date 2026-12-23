@@ -357,14 +357,61 @@ bool VkFrameRing::InitPipeline() {
   return true;
 }
 
-// Compiling takes most of a second on a small GPU, so only the format in use.
-VkPipeline VkFrameRing::PipelineFor(const bool nv12, const bool hue) {
-  auto& entry = pipelines_[(nv12 ? 1U : 0U) + (hue ? 2U : 0U)];
-  if (entry.tried) {
-    return entry.pipeline;
+// Compiling takes most of a second on a small GPU, so only the format in use,
+// and the hue variant only once a hue is set.  That one must not hold up the
+// streaming thread, which would freeze the picture for as long: it is compiled
+// on a thread of its own, and the hue shows when it is ready.
+VkPipeline VkFrameRing::PipelineFor(const bool nv12,
+                                    const bool hue,
+                                    bool* with_hue) {
+  *with_hue = false;
+  auto& plain = pipelines_[nv12 ? 1U : 0U];
+  if (plain.state.load(std::memory_order_acquire) == PipelineState::kNone) {
+    plain.pipeline = BuildPipeline(nv12, false);
+    plain.state.store(plain.pipeline != VK_NULL_HANDLE ? PipelineState::kReady
+                                                       : PipelineState::kFailed,
+                      std::memory_order_release);
   }
-  entry.tried = true;
-  auto& f = *fn_;
+  if (!hue || plain.pipeline == VK_NULL_HANDLE) {
+    return plain.pipeline;
+  }
+  auto& entry = pipelines_[(nv12 ? 1U : 0U) + 2U];
+  switch (entry.state.load(std::memory_order_acquire)) {
+    case PipelineState::kReady:
+      *with_hue = true;
+      return entry.pipeline;
+    case PipelineState::kNone:
+      entry.state.store(PipelineState::kBuilding, std::memory_order_release);
+      entry.builder = std::thread([this, &entry, nv12] {
+        entry.pipeline = BuildPipeline(nv12, true);
+        if (entry.pipeline == VK_NULL_HANDLE) {
+          ihs::log::warn(
+              "[VideoPlayer] Vulkan: no hue shader; the hue setting is "
+              "left out");
+        }
+        entry.state.store(entry.pipeline != VK_NULL_HANDLE
+                              ? PipelineState::kReady
+                              : PipelineState::kFailed,
+                          std::memory_order_release);
+      });
+      break;
+    case PipelineState::kBuilding:
+    case PipelineState::kFailed:
+      break;
+  }
+  return plain.pipeline;
+}
+
+void VkFrameRing::WaitForPipelines() {
+  for (auto& entry : pipelines_) {
+    if (entry.builder.joinable()) {
+      entry.builder.join();
+    }
+  }
+}
+
+VkPipeline VkFrameRing::BuildPipeline(const bool nv12, const bool hue) const {
+  const auto& f = *fn_;
   VkShaderModuleCreateInfo module_info{};
   module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
   if (hue) {
@@ -395,13 +442,14 @@ VkPipeline VkFrameRing::PipelineFor(const bool nv12, const bool hue) {
                                        entries.data(), sizeof(group_), &group_};
   info.stage.pSpecializationInfo = &constants;
   info.layout = pipeline_layout_;
+  VkPipeline pipeline = VK_NULL_HANDLE;
   if (f.CreateComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
-                               &entry.pipeline) != VK_SUCCESS) {
+                               &pipeline) != VK_SUCCESS) {
     ihs::log::error("[VideoPlayer] vkCreateComputePipelines failed");
-    entry.pipeline = VK_NULL_HANDLE;
+    pipeline = VK_NULL_HANDLE;
   }
   f.DestroyShaderModule(device_, shader, nullptr);
-  return entry.pipeline;
+  return pipeline;
 }
 
 bool VkFrameRing::InitImport(const IhsVulkanContext& ctx) {
@@ -634,6 +682,8 @@ bool VkFrameRing::InitStaging(Slot& slot) {
 }
 
 VkFrameRing::~VkFrameRing() {
+  // A hue shader may still be compiling, with the device and the layout.
+  WaitForPipelines();
   auto& f = *fn_;
   if (device_ == VK_NULL_HANDLE) {
     return;
@@ -1020,10 +1070,17 @@ bool VkFrameRing::Convert(Slot& slot,
                           const GstVideoColorimetry& color,
                           const dmabuf_import::Balance& balance,
                           GstBuffer* held) {
-  // Made when the first frame needs it, the hue one with the first hue.
-  VkPipeline pipeline = PipelineFor(layout.uv_step == 2, balance.hue != 0.0f);
+  // Made when the first frame needs it.  The hue one is asked for with the
+  // first hue and used once compiled; until then the hue is left out.
+  bool with_hue = false;
+  VkPipeline pipeline =
+      PipelineFor(layout.uv_step == 2, balance.hue != 0.0f, &with_hue);
   if (pipeline == VK_NULL_HANDLE) {
     return false;
+  }
+  dmabuf_import::Balance applied = balance;
+  if (!with_hue) {
+    applied.hue = 0.0f;
   }
   auto& f = *fn_;
   VkDescriptorBufferInfo frame{};
@@ -1041,7 +1098,7 @@ bool VkFrameRing::Convert(Slot& slot,
   std::array<float, 9> matrix{};
   std::array<float, 3> offset{};
   dmabuf_import::YuvToRgb(color, matrix, offset);
-  dmabuf_import::ApplyBalance(balance, matrix, offset);
+  dmabuf_import::ApplyBalance(applied, matrix, offset);
   Params params{};
   // For samples as bytes, with the offsets multiplied out.  The matrix is by
   // columns, and has U in red and V in blue only with a hue setting, which
