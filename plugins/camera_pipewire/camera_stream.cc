@@ -16,6 +16,7 @@
 
 #include "camera_stream.h"
 
+#include <array>
 #include <cerrno>
 #include <csetjmp>
 #include <cstdio>
@@ -29,6 +30,7 @@
 
 #include <GLES2/gl2.h>
 #include <jpeglib.h>
+#include <spa/param/buffers.h>
 #include <spa/param/format-utils.h>
 #include <spa/param/format.h>
 #include <spa/param/video/raw-utils.h>
@@ -297,6 +299,7 @@ bool camera_stream::Start(const std::string& camera_id) {
     static pw_stream_events streamEvents{};
     streamEvents.version = PW_VERSION_STREAM_EVENTS;
     streamEvents.state_changed = OnStreamStateChanged;
+    streamEvents.param_changed = OnStreamParamChanged;
     streamEvents.process = OnStreamProcess;
 
     pw_stream_add_listener(pw_stream_, &stream_listener_, &streamEvents, this);
@@ -598,10 +601,43 @@ const char* StreamStateToString(const pw_stream_state state) {
 void camera_stream::OnStreamStateChanged(void* /*data*/,
                                          const pw_stream_state old_state,
                                          const pw_stream_state new_state,
-                                         const char* /*error*/) {
+                                         const char* error) {
+  if (new_state == PW_STREAM_STATE_ERROR) {
+    // Without this the preview stays empty and nothing says why.
+    ihs::log::error("[CameraStream] stream error: {}",
+                    error != nullptr ? error : "(no message)");
+  }
   ihs::log::debug("[CameraStream] stream state changed from {} to {}",
                   StreamStateToString(old_state),
                   StreamStateToString(new_state));
+}
+
+// The format is settled: say which buffers the stream takes.  PipeWire waits
+// for this answer before it hands buffers over, and without one it fails the
+// stream ("error use input buffers").  The frames are read through a pointer
+// (PW_STREAM_FLAG_MAP_BUFFERS), so memory that can be mapped is asked for.
+void camera_stream::OnStreamParamChanged(void* data,
+                                         const uint32_t id,
+                                         const spa_pod* param) {
+  auto* self = static_cast<camera_stream*>(data);
+  if (param == nullptr || id != SPA_PARAM_Format ||
+      self->pw_stream_ == nullptr) {
+    return;
+  }
+  std::array<uint8_t, 256> pod_buffer{};
+  spa_pod_builder builder{};
+  spa_pod_builder_init(&builder, pod_buffer.data(),
+                       static_cast<uint32_t>(pod_buffer.size()));
+  const spa_pod* params[1];
+  params[0] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
+      &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+      SPA_PARAM_BUFFERS_dataType,
+      SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) |
+                               (1 << SPA_DATA_MemPtr))));
+  if (const int res = pw_stream_update_params(self->pw_stream_, params, 1);
+      res < 0) {
+    ihs::log::error("[CameraStream] pw_stream_update_params() error: {}", res);
+  }
 }
 
 void camera_stream::OnStreamProcess(void* data) {
