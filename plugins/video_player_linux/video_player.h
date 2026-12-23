@@ -154,6 +154,9 @@ class VideoPlayer {
   int audio_sample_rate_{0};
 
   int64_t m_texture_id{};
+  // The GL texture the frames are drawn into, on the GL path.  Its name is
+  // not the texture id.
+  uint32_t gl_texture_name_{};
   std::atomic<bool> m_valid = true;
   std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture_;
   // Vulkan backends: frames go to the engine as VkImage textures.  Shared
