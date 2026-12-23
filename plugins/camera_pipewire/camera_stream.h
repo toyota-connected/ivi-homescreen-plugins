@@ -70,8 +70,10 @@ class camera_stream {
   /**
    * Get the Flutter texture ID associated with this stream.
    * Use this ID in Flutter's Texture() widget to display the camera feed.
+   * It is the id the texture registrar returned, not the GL texture name,
+   * and is negative if the registration failed.
    */
-  [[nodiscard]] GLuint texture_id() const { return texture_id_; }
+  [[nodiscard]] int64_t texture_id() const { return texture_id_; }
 
   [[nodiscard]] std::string camera_id() const { return camera_id_; }
   [[nodiscard]] int camera_width() const { return width_; }
@@ -100,7 +102,10 @@ class camera_stream {
   // The listener hook must stay in scope; never store it on the stack.
   spa_hook stream_listener_{};
 
-  GLuint texture_id_{};
+  // The GL texture the frames are uploaded to, and the id the texture
+  // registrar gave it.  The two are different numbers.
+  GLuint gl_texture_{};
+  int64_t texture_id_{-1};
   GLuint framebuffer_{};
 
   std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture;

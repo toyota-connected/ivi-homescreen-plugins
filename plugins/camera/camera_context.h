@@ -100,6 +100,9 @@ class CameraContext : public flutter::Plugin {
     std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink;
 
     GLuint textureId{};
+    // The id the texture registrar gave the texture named by |textureId|;
+    // negative until it is registered.  It is not the GL name.
+    int64_t registeredTextureId{-1};
     GLuint framebuffer{};
     GLuint program;
     GLsizei width, height;

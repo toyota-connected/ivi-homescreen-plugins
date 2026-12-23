@@ -120,7 +120,7 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
       stream_handlers_;
 
   std::map<std::string, std::shared_ptr<camera_stream>> CameraId_CameraStream;
-  std::map<GLuint, std::shared_ptr<camera_stream>> TextureId_CameraStream;
+  std::map<int64_t, std::shared_ptr<camera_stream>> TextureId_CameraStream;
 
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
       image_channel_;
