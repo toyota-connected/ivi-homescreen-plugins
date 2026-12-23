@@ -112,7 +112,16 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
 }
 
 CameraPlugin::~CameraPlugin() {
+  // The streams stop on the PipeWire loop, so they go before it does.
+  TextureId_CameraStream.clear();
+  CameraId_CameraStream.clear();
   pipewire_graph::instance().shutdown();
+}
+
+std::shared_ptr<camera_stream> CameraPlugin::FindStream(
+    const int64_t texture_id) const {
+  const auto it = TextureId_CameraStream.find(texture_id);
+  return it == TextureId_CameraStream.end() ? nullptr : it->second;
 }
 
 ErrorOr<flutter::EncodableList> CameraPlugin::GetAvailableCameras() {
@@ -200,10 +209,12 @@ void CameraPlugin::Create(
 void CameraPlugin::Initialize(
     const int64_t texture_id,
     const std::function<void(ErrorOr<PlatformSize> reply)> result) {
-  if (TextureId_CameraStream.find(texture_id) == TextureId_CameraStream.end()) {
-    return;  // means, the texture_id is not found.
+  const auto camera_stream = FindStream(texture_id);
+  if (!camera_stream) {
+    result(ErrorOr<PlatformSize>(
+        FlutterError("camera_not_found", "No camera for this texture id.")));
+    return;
   }
-  const auto camera_stream = TextureId_CameraStream[texture_id];
 
   result(ErrorOr(PlatformSize(camera_stream->camera_width(),
                               camera_stream->camera_height())));
@@ -239,11 +250,18 @@ void CameraPlugin::blit_fb(uint8_t const* pixels) const {
 
 std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {
   ihs::log::debug("[camera_plugin] dispose texture_id: {}", texture_id);
-  const auto it = TextureId_CameraStream.find(texture_id);
-  if (it == TextureId_CameraStream.end() || !it->second) {
+  const auto stream = FindStream(texture_id);
+  if (!stream) {
     return FlutterError("camera_not_found", "No camera for this texture id.");
   }
-  it->second->Stop();
+  stream->Stop();
+  // Forget the stream, which gives its texture back.  A later create for the
+  // same camera makes a new one.
+  TextureId_CameraStream.erase(texture_id);
+  for (auto it = CameraId_CameraStream.begin();
+       it != CameraId_CameraStream.end();) {
+    it = it->second == stream ? CameraId_CameraStream.erase(it) : std::next(it);
+  }
   return {};
 }
 
@@ -281,7 +299,11 @@ void CameraPlugin::PausePreview(
     const int64_t texture_id,
     const std::function<void(std::optional<FlutterError> reply)> result) {
   ihs::log::debug("[camera_plugin] pause preview texture_id: {}", texture_id);
-  const auto camera_stream = TextureId_CameraStream[texture_id];
+  const auto camera_stream = FindStream(texture_id);
+  if (!camera_stream) {
+    result(FlutterError("camera_not_found", "No camera for this texture id."));
+    return;
+  }
   camera_stream->PauseStream();
   result({});
 }
@@ -290,7 +312,11 @@ void CameraPlugin::ResumePreview(
     const int64_t texture_id,
     const std::function<void(std::optional<FlutterError> reply)> result) {
   ihs::log::debug("[camera_plugin] resume preview");
-  const auto camera_stream = TextureId_CameraStream[texture_id];
+  const auto camera_stream = FindStream(texture_id);
+  if (!camera_stream) {
+    result(FlutterError("camera_not_found", "No camera for this texture id."));
+    return;
+  }
   camera_stream->ResumeStream();
   result({});
 }

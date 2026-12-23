@@ -106,6 +106,10 @@ class camera_stream {
   // registrar gave it.  The two are different numbers.
   GLuint gl_texture_{};
   int64_t texture_id_{-1};
+  // What the registrar was given; it keeps a pointer into it.
+  std::unique_ptr<flutter::TextureVariant> texture_variant_;
+
+  void ReleaseTexture();
   GLuint framebuffer_{};
 
   std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture;

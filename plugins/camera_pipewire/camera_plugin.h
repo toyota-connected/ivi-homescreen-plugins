@@ -122,6 +122,10 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   std::map<std::string, std::shared_ptr<camera_stream>> CameraId_CameraStream;
   std::map<int64_t, std::shared_ptr<camera_stream>> TextureId_CameraStream;
 
+  // The stream showing on |texture_id|, or null.
+  [[nodiscard]] std::shared_ptr<camera_stream> FindStream(
+      int64_t texture_id) const;
+
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
       image_channel_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> image_sink_;
