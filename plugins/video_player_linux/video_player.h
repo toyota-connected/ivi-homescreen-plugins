@@ -237,6 +237,13 @@ class VideoPlayer {
   AudioSettings audio_settings_;
   std::optional<VideoBalance> video_balance_;
   GSource* settings_source_{};
+  // A picture setting changed while paused, and the paused frame has not been
+  // drawn again with it yet.  Only on the thread of context_.
+  bool redraw_due_{};
+  // How long the settings wait before they look again at a pipeline that had
+  // a state change or a seek in progress.
+  static constexpr guint kSettingsRetryMs = 100;
+  void ScheduleSettingsRetry();
   AudioSettings audio_applied_;                  // context_'s thread
   std::optional<VideoBalance> balance_applied_;  // the same
   void ScheduleSettings();
