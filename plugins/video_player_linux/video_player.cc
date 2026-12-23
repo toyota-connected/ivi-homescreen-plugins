@@ -742,8 +742,11 @@ void VideoPlayer::Play() {
 }
 
 void VideoPlayer::Pause() {
+  // The state it is in now, without waiting for a change in progress: this
+  // is the platform thread, and a seek into data that has not arrived can
+  // take as long as the network does.
   GstState state;
-  gst_element_get_state(playbin_, &state, nullptr, GST_SECOND);
+  gst_element_get_state(playbin_, &state, nullptr, 0);
   if (state != GST_STATE_NULL) {
     target_state_ = GST_STATE_PAUSED;
     const GstStateChangeReturn ret =
@@ -1308,6 +1311,16 @@ void VideoPlayer::ScheduleSettings() {
   g_source_attach(settings_source_, context_);
 }
 
+void VideoPlayer::ScheduleSettingsRetry() {
+  std::lock_guard lock(settings_mutex_);
+  if (settings_source_) {
+    return;  // a newer change is on its way already
+  }
+  settings_source_ = g_timeout_source_new(kSettingsRetryMs);
+  g_source_set_callback(settings_source_, OnSettings, this, nullptr);
+  g_source_attach(settings_source_, context_);
+}
+
 gboolean VideoPlayer::OnSettings(gpointer user_data) {
   auto* self = static_cast<VideoPlayer*>(user_data);
   AudioSettings audio;
@@ -1331,12 +1344,27 @@ gboolean VideoPlayer::OnSettings(gpointer user_data) {
   if (balance_changed) {
     self->SetBalance(*balance);
     self->balance_applied_ = balance;
+    self->redraw_due_ = true;
+  }
+  // A playing video shows the settings with its next frame.
+  if (self->target_state_ == GST_STATE_PLAYING) {
+    self->redraw_due_ = false;
+  }
+  // A restart and a redraw wait for the pipeline, on the platform thread.
+  // With a state change or a seek still in progress, as when the data it
+  // needs has not arrived, that wait is as long as the network takes.  They
+  // are put off until the pipeline has settled, when the waits are short.
+  if ((audio_changed || self->redraw_due_) &&
+      gst_element_get_state(self->playbin_, nullptr, nullptr, 0) ==
+          GST_STATE_CHANGE_ASYNC) {
+    self->ScheduleSettingsRetry();
+    return G_SOURCE_REMOVE;
   }
   if (audio_changed) {
     self->Restart([&] { self->ApplyAudioSettings(audio); });
   }
-  // A playing video shows the settings with its next frame.
-  if (balance_changed && self->target_state_ != GST_STATE_PLAYING) {
+  if (self->redraw_due_) {
+    self->redraw_due_ = false;
     self->Redraw();
   }
   if (self->equalizer_ && !audio.equalizer.empty()) {
