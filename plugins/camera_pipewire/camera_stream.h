@@ -131,6 +131,9 @@ class camera_stream {
                                    pw_stream_state old_state,
                                    pw_stream_state new_state,
                                    const char* error);
+  static void OnStreamParamChanged(void* data,
+                                   uint32_t id,
+                                   const spa_pod* param);
   static void OnStreamProcess(void* data);
 };
 
