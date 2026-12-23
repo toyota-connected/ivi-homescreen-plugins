@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <flutter_texture_registrar.h>
@@ -68,6 +69,10 @@ class VkFrameRing {
   bool Draw(GstBuffer* buffer,
             const GstVideoInfo& info,
             const dmabuf_import::Balance& balance = {});
+
+  // Waits for a shader being compiled in the background (see PipelineFor).
+  // For tests, which compare the picture with the hue applied.
+  void WaitForPipelines();
 
   // Raster thread, from the GPU-surface callback: the newest uploaded image,
   // or nullptr before the first one.  Each non-null return is released once
@@ -125,8 +130,15 @@ class VkFrameRing {
   bool Init();
   bool InitImport(const IhsVulkanContext& ctx);
   bool InitPipeline();
-  // Null when the pipeline could not be created.
-  VkPipeline PipelineFor(bool nv12, bool hue);
+  // Compiles one conversion; null when it could not be created.  Uses only
+  // what Init set up, so it may run beside the streaming thread.
+  VkPipeline BuildPipeline(bool nv12, bool hue) const;
+  // The pipeline to convert with, or null when it could not be created.  The
+  // one without a hue is compiled here, on the first frame.  The one with a
+  // hue is compiled on a thread of its own when a hue is first set, and until
+  // it is ready the frames get the pipeline without: |with_hue| says which
+  // was returned, since the two take different constants.
+  VkPipeline PipelineFor(bool nv12, bool hue, bool* with_hue);
   bool InitSlot(Slot& slot);
   bool InitStaging(Slot& slot);
   // A slot neither the engine nor the GPU uses, or -1.
@@ -161,9 +173,13 @@ class VkFrameRing {
   VkDescriptorSetLayout set_layout_{VK_NULL_HANDLE};
   VkDescriptorPool set_pool_{VK_NULL_HANDLE};
   VkPipelineLayout pipeline_layout_{VK_NULL_HANDLE};
+  enum class PipelineState : uint8_t { kNone, kBuilding, kReady, kFailed };
   struct Pipeline {
+    // Written before |state| becomes kReady, and not after.
     VkPipeline pipeline{VK_NULL_HANDLE};
-    bool tried{false};
+    std::atomic<PipelineState> state{PipelineState::kNone};
+    // Compiles a hue pipeline.  Joined before the ring's Vulkan objects go.
+    std::thread builder;
   };
   // For I420 and NV12, then the same two with a hue setting.
   std::array<Pipeline, 4> pipelines_{};
