@@ -33,6 +33,7 @@
 
 #include "dmabuf_import.h"
 #include "dmabuf_probe.h"
+#include "media_discovery.h"
 #include "nv12.h"
 
 #include <gst/gst.h>
@@ -67,33 +68,6 @@ struct VideoBalance {
     return brightness == other.brightness && contrast == other.contrast &&
            saturation == other.saturation && hue == other.hue;
   }
-};
-
-/// Media stream information populated by `GstDiscoverer` before player
-/// construction. Carries everything required to decide between A/V and
-/// audio-only modes and to seed the initial Flutter event payloads.
-struct MediaInfo {
-  int width = 0;
-  int height = 0;
-  gint64 duration = 0;
-  bool has_video = false;
-  bool has_audio = false;
-  gint n_audio_streams = 0;
-  std::string audio_codec;
-  int audio_channels = 0;
-  int audio_sample_rate = 0;
-
-  // Embedded album art (typically front cover) extracted from tags.
-  std::vector<uint8_t> album_art;
-  std::string album_art_mime;
-
-  // Text metadata extracted from tags.
-  std::string title;
-  std::string artist;
-  std::string album;
-  std::string album_artist;
-  std::string genre;
-  int track_number = 0;
 };
 
 class VideoPlayer {

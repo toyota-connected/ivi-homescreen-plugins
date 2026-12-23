@@ -21,17 +21,39 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
-#include <gst/pbutils/pbutils.h>
-#include <gst/tag/tag.h>
 #include <cstring>
 
+#include <ihs/platform_view.h>
+
+#include "media_discovery.h"
 #include "messages.g.h"
 #include "plugins/common/glib/main_loop.h"
 #include "video_player.h"
 
 namespace video_player_linux {
+
+namespace {
+
+// The plugins that can still take a task on the platform thread, by token.
+// A task posted for a plugin that has since gone finds nothing here.
+std::mutex g_plugins_mutex;
+std::map<uintptr_t, VideoPlayerPlugin*> g_plugins;
+uintptr_t g_next_token = 1;
+
+// Whether work can be handed back to this thread later.  It cannot with a
+// shell that predates the call, or one built without the compositor.
+bool CanPostToPlatformThread() {
+  return ihs_pv_post_platform_task != nullptr &&
+         ihs_pv_is_platform_thread != nullptr &&
+         ihs_pv_is_platform_thread() == 1;
+}
+
+}  // namespace
 
 // static
 void VideoPlayerPlugin::RegisterWithRegistrar(
@@ -42,6 +64,13 @@ void VideoPlayerPlugin::RegisterWithRegistrar(
 }
 
 VideoPlayerPlugin::~VideoPlayerPlugin() {
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    g_plugins.erase(token_);
+  }
+  // Joins the worker, so nothing writes to this plugin from here on.  The
+  // create() calls still waiting get no reply: the messenger is going too.
+  worker_.reset();
   for (auto& [id, player] : videoPlayers) {
     VideoPlayer::Dispose(std::move(player));
   }
@@ -55,9 +84,14 @@ VideoPlayerPlugin::VideoPlayerPlugin(flutter::PluginRegistrarDesktop* registrar)
 
   // start the main loop if not already running
   plugin_common_glib::MainLoop::GetInstance();
+
+  const std::lock_guard lock(g_plugins_mutex);
+  token_ = g_next_token++;
+  g_plugins.emplace(token_, this);
 }
 
 std::optional<FlutterError> VideoPlayerPlugin::Initialize() {
+  CancelPendingCreates();
   for (auto& [id, player] : videoPlayers) {
     VideoPlayer::Dispose(std::move(player));
   }
@@ -80,14 +114,14 @@ static bool has_header_injection(const std::string& value) {
          value.find('\0') != std::string::npos;
 }
 
-ErrorOr<int64_t> VideoPlayerPlugin::Create(
+std::optional<FlutterError> VideoPlayerPlugin::ResolveSource(
     const std::string* asset,
     const std::string* uri,
-    const flutter::EncodableMap& http_headers) {
+    const flutter::EncodableMap& http_headers,
+    CreateRequest& request) const {
   std::string asset_to_load;
   std::map<std::string, std::string> http_headers_;
 
-  std::unique_ptr<VideoPlayer> player;
   if (asset && !asset->empty()) {
     asset_to_load = "file://";
     std::filesystem::path path;
@@ -135,9 +169,119 @@ ErrorOr<int64_t> VideoPlayerPlugin::Create(
 
   IHS_DEBUG("[VideoPlayer] asset: {}", asset_to_load);
 
-  try {
+  request.uri = std::move(asset_to_load);
+  request.http_headers = std::move(http_headers_);
+  return std::nullopt;
+}
+
+void VideoPlayerPlugin::Create(
+    const std::string* asset,
+    const std::string* uri,
+    const flutter::EncodableMap& http_headers,
+    std::function<void(ErrorOr<int64_t> reply)> result) {
+  CreateRequest request;
+  if (auto error = ResolveSource(asset, uri, http_headers, request)) {
+    result(std::move(*error));
+    return;
+  }
+
+  if (!CanPostToPlatformThread()) {
+    // Nothing can bring the answer back to this thread, so wait for it here
+    // as before.
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      ihs::log::info(
+          "[VideoPlayer] create waits for the media probe on the platform "
+          "thread: this shell cannot post work back to it");
+    }
     MediaInfo info;
-    if (!discover_media_info(asset_to_load.c_str(), info)) {
+    const bool found = DiscoverMedia(request.uri.c_str(), info);
+    result(FinishCreate(request, found, info));
+    return;
+  }
+
+  if (!worker_) {
+    worker_ = std::make_unique<DiscoveryWorker>(
+        [this](const uint64_t id, const bool found, MediaInfo info) {
+          {
+            const std::lock_guard lock(discovered_mutex_);
+            discovered_.push_back({id, found, std::move(info)});
+          }
+          // The token is not a pointer, so a task the shell drops at
+          // shutdown, or runs after this plugin is gone, costs nothing.
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          auto* const token = reinterpret_cast<void*>(token_);
+          if (ihs_pv_post_platform_task(&OnPlatformTask, token) != IHS_PV_OK) {
+            IHS_DEBUG("[VideoPlayer] The engine is gone; create gets no reply");
+          }
+        });
+  }
+  const uint64_t id = next_request_++;
+  std::string url = request.uri;
+  request.result = std::move(result);
+  pending_.emplace(id, std::move(request));
+  worker_->Submit(id, std::move(url));
+}
+
+// static
+void VideoPlayerPlugin::OnPlatformTask(void* user_data) {
+  VideoPlayerPlugin* plugin = nullptr;
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    const auto it = g_plugins.find(reinterpret_cast<uintptr_t>(user_data));
+    if (it != g_plugins.end()) {
+      plugin = it->second;
+    }
+  }
+  // The plugin is destroyed on this thread, so it cannot go between the
+  // lookup and the call.
+  if (plugin) {
+    plugin->FinishDiscovered();
+  }
+}
+
+void VideoPlayerPlugin::FinishDiscovered() {
+  std::vector<Discovered> discovered;
+  {
+    const std::lock_guard lock(discovered_mutex_);
+    discovered.swap(discovered_);
+  }
+  for (auto& [id, found, info] : discovered) {
+    const auto it = pending_.find(id);
+    if (it == pending_.end()) {
+      continue;  // cancelled, and already answered
+    }
+    CreateRequest request = std::move(it->second);
+    pending_.erase(it);
+    request.result(FinishCreate(request, found, info));
+  }
+}
+
+void VideoPlayerPlugin::CancelPendingCreates() {
+  if (worker_) {
+    worker_->CancelAll();
+  }
+  {
+    const std::lock_guard lock(discovered_mutex_);
+    discovered_.clear();
+  }
+  std::map<uint64_t, CreateRequest> pending;
+  pending.swap(pending_);
+  for (auto& [id, request] : pending) {
+    request.result(FlutterError("create_cancelled",
+                                "The players were reset before this one "
+                                "was created"));
+  }
+}
+
+ErrorOr<int64_t> VideoPlayerPlugin::FinishCreate(CreateRequest& request,
+                                                 const bool found,
+                                                 const MediaInfo& info) {
+  // Nothing may escape: this also runs as a task on the platform thread,
+  // where nothing would turn an exception into a reply.
+  try {
+    if (!found) {
       return FlutterError("media_info_failed", "No playable streams found");
     }
     if (info.has_video && (info.width <= 0 || info.height <= 0 ||
@@ -145,25 +289,24 @@ ErrorOr<int64_t> VideoPlayerPlugin::Create(
       return FlutterError("video_info_failed", "Invalid video dimensions");
     }
 
-    player = std::make_unique<VideoPlayer>(registrar_, asset_to_load,
-                                           std::move(http_headers_), info);
+    auto player = std::make_unique<VideoPlayer>(
+        registrar_, request.uri, std::move(request.http_headers), info);
 
-  } catch (std::exception& e) {
+    if (!player->IsValid()) {
+      return FlutterError("player_init_failed",
+                          "Video player could not be initialized");
+    }
+
+    player->Init(registrar_->messenger());
+
+    auto texture_id = player->GetTextureId();
+
+    videoPlayers.insert(std::make_pair(texture_id, std::move(player)));
+
+    return texture_id;
+  } catch (const std::exception& e) {
     return FlutterError("uri_load_failed", e.what());
   }
-
-  if (!player->IsValid()) {
-    return FlutterError("player_init_failed",
-                        "Video player could not be initialized");
-  }
-
-  player->Init(registrar_->messenger());
-
-  auto texture_id = player->GetTextureId();
-
-  videoPlayers.insert(std::make_pair(texture_id, std::move(player)));
-
-  return texture_id;
 }
 
 std::optional<FlutterError> VideoPlayerPlugin::Dispose(
@@ -270,134 +413,6 @@ std::optional<FlutterError> VideoPlayerPlugin::Pause(const int64_t texture_id) {
   }
 
   return std::nullopt;
-}
-
-bool VideoPlayerPlugin::discover_media_info(const char* url, MediaInfo& info) {
-  GError* err = nullptr;
-  GstDiscoverer* discoverer = gst_discoverer_new(10 * GST_SECOND, &err);
-  if (!discoverer) {
-    ihs::log::error("[VideoPlayer] Failed to create discoverer: {}",
-                    err ? err->message : "unknown");
-    g_clear_error(&err);
-    return false;
-  }
-
-  GstDiscovererInfo* disc_info =
-      gst_discoverer_discover_uri(discoverer, url, &err);
-  if (!disc_info ||
-      gst_discoverer_info_get_result(disc_info) != GST_DISCOVERER_OK) {
-    ihs::log::error("[VideoPlayer] Discovery failed for {}: {}", url,
-                    err ? err->message : "unknown");
-    g_clear_error(&err);
-    if (disc_info)
-      gst_discoverer_info_unref(disc_info);
-    g_object_unref(discoverer);
-    return false;
-  }
-
-  info.duration =
-      static_cast<gint64>(gst_discoverer_info_get_duration(disc_info));
-
-  if (GList* video_streams = gst_discoverer_info_get_video_streams(disc_info)) {
-    auto* stream_info =
-        static_cast<GstDiscovererStreamInfo*>(video_streams->data);
-    if (GST_IS_DISCOVERER_VIDEO_INFO(stream_info)) {
-      auto* vinfo = GST_DISCOVERER_VIDEO_INFO(stream_info);
-      info.width = static_cast<int>(gst_discoverer_video_info_get_width(vinfo));
-      info.height =
-          static_cast<int>(gst_discoverer_video_info_get_height(vinfo));
-      info.has_video = true;
-    }
-    gst_discoverer_stream_info_list_free(video_streams);
-  }
-
-  if (GList* audio_streams = gst_discoverer_info_get_audio_streams(disc_info)) {
-    info.has_audio = true;
-    info.n_audio_streams = static_cast<gint>(g_list_length(audio_streams));
-    auto* stream_info =
-        static_cast<GstDiscovererStreamInfo*>(audio_streams->data);
-    if (GST_IS_DISCOVERER_AUDIO_INFO(stream_info)) {
-      auto* ainfo = GST_DISCOVERER_AUDIO_INFO(stream_info);
-      info.audio_channels =
-          static_cast<int>(gst_discoverer_audio_info_get_channels(ainfo));
-      info.audio_sample_rate =
-          static_cast<int>(gst_discoverer_audio_info_get_sample_rate(ainfo));
-    }
-    gst_discoverer_stream_info_list_free(audio_streams);
-  }
-
-  if (!info.has_video && !info.has_audio) {
-    ihs::log::error("[VideoPlayer] No playable streams in {}", url);
-    gst_discoverer_info_unref(disc_info);
-    g_object_unref(discoverer);
-    return false;
-  }
-
-  // Embedded album art + text metadata.
-  if (const GstTagList* tags = gst_discoverer_info_get_tags(disc_info)) {
-    GstSample* image_sample = nullptr;
-    if (gst_tag_list_get_sample(tags, GST_TAG_IMAGE, &image_sample) ||
-        gst_tag_list_get_sample(tags, GST_TAG_PREVIEW_IMAGE, &image_sample)) {
-      GstBuffer* buf = gst_sample_get_buffer(image_sample);
-      GstCaps* caps = gst_sample_get_caps(image_sample);
-      GstMapInfo map;
-      if (buf && gst_buffer_map(buf, &map, GST_MAP_READ)) {
-        // Cap embedded album art at 10 MB to defend against malformed
-        // / malicious media files with absurdly large embedded images.
-        // Real-world cover art is typically 200-500 KB; anything beyond
-        // a few MB is almost certainly garbage we don't want to ferry
-        // through the platform channel.
-        constexpr size_t kMaxAlbumArtBytes =
-            static_cast<size_t>(10) * 1024 * 1024;
-        if (map.size > 0 && map.size <= kMaxAlbumArtBytes) {
-          info.album_art.assign(map.data, map.data + map.size);
-          if (caps) {
-            if (const gchar* name =
-                    gst_structure_get_name(gst_caps_get_structure(caps, 0))) {
-              info.album_art_mime = name;
-            }
-          }
-        } else if (map.size > kMaxAlbumArtBytes) {
-          ihs::log::warn(
-              "[VideoPlayer] Embedded album art is {} bytes (>{} MB cap); "
-              "ignoring.",
-              map.size, kMaxAlbumArtBytes / (static_cast<size_t>(1024) * 1024));
-        }
-        gst_buffer_unmap(buf, &map);
-      }
-      gst_sample_unref(image_sample);
-    }
-
-    auto take_string = [&](const char* tag, std::string& dst) {
-      gchar* val = nullptr;
-      if (gst_tag_list_get_string(tags, tag, &val) && val) {
-        dst = val;
-        g_free(val);
-      }
-    };
-    take_string(GST_TAG_TITLE, info.title);
-    take_string(GST_TAG_ARTIST, info.artist);
-    take_string(GST_TAG_ALBUM, info.album);
-    take_string(GST_TAG_ALBUM_ARTIST, info.album_artist);
-    take_string(GST_TAG_GENRE, info.genre);
-    take_string(GST_TAG_AUDIO_CODEC, info.audio_codec);
-    guint track_num = 0;
-    if (gst_tag_list_get_uint(tags, GST_TAG_TRACK_NUMBER, &track_num)) {
-      info.track_number = static_cast<int>(track_num);
-    }
-    // tags owned by disc_info — do not unref
-  }
-
-  IHS_DEBUG(
-      "[VideoPlayer] Discovered: video={} ({}x{}), audio={} ({}ch/{}Hz), "
-      "duration={}ns, art={}B",
-      info.has_video, info.width, info.height, info.has_audio,
-      info.audio_channels, info.audio_sample_rate, info.duration,
-      info.album_art.size());
-
-  gst_discoverer_info_unref(disc_info);
-  g_object_unref(discoverer);
-  return true;
 }
 
 // ────────────────────────────────────────────────────────────────────────────

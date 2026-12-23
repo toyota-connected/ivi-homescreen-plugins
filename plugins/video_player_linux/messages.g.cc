@@ -91,15 +91,16 @@ void LinuxVideoPlayerApi::SetUp(flutter::BinaryMessenger* binary_messenger,
               }
               const auto& http_headers_arg =
                   std::get<EncodableMap>(encodable_http_headers_arg);
-              ErrorOr<int64_t> output =
-                  api->Create(asset_arg, uri_arg, http_headers_arg);
-              if (output.has_error()) {
-                reply(WrapError(output.error()));
-                return;
-              }
-              EncodableList wrapped;
-              wrapped.emplace_back(std::move(output).TakeValue());
-              reply(EncodableValue(std::move(wrapped)));
+              api->Create(asset_arg, uri_arg, http_headers_arg,
+                          [reply](ErrorOr<int64_t>&& output) {
+                            if (output.has_error()) {
+                              reply(WrapError(output.error()));
+                              return;
+                            }
+                            EncodableList wrapped;
+                            wrapped.emplace_back(std::move(output).TakeValue());
+                            reply(EncodableValue(std::move(wrapped)));
+                          });
             } catch (const std::exception& exception) {
               reply(WrapError(exception.what()));
             }

@@ -26,6 +26,7 @@ add_library(${PLUGIN_NAME} STATIC
         audio_sink.cc
         dmabuf_import.cc
         dmabuf_probe.cc
+        media_discovery.cc
         video_player.cc
         vk_frame_ring.cc
         messages.g.cc
@@ -64,6 +65,7 @@ target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfi
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/audio_sink)
+    add_subdirectory(test/discovery)
 endif ()
 
 # The GLES 2 renderer must not import GLES 3 entry points; see

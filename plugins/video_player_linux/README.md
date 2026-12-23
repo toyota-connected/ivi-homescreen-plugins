@@ -25,6 +25,23 @@ dependencies:
 * libudev
 * EGL and GLESv2 (GLES 2.0 is enough; GLES 3.0 is used when present)
 
+## Creating a player
+
+Before a player is built the media is probed for its streams, size and tags.
+A source that does not answer, such as an RTSP camera that is switched off,
+takes 10 s to give up.  The probe runs on a thread of its own, so the app
+keeps drawing and its other platform calls are answered meanwhile.
+
+Probes run one at a time, in the order the players were created.  A player
+created behind a source that does not answer waits for it.
+
+If the Dart side starts over while a create is waiting (a hot restart), the
+probe is abandoned and that create fails with `create_cancelled`.
+
+This needs a shell that can hand work back to its platform thread
+(`ihs_pv_post_platform_task`).  With one that cannot, create waits for the
+probe on the platform thread, as it did before, and says so once in the log.
+
 ## Rendering paths
 
 The plugin follows the shell's backend; there is nothing to configure.
