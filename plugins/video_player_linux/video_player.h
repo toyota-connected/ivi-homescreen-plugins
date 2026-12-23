@@ -197,6 +197,11 @@ class VideoPlayer {
   GstElement* hw_convert_{};
   GstElement* video_convert_{};
   GstElement* video_scale_{};
+  // Columns and rows the decoder's frames have past the picture (640x368
+  // frames for a 640x360 stream).  The frames keep them; what draws a frame
+  // takes width_ x height_ of it.
+  int pad_right_{};
+  int pad_bottom_{};
   GstVideoInfo info_{};
   std::atomic<gint64> position_{0};
   // `rate_` starts at a sentinel (-2.0) so the first ApplyPlaybackSpeed

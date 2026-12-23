@@ -34,6 +34,11 @@
 
 namespace video_player_linux {
 
+// The most a frame may be larger than the picture, in either direction: a
+// decoder that delivers whole coding blocks adds less than one, which is at
+// most 64 samples.
+constexpr uint32_t kMaxFramePadding = 63;
+
 // Video frames as RGBA VkImage textures on the shell's Vulkan device, for the
 // Vulkan backends (kFlutterDesktopGpuSurfaceTypeVkImage).  A ring of images:
 // the streaming thread has the GPU convert each frame into one the engine is
@@ -58,6 +63,8 @@ class VkFrameRing {
   // False when every image is still held by the engine (the frame is dropped)
   // or the conversion failed.  |balance| is the picture settings, applied in
   // the conversion.
+  // The frame may be larger than the images by up to kMaxFramePadding: only
+  // its top left, the picture, is read.
   bool Draw(GstBuffer* buffer,
             const GstVideoInfo& info,
             const dmabuf_import::Balance& balance = {});

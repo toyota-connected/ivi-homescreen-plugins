@@ -35,8 +35,12 @@ namespace video_player_linux {
 /// construction. Carries everything required to decide between A/V and
 /// audio-only modes and to seed the initial Flutter event payloads.
 struct MediaInfo {
+  // The picture's size.
   int width = 0;
   int height = 0;
+  // Columns and rows a decoder adds past the picture; see PictureSize().
+  int pad_right = 0;
+  int pad_bottom = 0;
   gint64 duration = 0;
   bool has_video = false;
   bool has_audio = false;
@@ -61,6 +65,25 @@ struct MediaInfo {
 // How long one probe may take.  A source that does not answer, such as an
 // RTSP camera that is switched off, takes all of it.
 constexpr int kDiscoveryTimeoutSeconds = 10;
+
+// The most a decoder pads a picture by in one direction: less than one coding
+// block, which is at most 64 samples wide.
+constexpr int kMaxDecoderPadding = 63;
+
+// A hardware decoder may deliver whole coding blocks, so that a 640x360
+// stream arrives as 640x368 frames whose last 8 rows are not picture.  The
+// stream's own caps name the size meant to be shown.  Given those and the
+// size of the decoded frames, sets |width| and |height| to the picture's size
+// and |pad_right| and |pad_bottom| to what the decoder added.  Without a
+// usable size in |stream_caps|, or when the two differ by more than padding
+// can explain, the decoded size is the picture's and the padding is zero.
+void PictureSize(const GstCaps* stream_caps,
+                 int decoded_width,
+                 int decoded_height,
+                 int& width,
+                 int& height,
+                 int& pad_right,
+                 int& pad_bottom);
 
 // Probes the media at |url| for video, audio, embedded album art and text
 // metadata, and waits for the answer on the calling thread.  Returns false

@@ -162,6 +162,14 @@ class Importer {
   // driver refused), and the caller then takes the upload path for this frame.
   Frame Import(GstBuffer* buffer, const GstVideoInfo& info);
 
+  // Columns and rows at the right and bottom of each frame that are not
+  // picture, which the images made from here on leave out.  The planes stay
+  // where the frame has them, so nothing is copied.
+  void SetPadding(int right, int bottom) {
+    pad_right_ = right;
+    pad_bottom_ = bottom;
+  }
+
   // Counts the frame's outcome and logs the totals every 300 frames:
   // imported, or uploaded because the buffer was not a dma-buf / not NV12
   // / failed to import.
@@ -236,6 +244,8 @@ class Importer {
   uint64_t created_{0};
   uint64_t tick_{0};
   int failures_{0};
+  int pad_right_{0};
+  int pad_bottom_{0};
   uint64_t imported_{0};
   uint64_t uploaded_{0};
   const char* last_reason_{"none"};

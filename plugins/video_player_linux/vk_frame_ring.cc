@@ -723,9 +723,15 @@ bool VkFrameRing::Draw(GstBuffer* buffer,
                        const GstVideoInfo& info,
                        const dmabuf_import::Balance& balance) {
   const GstVideoFormat format = GST_VIDEO_INFO_FORMAT(&info);
+  // A frame may be larger than the picture: a decoder that delivers whole
+  // coding blocks pads it at the right and bottom.  Each plane is read from
+  // where the frame has it, for the picture's size, so the padding is never
+  // touched.
+  const auto frame_width = static_cast<uint32_t>(GST_VIDEO_INFO_WIDTH(&info));
+  const auto frame_height = static_cast<uint32_t>(GST_VIDEO_INFO_HEIGHT(&info));
   if ((format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420) ||
-      static_cast<uint32_t>(GST_VIDEO_INFO_WIDTH(&info)) != width_ ||
-      static_cast<uint32_t>(GST_VIDEO_INFO_HEIGHT(&info)) != height_) {
+      frame_width < width_ || frame_width - width_ > kMaxFramePadding ||
+      frame_height < height_ || frame_height - height_ > kMaxFramePadding) {
     return false;
   }
   const int index = FreeSlot();

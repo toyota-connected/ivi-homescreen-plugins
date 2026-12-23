@@ -47,9 +47,14 @@ bool ReadMediaInfo(GstDiscovererInfo* disc_info,
         static_cast<GstDiscovererStreamInfo*>(video_streams->data);
     if (GST_IS_DISCOVERER_VIDEO_INFO(stream_info)) {
       auto* vinfo = GST_DISCOVERER_VIDEO_INFO(stream_info);
-      info.width = static_cast<int>(gst_discoverer_video_info_get_width(vinfo));
-      info.height =
-          static_cast<int>(gst_discoverer_video_info_get_height(vinfo));
+      GstCaps* stream_caps = gst_discoverer_stream_info_get_caps(stream_info);
+      PictureSize(stream_caps,
+                  static_cast<int>(gst_discoverer_video_info_get_width(vinfo)),
+                  static_cast<int>(gst_discoverer_video_info_get_height(vinfo)),
+                  info.width, info.height, info.pad_right, info.pad_bottom);
+      if (stream_caps != nullptr) {
+        gst_caps_unref(stream_caps);
+      }
       info.has_video = true;
     }
     gst_discoverer_stream_info_list_free(video_streams);
@@ -170,6 +175,41 @@ void OnDiscovered(GstDiscoverer* /* discoverer */,
 }
 
 }  // namespace
+
+void PictureSize(const GstCaps* stream_caps,
+                 const int decoded_width,
+                 const int decoded_height,
+                 int& width,
+                 int& height,
+                 int& pad_right,
+                 int& pad_bottom) {
+  width = decoded_width;
+  height = decoded_height;
+  pad_right = 0;
+  pad_bottom = 0;
+  if (stream_caps == nullptr || gst_caps_is_empty(stream_caps) ||
+      gst_caps_is_any(stream_caps)) {
+    return;
+  }
+  const GstStructure* st = gst_caps_get_structure(stream_caps, 0);
+  int stream_width = 0;
+  int stream_height = 0;
+  if (!gst_structure_get_int(st, "width", &stream_width) ||
+      !gst_structure_get_int(st, "height", &stream_height) ||
+      stream_width <= 0 || stream_height <= 0) {
+    return;
+  }
+  const int right = decoded_width - stream_width;
+  const int bottom = decoded_height - stream_height;
+  if (right < 0 || bottom < 0 || right > kMaxDecoderPadding ||
+      bottom > kMaxDecoderPadding) {
+    return;
+  }
+  width = stream_width;
+  height = stream_height;
+  pad_right = right;
+  pad_bottom = bottom;
+}
 
 bool DiscoverMedia(const char* url, MediaInfo& info) {
   GstDiscoverer* discoverer = NewDiscoverer();
