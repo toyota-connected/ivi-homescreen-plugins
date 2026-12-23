@@ -40,6 +40,16 @@ namespace camera_plugin {
 static std::unique_ptr<libcamera::CameraManager> g_camera_manager;
 static std::vector<std::shared_ptr<CameraContext>> g_cameras;
 
+// The camera a camera id names, or null: for an id that was never handed out
+// and for one that was disposed.  An id is its slot's index plus one, and a
+// slot is kept once its camera is gone so that later ids stay put.
+static std::shared_ptr<CameraContext> FindCamera(const int32_t camera_id) {
+  if (camera_id < 1 || static_cast<size_t>(camera_id) > g_cameras.size()) {
+    return nullptr;
+  }
+  return g_cameras[static_cast<size_t>(camera_id) - 1];
+}
+
 // static
 void CameraPlugin::RegisterWithRegistrar(flutter::PluginRegistrar* registrar) {
   auto plugin =
@@ -64,6 +74,8 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrar* plugin_registrar,
 }
 
 CameraPlugin::~CameraPlugin() {
+  // The cameras are released while their manager still runs.
+  g_cameras.clear();
   g_camera_manager->stop();
 }
 
@@ -75,7 +87,7 @@ void CameraPlugin::camera_removed(
     const std::shared_ptr<libcamera::Camera>& cam) {
   ihs::log::debug("[camera_plugin] Camera removed: {}", cam->id());
   for (const auto& camera : g_cameras) {
-    if (camera->getCameraId() == cam->id()) {
+    if (camera && camera->getCameraId() == cam->id()) {
       switch (camera->getCameraState()) {
         case CameraContext::CAM_STATE_RUNNING:
           cam->stop();
@@ -171,9 +183,15 @@ void CameraPlugin::create(
     }
   }
   // Create Camera instance
-  auto camera = std::make_shared<CameraContext>(
-      cameraName, resolutionPreset, fps, videoBitrate, audioBitrate,
-      enableAudio, g_camera_manager->get(cameraName));
+  auto device = g_camera_manager->get(cameraName);
+  if (!device) {
+    result(ErrorOr<flutter::EncodableMap>(
+        FlutterError("camera_not_found", "No camera by this name.")));
+    return;
+  }
+  auto camera = std::make_shared<CameraContext>(cameraName, resolutionPreset,
+                                                fps, videoBitrate, audioBitrate,
+                                                enableAudio, std::move(device));
   g_cameras.emplace_back(std::move(camera));
 
   auto map = flutter::EncodableMap();
@@ -200,20 +218,24 @@ void CameraPlugin::initialize(
   }
 
   // Initialize Camera
-  if (static_cast<size_t>(cameraId - 1) < g_cameras.size()) {
-    const auto& camera = g_cameras[static_cast<unsigned long>(cameraId - 1)];
-    if (!camera) {
-      ihs::log::error("Invalid cameraId");
-      result(ErrorOr<std::string>("Invalid cameraId"));
-      return;
-    }
-    const auto id = camera->getCameraId();
-
-    camera->setCamera(g_camera_manager->get(id));
-    const auto channel_name =
-        camera->Initialize(registrar_, cameraId, imageFormatGroup);
-    result(ErrorOr(channel_name));
+  const auto camera = FindCamera(cameraId);
+  if (!camera) {
+    result(ErrorOr<std::string>(
+        FlutterError("camera_not_found", "No camera for this camera id.")));
+    return;
   }
+  const auto id = camera->getCameraId();
+  auto device = g_camera_manager->get(id);
+  if (!device) {
+    // Unplugged since it was created.
+    result(ErrorOr<std::string>(
+        FlutterError("camera_not_found", "No camera for this camera id.")));
+    return;
+  }
+  camera->setCamera(std::move(device));
+  const auto channel_name =
+      camera->Initialize(registrar_, cameraId, imageFormatGroup);
+  result(ErrorOr(channel_name));
 }
 
 void CameraPlugin::takePicture(
@@ -249,7 +271,11 @@ void CameraPlugin::startVideoRecording(
     }
   }
 
-  const auto& camera = g_cameras[static_cast<unsigned long>(cameraId - 1)];
+  const auto camera = FindCamera(cameraId);
+  if (!camera) {
+    result(FlutterError("camera_not_found", "No camera for this camera id."));
+    return;
+  }
   camera->startVideoRecording(enableStream);
 
   result(std::nullopt);
@@ -269,7 +295,11 @@ void CameraPlugin::pauseVideoRecording(
     }
   }
 
-  const auto& camera = g_cameras[static_cast<unsigned long>(cameraId - 1)];
+  const auto camera = FindCamera(cameraId);
+  if (!camera) {
+    result(FlutterError("camera_not_found", "No camera for this camera id."));
+    return;
+  }
   camera->pauseVideoRecording();
 
   result(std::nullopt);
@@ -289,7 +319,11 @@ void CameraPlugin::resumeVideoRecording(
     }
   }
 
-  const auto& camera = g_cameras[static_cast<unsigned long>(cameraId - 1)];
+  const auto camera = FindCamera(cameraId);
+  if (!camera) {
+    result(FlutterError("camera_not_found", "No camera for this camera id."));
+    return;
+  }
   camera->resumeVideoRecording();
 
   result(std::nullopt);
@@ -309,7 +343,12 @@ void CameraPlugin::stopVideoRecording(
     }
   }
 
-  const auto& camera = g_cameras[static_cast<unsigned long>(cameraId - 1)];
+  const auto camera = FindCamera(cameraId);
+  if (!camera) {
+    result(ErrorOr<std::string>(
+        FlutterError("camera_not_found", "No camera for this camera id.")));
+    return;
+  }
   result(ErrorOr(camera->stopVideoRecording()));
 }
 
@@ -580,8 +619,13 @@ void CameraPlugin::dispose(
       cameraId = std::get<int32_t>(snd);
     }
   }
-  auto camera = g_cameras[static_cast<unsigned long>(cameraId - 1)];
-  camera.reset();
+  if (!FindCamera(cameraId)) {
+    result(FlutterError("camera_not_found", "No camera for this camera id."));
+    return;
+  }
+  // Empty the slot itself.  A copy of the pointer was reset here before, so
+  // the camera, its texture and its hold on the device were never let go.
+  g_cameras[static_cast<size_t>(cameraId) - 1].reset();
   IHS_DEBUG("[camera_plugin] dispose: {}", cameraId);
   result(std::nullopt);
 }

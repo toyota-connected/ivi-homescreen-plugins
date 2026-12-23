@@ -84,7 +84,23 @@ CameraContext::CameraContext(std::string cameraName,
 
 CameraContext::~CameraContext() {
   IHS_DEBUG("[camera_plugin] ~CameraContext()");
-  mCamera->release();
+  // The preview texture: its GL objects and its registration.
+  if (texture_registrar_ != nullptr) {
+    if (mPreview.textureId != 0 || mPreview.framebuffer != 0) {
+      // Without a context (the shell is shutting down) they go with it.
+      if (texture_registrar_->TextureMakeCurrent()) {
+        glDeleteFramebuffers(1, &mPreview.framebuffer);
+        glDeleteTextures(1, &mPreview.textureId);
+        texture_registrar_->TextureClearCurrent();
+      }
+    }
+    if (mPreview.registeredTextureId >= 0) {
+      texture_registrar_->UnregisterTexture(mPreview.registeredTextureId);
+    }
+  }
+  if (mCamera) {
+    mCamera->release();
+  }
   mCameraState = CAM_STATE_AVAILABLE;
 }
 
@@ -168,8 +184,11 @@ std::string CameraContext::Initialize(
         return &mPreview.descriptor;
       });
 
-  flutter::TextureVariant texture = *mPreview.gpu_surface_texture;
-  mPreview.registeredTextureId = texture_registrar_->RegisterTexture(&texture);
+  // A member: the registrar keeps a pointer into the variant.
+  mPreview.texture_variant =
+      std::make_unique<flutter::TextureVariant>(*mPreview.gpu_surface_texture);
+  mPreview.registeredTextureId =
+      texture_registrar_->RegisterTexture(mPreview.texture_variant.get());
   if (mPreview.registeredTextureId < 0) {
     ihs::log::error("[camera_plugin] texture registration failed");
   } else {
