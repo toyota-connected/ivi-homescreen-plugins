@@ -170,7 +170,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
         m_valid = false;
         return;
       }
-      m_texture_id = shader_->textureId;
+      gl_texture_name_ = shader_->textureId;
       dmabuf_caps_ = dmabuf_probe::Query();
       {
         const char* env = std::getenv("VIDEO_PLAYER_DMABUF");
@@ -212,7 +212,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
 
     /// Setup GL Texture 2D
     m_descriptor.struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor);
-    m_descriptor.handle = &m_texture_id;
+    m_descriptor.handle = &gl_texture_name_;
     m_descriptor.width = static_cast<size_t>(width_);
     m_descriptor.height = static_cast<size_t>(height_);
     m_descriptor.visible_width = static_cast<size_t>(width_);
@@ -229,8 +229,18 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
         });
 
     flutter::TextureVariant texture = *gpu_surface_texture_;
-    m_registrar->texture_registrar()->RegisterTexture(&texture);
-    IHS_DEBUG("[VideoPlayer] Registered texture_id={}", m_texture_id);
+    // The id is the one the registrar returns, not the GL name: the driver
+    // hands a name out again once its texture is deleted, and the Dart side
+    // keeps state by id (#350).
+    m_texture_id = m_registrar->texture_registrar()->RegisterTexture(&texture);
+    if (m_texture_id < 0) {
+      ihs::log::error("[VideoPlayer] Texture registration failed");
+      m_texture_id = 0;
+      m_valid = false;
+      return;
+    }
+    IHS_DEBUG("[VideoPlayer] Registered texture_id={} (GL name {})",
+              m_texture_id, gl_texture_name_);
   } else {
     // Audio-only: synthesise a player ID outside the GL texture ID range.
     m_texture_id = g_audio_player_id_counter.fetch_add(1);
