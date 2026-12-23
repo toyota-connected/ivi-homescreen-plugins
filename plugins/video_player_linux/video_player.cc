@@ -84,6 +84,8 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       http_headers_(std::move(http_headers)),
       width_(info.width),
       height_(info.height),
+      pad_right_(info.pad_right),
+      pad_bottom_(info.pad_bottom),
       duration_(info.duration),
       has_video_(info.has_video),
       initial_album_art_(info.album_art),
@@ -106,6 +108,12 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
   gst_video_info_init(&info_);
 
   // Validate dimensions only when video is expected.
+  if (pad_right_ > 0 || pad_bottom_ > 0) {
+    ihs::log::info(
+        "[VideoPlayer] The decoder's frames are {}x{} for a {}x{} picture; "
+        "the padding is left out",
+        width_ + pad_right_, height_ + pad_bottom_, width_, height_);
+  }
   if (has_video_ && (width_ <= 0 || height_ <= 0)) {
     ihs::log::error("[VideoPlayer] Invalid dimensions: {}x{}", width_, height_);
     m_valid = false;
@@ -184,6 +192,7 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
           }
           auto importer = std::make_unique<dmabuf_import::Importer>();
           if (importer->Init(mode, dmabuf_caps_)) {
+            importer->SetPadding(pad_right_, pad_bottom_);
             dmabuf_import_ = std::move(importer);
           }
         }
@@ -406,9 +415,11 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       g_object_set(video_scale_, "method", scale_method, nullptr);
     }
 
-    GstCaps* scale =
-        gst_caps_new_simple("video/x-raw", "width", G_TYPE_INT, width_,
-                            "height", G_TYPE_INT, height_, nullptr);
+    // The size of the decoder's frames, so that one with padding passes as
+    // it is: scaled to the picture's size, the padding would be drawn.
+    GstCaps* scale = gst_caps_new_simple(
+        "video/x-raw", "width", G_TYPE_INT, width_ + pad_right_, "height",
+        G_TYPE_INT, height_ + pad_bottom_, nullptr);
 
     pipeline_ = gst_bin_new(nullptr);
 
@@ -2341,9 +2352,10 @@ void VideoPlayer::prepare(VideoPlayer* user_data) {
   IHS_DEBUG("[VideoPlayer] original video width: {}, height: {}",
             user_data->info_.width, user_data->info_.height);
   // Set to what the sink bin delivers.
-  if (!gst_video_info_set_format(&user_data->info_, GST_VIDEO_FORMAT_NV12,
-                                 static_cast<guint>(user_data->width_),
-                                 static_cast<guint>(user_data->height_))) {
+  if (!gst_video_info_set_format(
+          &user_data->info_, GST_VIDEO_FORMAT_NV12,
+          static_cast<guint>(user_data->width_ + user_data->pad_right_),
+          static_cast<guint>(user_data->height_ + user_data->pad_bottom_))) {
     ihs::log::error("[VideoPlayer] Failed to set the video info to target {}",
                     kFrameFormat);
   }

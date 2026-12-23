@@ -379,8 +379,14 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   // Each plane's fd and offset within it: GstVideoMeta when the decoder
   // padded or offset its planes, the negotiated layout otherwise.
   const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
-  const auto width = static_cast<EGLint>(GST_VIDEO_INFO_WIDTH(&info));
-  const auto height = static_cast<EGLint>(GST_VIDEO_INFO_HEIGHT(&info));
+  const auto frame_width = static_cast<EGLint>(GST_VIDEO_INFO_WIDTH(&info));
+  const auto frame_height = static_cast<EGLint>(GST_VIDEO_INFO_HEIGHT(&info));
+  // What the images cover: the picture.  Column NV12 is laid out by its whole
+  // frame and is not known to arrive padded, so it is left as it is.
+  const bool cropped = !column && pad_right_ >= 0 && pad_bottom_ >= 0 &&
+                       pad_right_ < frame_width && pad_bottom_ < frame_height;
+  const EGLint width = cropped ? frame_width - pad_right_ : frame_width;
+  const EGLint height = cropped ? frame_height - pad_bottom_ : frame_height;
   GstMemory* plane0_mem = nullptr;
   std::array<int, 3> fd{};
   std::array<EGLint, 3> offset{};
@@ -413,7 +419,7 @@ Frame Importer::Import(GstBuffer* buffer, const GstVideoInfo& info) {
   if (column) {
     const bool split = n_mem == 2;
     const ColumnLayout layout = ColumnNv12Layout(
-        width, height,
+        frame_width, frame_height,
         meta != nullptr ? GST_VIDEO_TILE_Y_TILES(meta->stride[0]) : 0, split);
     modifier = layout.modifier;
     if (split) {

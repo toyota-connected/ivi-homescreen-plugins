@@ -123,6 +123,78 @@ double SecondsSince(const steady_clock::time_point start) {
   return std::chrono::duration<double>(steady_clock::now() - start).count();
 }
 
+// PictureSize() for stream caps given as text; "" stands for no caps.
+struct Sized {
+  int width;
+  int height;
+  int pad_right;
+  int pad_bottom;
+  bool operator==(const Sized& o) const {
+    return width == o.width && height == o.height && pad_right == o.pad_right &&
+           pad_bottom == o.pad_bottom;
+  }
+};
+
+Sized SizeFor(const char* stream_caps,
+              const int decoded_w,
+              const int decoded_h) {
+  GstCaps* caps =
+      *stream_caps != '\0' ? gst_caps_from_string(stream_caps) : nullptr;
+  Sized s{};
+  PictureSize(caps, decoded_w, decoded_h, s.width, s.height, s.pad_right,
+              s.pad_bottom);
+  if (caps != nullptr) {
+    gst_caps_unref(caps);
+  }
+  return s;
+}
+
+TEST(PictureSize, TakesTheStreamSizeWhenTheDecoderPads) {
+  // What an i.MX 8M Plus VPU delivers for 640x360 and for 1080p.
+  EXPECT_EQ(SizeFor("video/x-h264, width=640, height=360", 640, 368),
+            (Sized{640, 360, 0, 8}));
+  EXPECT_EQ(SizeFor("video/x-h264, width=1920, height=1080", 1920, 1088),
+            (Sized{1920, 1080, 0, 8}));
+  EXPECT_EQ(SizeFor("video/x-h265, width=854, height=480", 896, 512),
+            (Sized{854, 480, 42, 32}));
+}
+
+TEST(PictureSize, KeepsTheDecodedSizeWhenNothingIsAdded) {
+  EXPECT_EQ(SizeFor("video/x-h264, width=1280, height=720", 1280, 720),
+            (Sized{1280, 720, 0, 0}));
+}
+
+TEST(PictureSize, KeepsTheDecodedSizeWithoutAStreamSize) {
+  EXPECT_EQ(SizeFor("", 640, 368), (Sized{640, 368, 0, 0}));
+  EXPECT_EQ(SizeFor("video/x-h264", 640, 368), (Sized{640, 368, 0, 0}));
+  EXPECT_EQ(SizeFor("video/x-h264, width=640", 640, 368),
+            (Sized{640, 368, 0, 0}));
+  EXPECT_EQ(SizeFor("video/x-h264, width=0, height=0", 640, 368),
+            (Sized{640, 368, 0, 0}));
+  EXPECT_EQ(SizeFor("ANY", 640, 368), (Sized{640, 368, 0, 0}));
+}
+
+TEST(PictureSize, KeepsTheDecodedSizeWhenPaddingCannotExplainIt) {
+  // Smaller than the stream says: a decoder that scales down.
+  EXPECT_EQ(SizeFor("video/x-h264, width=1920, height=1080", 960, 540),
+            (Sized{960, 540, 0, 0}));
+  // A whole coding block or more.
+  EXPECT_EQ(SizeFor("video/x-h265, width=640, height=360", 640, 424),
+            (Sized{640, 424, 0, 0}));
+  EXPECT_EQ(SizeFor("video/x-h265, width=640, height=360", 704, 360),
+            (Sized{704, 360, 0, 0}));
+  // The most that is padding.
+  EXPECT_EQ(SizeFor("video/x-h265, width=640, height=360", 703, 423),
+            (Sized{640, 360, 63, 63}));
+}
+
+TEST(MediaDiscovery, ReportsNoPaddingForASoftwareDecodedClip) {
+  MediaInfo info;
+  ASSERT_TRUE(DiscoverMedia(kClip, info));
+  EXPECT_EQ(info.pad_right, 0);
+  EXPECT_EQ(info.pad_bottom, 0);
+}
+
 TEST(MediaDiscovery, ReadsAClipOnTheCallingThread) {
   MediaInfo info;
   ASSERT_TRUE(DiscoverMedia(kClip, info));

@@ -501,6 +501,109 @@ INSTANTIATE_TEST_SUITE_P(
              nullptr,
              {0.0f, 1.0f, 1.0f, 1.0f}}));
 
+// An NV12 buffer of |frame_w| x |frame_h| filled from |bytes|, described as
+// |told_w| x |told_h| with the same planes.
+GstBuffer* Nv12Buffer(const std::vector<uint8_t>& bytes,
+                      const int frame_w,
+                      const int frame_h,
+                      const int told_w,
+                      const int told_h,
+                      const bool dmabuf) {
+  gint stride[GST_VIDEO_MAX_PLANES] = {frame_w, frame_w, 0, 0};
+  gsize offset[GST_VIDEO_MAX_PLANES] = {};
+  offset[1] = static_cast<gsize>(frame_w) * static_cast<gsize>(frame_h);
+  GstBuffer* buffer = nullptr;
+  if (dmabuf) {
+    const int fd = MakeDmabuf(bytes.size());
+    if (fd < 0) {
+      return nullptr;
+    }
+    void* map =
+        mmap(nullptr, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+      close(fd);
+      return nullptr;
+    }
+    std::memcpy(map, bytes.data(), bytes.size());
+    munmap(map, bytes.size());
+    GstAllocator* allocator = gst_dmabuf_allocator_new();
+    buffer = gst_buffer_new();
+    gst_buffer_append_memory(
+        buffer, gst_dmabuf_allocator_alloc(allocator, fd, bytes.size()));
+    gst_object_unref(allocator);
+  } else {
+    buffer = gst_buffer_new_memdup(bytes.data(), bytes.size());
+  }
+  gst_buffer_add_video_meta_full(buffer, GST_VIDEO_FRAME_FLAG_NONE,
+                                 GST_VIDEO_FORMAT_NV12,
+                                 static_cast<guint>(told_w),
+                                 static_cast<guint>(told_h), 2, offset, stride);
+  return buffer;
+}
+
+// A decoder that delivers whole coding blocks: 640x368 frames for a 640x360
+// picture.  The picture comes out as it does from a frame described as
+// 640x360 with the same planes, which ConvertsLikeTheFormula covers.
+TEST_F(VkFrameRingTest, LeavesOutAFramesPadding) {
+  constexpr int kFrameW = 64;
+  constexpr int kFrameH = 48;
+  constexpr int kW = 56;
+  constexpr int kH = 40;
+  std::vector<uint8_t> bytes(8192);
+  uint32_t seed = 7;
+  for (auto& b : bytes) {
+    seed = seed * 1103515245U + 12345U;
+    b = static_cast<uint8_t>(seed >> 16);
+  }
+  for (const bool dmabuf : {false, true}) {
+    GstBuffer* padded =
+        Nv12Buffer(bytes, kFrameW, kFrameH, kFrameW, kFrameH, dmabuf);
+    GstBuffer* exact = Nv12Buffer(bytes, kFrameW, kFrameH, kW, kH, dmabuf);
+    if (padded == nullptr || exact == nullptr) {
+      continue;  // no /dev/udmabuf
+    }
+    GstVideoInfo frame_info;
+    gst_video_info_set_format(&frame_info, GST_VIDEO_FORMAT_NV12, kFrameW,
+                              kFrameH);
+    GstVideoInfo picture_info;
+    gst_video_info_set_format(&picture_info, GST_VIDEO_FORMAT_NV12, kW, kH);
+
+    const auto ring = VkFrameRing::Create(kW, kH);
+    ASSERT_NE(ring, nullptr);
+    ASSERT_TRUE(ring->Draw(padded, frame_info));
+    const std::vector<uint8_t> got = Read(*ring);
+    ASSERT_TRUE(ring->Draw(exact, picture_info));
+    const std::vector<uint8_t> want = Read(*ring);
+    gst_buffer_unref(padded);
+    gst_buffer_unref(exact);
+    ASSERT_EQ(got.size(), static_cast<size_t>(kW * kH * 4));
+    EXPECT_EQ(got, want) << (dmabuf ? "dma-buf" : "system memory");
+  }
+}
+
+// A frame smaller than the picture, or larger by more than padding, is not
+// one this ring was made for.
+TEST_F(VkFrameRingTest, RefusesAFrameOfAnotherSize) {
+  std::vector<uint8_t> bytes(256 * 128 * 2);
+  const auto ring = VkFrameRing::Create(128, 64);
+  ASSERT_NE(ring, nullptr);
+  for (const auto& [w, h] : std::vector<std::pair<int, int>>{
+           {120, 64}, {128, 56}, {192, 64}, {128, 128}}) {
+    GstBuffer* buffer = Nv12Buffer(bytes, w, h, w, h, false);
+    GstVideoInfo info;
+    gst_video_info_set_format(&info, GST_VIDEO_FORMAT_NV12,
+                              static_cast<guint>(w), static_cast<guint>(h));
+    EXPECT_FALSE(ring->Draw(buffer, info)) << w << "x" << h;
+    gst_buffer_unref(buffer);
+  }
+  // The most that is padding.
+  GstBuffer* buffer = Nv12Buffer(bytes, 191, 127, 191, 127, false);
+  GstVideoInfo info;
+  gst_video_info_set_format(&info, GST_VIDEO_FORMAT_NV12, 191, 127);
+  EXPECT_TRUE(ring->Draw(buffer, info));
+  gst_buffer_unref(buffer);
+}
+
 // Planes that reach past the end of the dma-buf are not read by the GPU.
 TEST_F(VkFrameRingTest, RefusesPlanesPastTheEnd) {
   const int fd = MakeDmabuf(4096);
