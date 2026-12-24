@@ -1,5 +1,59 @@
 # Changelog
 
+## v3.0.8
+
+Fixes for `video_player_linux` and both camera plugins. Update if an app plays
+HEVC on a Raspberry Pi, plays a network stream, changes a video's picture
+settings, shows a camera preview with PipeWire 1.6, or creates and disposes
+players or cameras more than once.
+
+`video_player_linux`:
+
+- HEVC plays on a Raspberry Pi 4. No HEVC file did; the stream ended with
+  "not-negotiated". On the EGL backends the decoder's frames are imported as
+  they are. The Vulkan backends convert them on the CPU, about half speed for
+  1080p (#342)
+- `create` no longer holds the platform thread while the media is probed. A
+  source that does not answer, such as an RTSP camera that is switched off,
+  froze the app for the 10 s the probe waits (#349)
+- `pause`, a picture setting changed while paused, and an audio setting no
+  longer wait on the platform thread for a source that has stalled (#362)
+- brightness, contrast, saturation and hue are applied on the GPU, in the
+  conversion that already runs. Setting one used to restart the pipeline and
+  move every frame to the CPU from then on (#343)
+- with a Vulkan backend, the picture no longer freezes for most of a second
+  when a hue is first set (#357)
+- with a Vulkan backend on a Raspberry Pi 5, a 1080p frame converts in 10 ms
+  instead of 18 (#345)
+- the rows and columns a decoder pads with are left out of the picture. On an
+  i.MX 8M Plus a 640x360 video was drawn as 640x368, with the extra rows at
+  the bottom (#354)
+- a live stream no longer logs "Failed to set playback speed" and "Seek
+  Failed" when it starts; a source that cannot seek is not asked to (#353)
+- the player uses the texture id the host returns. With a host that never
+  hands an id out twice (ivi-homescreen after v3.2.1), a player created after
+  another was disposed no longer gets that player's id and its events. With
+  an older host nothing changes (#355)
+- `VIDEO_PLAYER_VK_GROUP` takes two plain numbers only. A number past 32 bits
+  wrapped and was accepted (#347)
+
+`camera` and `camera_pipewire`:
+
+- `camera_pipewire` shows a preview on PipeWire 1.6. The stream failed right
+  after its format was settled, and nothing was logged. Older servers were not
+  affected (#358)
+- both plugins give the preview texture back on dispose. `camera` (libcamera)
+  kept the device and a texture for every create; `camera_pipewire` kept a
+  set for every camera id it had seen (#361)
+- both plugins use the texture id the host returns, as the video player now
+  does (#356)
+
+Build:
+
+- with `BUILD_UNIT_TESTS=ON`, `ctest` lists the plugin tests. They were built
+  and silently left out (#346)
+- CI caches its apt packages and limits how long a job may run (#348)
+
 ## v3.0.7
 
 Fixes for `audioplayers_linux`, `video_player_linux` and the shared GLib
