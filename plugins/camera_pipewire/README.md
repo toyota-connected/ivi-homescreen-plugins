@@ -22,8 +22,7 @@ Enumerates available camera devices
 
         ##Functional Test Case
 
-            https
-    :  // github.com/toyota-connected/tcna-packages/tree/main/packages/camera/camera_linux/example
+https://github.com/toyota-connected/tcna-packages/tree/v3.0/packages/camera/camera_linux/example
 
        ##Error enumerating cameras
 
