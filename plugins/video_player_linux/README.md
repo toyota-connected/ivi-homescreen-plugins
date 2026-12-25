@@ -14,7 +14,7 @@ dependencies:
   video_player_linux:
     git:
       url: https://github.com/toyota-connected/tcna-packages.git
-      ref: v2.0
+      ref: v3.0
       path: packages/video_player/video_player_linux
 ```
 
@@ -203,4 +203,4 @@ every ten minutes or so.
 
 ## Functional test case
 
-https://github.com/toyota-connected/tcna-packages/tree/v2.0/packages/video_player/video_player_linux/example
+https://github.com/toyota-connected/tcna-packages/tree/v3.0/packages/video_player/video_player_linux/example
