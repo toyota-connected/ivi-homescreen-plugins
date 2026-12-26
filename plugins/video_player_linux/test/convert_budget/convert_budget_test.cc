@@ -20,7 +20,7 @@ using video_player_linux::PlayingVideo;
 
 constexpr PlayingVideo k1080p{{1920, 1080}, 30};
 constexpr PlayingVideo k720p{{1280, 720}, 30};
-constexpr ConvertBudget kImx{210, "test"};
+constexpr ConvertBudget kImx{220, "test"};
 
 double Total(const std::vector<PlayingVideo>& videos,
              const std::vector<FrameSize>& sizes) {
@@ -32,10 +32,10 @@ double Total(const std::vector<PlayingVideo>& videos,
 }
 
 TEST(ConvertBudget, ParsesARate) {
-  EXPECT_EQ(ParseConvertRate("210"), 210u);
+  EXPECT_EQ(ParseConvertRate("220"), 220u);
   EXPECT_EQ(ParseConvertRate("0"), 0u);
   EXPECT_EQ(ParseConvertRate("100000"), 100000u);
-  for (const char* bad : {"", " 210", "210 ", "210MP", "-1", "+5", "1.5",
+  for (const char* bad : {"", " 220", "220 ", "220MP", "-1", "+5", "1.5",
                           "100001", "99999999999999999999", "off"}) {
     EXPECT_FALSE(ParseConvertRate(bad).has_value()) << bad;
   }
@@ -44,7 +44,7 @@ TEST(ConvertBudget, ParsesARate) {
 TEST(ConvertBudget, KnowsTheMeasuredGpu) {
   const auto known =
       ChooseConvertBudget("Vivante Corporation", "Vivante GC7000UL", nullptr);
-  EXPECT_EQ(known.rate, 210u);
+  EXPECT_EQ(known.rate, 220u);
   EXPECT_EQ(ChooseConvertBudget("Broadcom", "V3D 7.1.10.2", nullptr).rate, 0u);
   // Another Vivante GPU was not measured.
   EXPECT_EQ(
@@ -60,8 +60,8 @@ TEST(ConvertBudget, TheEnvironmentWins) {
   };
   EXPECT_EQ(rate("400"), 400u);
   EXPECT_EQ(rate("0"), 0u);  // turns the limit off
-  EXPECT_EQ(rate(""), 210u);
-  EXPECT_EQ(rate("fast"), 210u);  // ignored
+  EXPECT_EQ(rate(""), 220u);
+  EXPECT_EQ(rate("fast"), 220u);  // ignored
   EXPECT_EQ(ChooseConvertBudget("Broadcom", "V3D 7.1", "90").rate, 90u);
 }
 
@@ -76,6 +76,14 @@ TEST(ConvertBudget, SixVideosAsMeasured) {
   }
   for (const auto& size : FitConvertSizes(std::vector(6, k1080p), kImx)) {
     EXPECT_EQ(size, (FrameSize{960, 540}));
+  }
+}
+
+TEST(ConvertBudget, OneLargerThanTheRestShrinksToTheirSize) {
+  const auto sizes =
+      FitConvertSizes({k1080p, k720p, k720p, k720p, k720p, k720p}, kImx);
+  for (const auto& size : sizes) {
+    EXPECT_EQ(size, (FrameSize{1280, 720}));
   }
 }
 

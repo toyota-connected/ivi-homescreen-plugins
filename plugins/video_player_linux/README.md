@@ -129,6 +129,35 @@ Environment variables:
   Where its device takes one user at a time and is busy, the player goes on
   without it.
 
+## Several videos at once
+
+On the EGL backends every frame is converted to RGBA on the GPU, at the video's
+full size however small it is shown.  Several large videos can take so much of
+a small GPU that the app stops drawing smoothly.  For GPUs that were measured
+the player has a limit, and while the playing videos go over it, it converts
+the largest at 3/4, 2/3 or 1/2 of their size.  A video that is paused or ended
+does not count, and the sizes go back up about three seconds after there is
+room again.  The log says when a size changes (`converting 1920x1080 at ...`).
+
+On an i.MX 8M Plus under Weston at 1280x720, with an app that draws every
+frame:
+
+| Playing at 30 fps              | Converted at            | App, no limit | App    |
+| ------------------------------ | ----------------------- | ------------- | ------ |
+| Six 1080p                      | 960x540                 | 22 fps        | 58 fps |
+| One 1080p and five 720p        | 1280x720, all of them   | 40 fps        | 61 fps |
+
+One or two 1080p videos at 30 fps keep their size there.
+
+* The limits are in `convert_budget.h`; so far only the i.MX 8M Plus has one.
+  Other GPUs always convert at full size.
+* `VIDEO_PLAYER_CONVERT_RATE` sets the limit by hand, in megapixels a second:
+  the pixels written, plus a quarter of the pixels read.  The i.MX 8M Plus has
+  220.  `0` turns it off.
+* It needs ivi-homescreen 3.2.0 (ihs_shared ABI 1.27), which takes a texture
+  that changes size.  On an older one videos stay at full size.
+* The Vulkan backends always convert at full size.
+
 ## Decoder selection
 
 playbin picks the decoder by rank.  When two have the same rank the choice

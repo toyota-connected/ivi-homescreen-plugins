@@ -16,8 +16,13 @@
 
 add_executable(video_player_linux_convert_budget_test
         convert_budget_test.cc
+        convert_group_test.cc
+        gl_frame_lease_test.cc
 )
-target_include_directories(video_player_linux_convert_budget_test PRIVATE ../..)
+# The include path only: linking platform_homescreen takes the whole shell.
+target_include_directories(video_player_linux_convert_budget_test PRIVATE
+        ../..
+        $<TARGET_PROPERTY:platform_homescreen,INTERFACE_INCLUDE_DIRECTORIES>)
 target_link_libraries(video_player_linux_convert_budget_test PRIVATE
         toolchain::toolchain
         gtest_main

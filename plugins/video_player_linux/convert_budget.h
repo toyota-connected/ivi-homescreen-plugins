@@ -37,7 +37,7 @@ struct ConvertBudget {
   const char* why{"not measured for this GPU"};
 };
 
-// "210" and the like: megapixels a second, up to 100000, and nothing else.
+// "220" and the like: megapixels a second, up to 100000, and nothing else.
 inline std::optional<uint32_t> ParseConvertRate(const std::string_view text) {
   uint32_t value = 0;
   const char* const end = text.data() + text.size();
@@ -50,13 +50,14 @@ inline std::optional<uint32_t> ParseConvertRate(const std::string_view text) {
 
 // The budget for a GPU, by its GL_VENDOR and the start of its GL_RENDERER;
 // |env|, VIDEO_PLAYER_CONVERT_RATE, wins when it is a number.  Measured with
-// six H.264 videos at 30 fps and an app that draws every frame at 1280x720:
+// H.264 videos at 30 fps and an app that draws every frame at 1280x720:
 //   Vivante GC7000UL (i.MX 8M Plus), 6.4.11.p4, by load:
-//     186 (1080p at 960x540):   videos 30 fps, app 58 fps
-//     207 (720p at full size):  videos 30 fps, app 57 fps
-//     259 (1080p at 1280x720):  videos 30 fps, app 35 fps
-//     303 (1080p at 1440x810):  videos 30 fps, app 18 fps
-//     467 (1080p at full size): videos 21 fps, app  5 fps
+//     187 (six 1080p at 960x540):              app 59 fps
+//     207 (six 720p):                          app 60 fps
+//     216 (1080p at 1280x720 with five 720p):  app 59 fps
+//     223 (1080p at 1440x810 with five 720p):  app 52 fps
+//     259 (six 1080p at 1280x720):             app 35 fps
+//     467 (six 1080p):                         app  5 fps, videos 21
 // Unlisted GPUs have no limit.
 inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
                                          const std::string_view gl_renderer,
@@ -72,7 +73,7 @@ inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
     ConvertBudget budget;
   };
   static constexpr Known kKnown[] = {
-      {"Vivante", "Vivante GC7000UL", {210, "measured for GC7000UL"}},
+      {"Vivante", "Vivante GC7000UL", {220, "measured for GC7000UL"}},
   };
   for (const auto& known : kKnown) {
     if (gl_vendor.substr(0, known.vendor.size()) == known.vendor &&
