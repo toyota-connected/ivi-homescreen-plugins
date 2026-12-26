@@ -65,6 +65,7 @@ target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfi
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/audio_sink)
+    add_subdirectory(test/convert_budget)
     add_subdirectory(test/discovery)
     add_subdirectory(test/seeking)
 endif ()
