@@ -260,12 +260,14 @@ runs:
       clang --version
 
   # Libcamera
+  # requirements.txt pins the meson that builds it, so it is part of the key.
+  # Without it a meson update restores the old build and is never run.
   - name: Cache restore - libcamera
     id: cache-libcamera
     if: ${{ inputs.libcamera-enable == 'true' }}
     uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
-      key: ${{ runner.os }}-libcamera-${{ inputs.libcamera-version }}-buildscript_${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml') }}-llvm${{ inputs.clang-version }}
+      key: ${{ runner.os }}-libcamera-${{ inputs.libcamera-version }}-buildscript_${{ hashFiles('plugins_source/.github/actions/homescreen-build/action.yml', 'plugins_source/.github/actions/homescreen-build/requirements.txt') }}-llvm${{ inputs.clang-version }}
       path: |
         ${{github.workspace}}/libcamera/buildDir/staging/release/*
   - name: Build libcamera
