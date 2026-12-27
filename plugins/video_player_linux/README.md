@@ -48,11 +48,13 @@ The plugin follows the shell's backend; there is nothing to configure.
 
 * EGL backends (wayland-egl, drm-kms-egl, headless-egl): each frame is
   converted from NV12 to RGBA by a GL shader into a GL texture.  Works with
-  any Flutter engine.  A stream may change size, as adaptive streaming does:
-  the GPU scales its frames to the size it began with.
+  any Flutter engine.
 * Vulkan backends (wayland-vulkan, drm-kms-vulkan): a compute shader converts
   each NV12, column NV12 or I420 frame into a VkImage on the shell's device, handed to the
   engine as a `kFlutterDesktopGpuSurfaceTypeVkImage` texture.
+
+A stream may change size, as adaptive streaming does.  Its frames are drawn at
+their own size, and the GPU scales them to where the video is shown.
 
 Brightness, contrast, saturation and hue (`setVideoBalance`) are applied in
 the same conversion, on the GPU: they are folded into its color matrix, so they
@@ -74,7 +76,7 @@ six 1080p30 videos or one 2160p30 play at full speed, one 1080p video taking
 about half speed for 1080p on a Pi 4.  On the Vulkan backends the shader reads
 the columns: 1080p30 plays at full speed on both, but the conversion takes much
 of a Pi 4's GPU, and an app that draws every frame then does so at 30 to 50
-fps.  A stream that changes size is converted on the CPU from then on.
+fps.
 
 Two limits are GStreamer's.  A V4L2 decoder does not notice HEVC that goes from
 8 to 10 bits in mid-stream, and the picture stops until it goes back.  Full

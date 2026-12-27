@@ -702,6 +702,64 @@ TEST_F(VkFrameRingTest, ColumnsComeOutAsPlainNv12) {
   }
 }
 
+// A stream that changes size: each image takes the size of the frame drawn to
+// it, and one the engine still holds is left alone.
+TEST_F(VkFrameRingTest, FollowsAStreamThatChangesSize) {
+  const auto frame = [](const int w, const int h, const uint32_t salt) {
+    std::vector<uint8_t> bytes(static_cast<size_t>(w * h) * 3 / 2);
+    uint32_t seed = salt;
+    for (auto& b : bytes) {
+      seed = seed * 1103515245U + 12345U;
+      b = static_cast<uint8_t>(seed >> 16);
+    }
+    return Nv12Buffer(bytes, w, h, w, h, false);
+  };
+  const auto info_of = [](const int w, const int h) {
+    GstVideoInfo info;
+    gst_video_info_set_format(&info, GST_VIDEO_FORMAT_NV12,
+                              static_cast<guint>(w), static_cast<guint>(h));
+    return info;
+  };
+  const auto ring = VkFrameRing::Create(256, 128);
+  ASSERT_NE(ring, nullptr);
+  uint32_t salt = 3;
+  // Smaller, larger than at first, and back.
+  for (const auto& [w, h] : std::vector<std::pair<int, int>>{
+           {256, 128}, {128, 64}, {384, 256}, {256, 128}}) {
+    GstBuffer* buffer = frame(w, h, ++salt);
+    const GstVideoInfo info = info_of(w, h);
+    // What the engine shows meanwhile.
+    const auto* shown = ring->Acquire();
+    const size_t shown_width = shown != nullptr ? shown->width : 0;
+    const uint64_t shown_image =
+        shown != nullptr
+            ? static_cast<const FlutterDesktopVulkanImage*>(shown->handle)
+                  ->image
+            : 0;
+    ring->SetSize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+    // More than there are images.
+    for (int i = 0; i < 5; ++i) {
+      ASSERT_TRUE(ring->Draw(buffer, info)) << w << "x" << h;
+    }
+    if (shown != nullptr) {
+      EXPECT_EQ(shown->width, shown_width);
+      EXPECT_EQ(
+          static_cast<const FlutterDesktopVulkanImage*>(shown->handle)->image,
+          shown_image);
+      shown->release_callback(shown->release_context);
+    }
+    const std::vector<uint8_t> got = Read(*ring);
+    const auto fresh =
+        VkFrameRing::Create(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+    ASSERT_NE(fresh, nullptr);
+    ASSERT_TRUE(fresh->Draw(buffer, info));
+    const std::vector<uint8_t> want = Read(*fresh);
+    gst_buffer_unref(buffer);
+    ASSERT_EQ(got.size(), static_cast<size_t>(w * h * 4));
+    EXPECT_EQ(got, want) << w << "x" << h;
+  }
+}
+
 // A frame smaller than the picture, or larger by more than padding, is not
 // one this ring was made for.
 TEST_F(VkFrameRingTest, RefusesAFrameOfAnotherSize) {
