@@ -67,9 +67,14 @@ GStreamer's `videobalance`.  Two things to know:
 
 A Raspberry Pi's HEVC decoder (`v4l2slh265dec`) produces NV12 in 128-pixel
 columns.  The EGL backends sample it in place when the driver lists the
-SAND128 modifier for NV12: 1080p30 on a Pi 4 with no conversion.  Otherwise,
-and on the Vulkan backends, `videoconvert` converts each frame on the CPU,
-about half speed for 1080p on a Pi 4.
+SAND128 modifier for NV12: 1080p30 on a Pi 4 with no conversion.  On a Pi 5
+six 1080p30 videos or one 2160p30 play at full speed, one 1080p video taking
+9 % of a CPU core.  Otherwise, and on the Vulkan backends, `videoconvert`
+converts each frame on the CPU, about half speed for 1080p on a Pi 4.
+
+On a Raspberry Pi kernel older than September 2026 (6.18.33 for one), a decode
+that stalls, as after a seek, can lock up that decoder until a reboot
+(raspberrypi/linux#7609).
 
 The Vulkan path needs:
 

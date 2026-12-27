@@ -195,6 +195,9 @@ class VideoPlayer {
   // stream's: videoconvert picks its own for RGB or gray video, and a stream
   // may change it on the way.  Under gst_mutex_.
   GstVideoColorimetry frame_color_{};
+  // Their size, which a stream may change too.  Under gst_mutex_.
+  guint frame_width_{0};
+  guint frame_height_{0};
   // The upload path's interleaved UV plane for an I420 frame.
   std::vector<uint8_t> uv_scratch_;
   // Set after dmabuf_caps_ is filled (GL setup, platform thread); read by the
@@ -215,6 +218,12 @@ class VideoPlayer {
   GstElement* hw_convert_{};
   GstElement* video_convert_{};
   GstElement* video_scale_{};
+  // What fed the sink before OnSinkCaps pointed the bin's input straight at
+  // it; null while frames go through the converters.  With the size the
+  // direct frames began with.  Streaming thread, and teardown after it.
+  GstPad* scale_src_{};
+  int direct_width_{0};
+  int direct_height_{0};
   // Columns and rows the decoder's frames have past the picture (640x368
   // frames for a 640x360 stream).  The frames keep them; what draws a frame
   // takes width_ x height_ of it.
@@ -453,6 +462,10 @@ class VideoPlayer {
   // players: some devices take one user at a time.
   void ReleaseHwConvert() const;
 
+  // Puts the converters back in the path of a stream whose new frames cannot
+  // go straight to the sink.  Streaming thread.
+  void ConvertAgain(GstGhostPad* bin_sink);
+
   static GstPadProbeReturn OnSinkCaps(GstPad* pad,
                                       GstPadProbeInfo* info,
                                       gpointer user_data);
@@ -461,6 +474,13 @@ class VideoPlayer {
   static GstPadProbeReturn OnFrameCaps(GstPad* pad,
                                        GstPadProbeInfo* info,
                                        gpointer user_data);
+
+  // Says that frames may come with a GstVideoMeta, which fakesink does not:
+  // without it a V4L2 decoder whose planes are not laid out as GStreamer
+  // would copies every frame out of its dma-buf.
+  static GstPadProbeReturn OnFrameAllocation(GstPad* pad,
+                                             GstPadProbeInfo* info,
+                                             gpointer user_data);
 
   // Tells videoconvert the colors of frames whose caps do not, see
   // dmabuf_import::FillColorimetry.  |user_data| is the filter that sets what

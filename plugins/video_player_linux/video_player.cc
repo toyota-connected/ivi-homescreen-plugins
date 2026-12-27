@@ -518,6 +518,8 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
     GstPad* frame_pad = gst_element_get_static_pad(sink_, "sink");
     gst_pad_add_probe(frame_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
                       OnFrameCaps, this, nullptr);
+    gst_pad_add_probe(frame_pad, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM,
+                      OnFrameAllocation, nullptr, nullptr);
     gst_object_unref(frame_pad);
     if (!gst_element_link_many(video_convert_, frame_filter_, video_scale_,
                                nullptr)) {
@@ -544,9 +546,10 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
           static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM |
                                        GST_PAD_PROBE_TYPE_PULL),
           OnSinkCapsQuery, this, nullptr);
-      gst_pad_add_probe(ghost_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-                        OnSinkCaps, this, nullptr);
     }
+    // Without v4l2convert too: some formats go straight to the sink.
+    gst_pad_add_probe(ghost_pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                      OnSinkCaps, this, nullptr);
 
     g_object_set(playbin_, "video-sink", pipeline_, nullptr);
   }
@@ -745,6 +748,10 @@ void VideoPlayer::ReleasePipeline() {
     }
     gst_object_unref(bus_);
     bus_ = nullptr;
+  }
+  if (scale_src_ != nullptr) {
+    gst_object_unref(scale_src_);
+    scale_src_ = nullptr;
   }
   // A constructor that failed part way leaves the video elements it had made
   // but not yet handed on still floating: no bin, and so nothing else, will
@@ -1906,7 +1913,13 @@ GstPadProbeReturn VideoPlayer::OnFrameCaps(GstPad* /* pad */,
   if (gst_video_info_from_caps(&video, caps)) {
     auto* obj = static_cast<VideoPlayer*>(user_data);
     std::lock_guard lock(obj->gst_mutex_);
-    obj->frame_color_ = GST_VIDEO_INFO_COLORIMETRY(&video);
+    // What the caps leave out is filled in as for videoconvert, or a frame
+    // that comes straight from the decoder loses its range.
+    if (!dmabuf_import::FillColorimetry(caps, obj->frame_color_)) {
+      obj->frame_color_ = GST_VIDEO_INFO_COLORIMETRY(&video);
+    }
+    obj->frame_width_ = static_cast<guint>(GST_VIDEO_INFO_WIDTH(&video));
+    obj->frame_height_ = static_cast<guint>(GST_VIDEO_INFO_HEIGHT(&video));
     obj->stream_fps_ = GST_VIDEO_INFO_FPS_D(&video) > 0
                            ? static_cast<double>(GST_VIDEO_INFO_FPS_N(&video)) /
                                  GST_VIDEO_INFO_FPS_D(&video)
@@ -1915,10 +1928,48 @@ GstPadProbeReturn VideoPlayer::OnFrameCaps(GstPad* /* pad */,
   return GST_PAD_PROBE_OK;
 }
 
+GstPadProbeReturn VideoPlayer::OnFrameAllocation(GstPad* /* pad */,
+                                                 GstPadProbeInfo* info,
+                                                 gpointer /* user_data */) {
+  GstQuery* query = GST_PAD_PROBE_INFO_QUERY(info);
+  // Once, on the way in: a probe also sees the answer.
+  if (GST_QUERY_TYPE(query) != GST_QUERY_ALLOCATION ||
+      (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_PUSH) == 0) {
+    return GST_PAD_PROBE_OK;
+  }
+  gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, nullptr);
+  return GST_PAD_PROBE_HANDLED;
+}
+
 void VideoPlayer::ReleaseHwConvert() const {
+  if (hw_convert_ == nullptr) {
+    return;
+  }
   // Locked, or the bin would open it again with its next state change.
   gst_element_set_locked_state(hw_convert_, TRUE);
   gst_element_set_state(hw_convert_, GST_STATE_NULL);
+}
+
+void VideoPlayer::ConvertAgain(GstGhostPad* bin_sink) {
+  GstPad* vc_sink = gst_element_get_static_pad(video_convert_, "sink");
+  GstPad* sink_pad = gst_element_get_static_pad(sink_, "sink");
+  if (GstPad* peer = gst_pad_get_peer(vc_sink)) {
+    gst_pad_unlink(peer, vc_sink);  // v4l2convert, released already
+    gst_object_unref(peer);
+  }
+  // The new target first: it lets go of the sink.
+  if (gst_ghost_pad_set_target(bin_sink, vc_sink) &&
+      gst_pad_link(scale_src_, sink_pad) == GST_PAD_LINK_OK) {
+    ihs::log::info("[VideoPlayer] the stream changed; converting it now");
+  } else {
+    ihs::log::error("[VideoPlayer] Failed to convert the changed stream");
+  }
+  sink_column_.store(false, std::memory_order_release);
+  sink_i420_.store(false, std::memory_order_release);
+  gst_object_unref(scale_src_);
+  scale_src_ = nullptr;
+  gst_object_unref(sink_pad);
+  gst_object_unref(vc_sink);
 }
 
 GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
@@ -1959,23 +2010,46 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
                       obj->dmabuf_caps_ready_.load(std::memory_order_acquire) &&
                       obj->dmabuf_import_ != nullptr &&
                       dmabuf_import::Importer::ColumnUsable(obj->dmabuf_caps_);
+
+  // Later caps, with frames going straight to the sink.  Column frames may
+  // change size, which drawing them takes care of.  Anything else new goes
+  // through videoconvert and videoscale from here on.
+  if (obj->scale_src_ != nullptr) {
+    int width = 0;
+    int height = 0;
+    gst_structure_get_int(st, "width", &width);
+    gst_structure_get_int(st, "height", &height);
+    if (obj->sink_column_ ? column
+                          : i420 && width == obj->direct_width_ &&
+                                height == obj->direct_height_) {
+      return GST_PAD_PROBE_OK;
+    }
+    obj->ConvertAgain(GST_GHOST_PAD(pad));
+    return GST_PAD_PROBE_REMOVE;
+  }
+
   if (i420 || column) {
     GstPad* sink_pad = gst_element_get_static_pad(obj->sink_, "sink");
     if (GstPad* peer = gst_pad_get_peer(sink_pad)) {
       gst_pad_unlink(peer, sink_pad);
-      gst_object_unref(peer);
+      obj->scale_src_ = peer;  // linked again by ConvertAgain
     }
+    gst_structure_get_int(st, "width", &obj->direct_width_);
+    gst_structure_get_int(st, "height", &obj->direct_height_);
     if (gst_ghost_pad_set_target(GST_GHOST_PAD(pad), sink_pad)) {
       (column ? obj->sink_column_ : obj->sink_i420_)
           .store(true, std::memory_order_release);
       obj->ReleaseHwConvert();
-      ihs::log::info("[VideoPlayer] v4l2convert bypassed ({} to the sink)",
+      ihs::log::info("[VideoPlayer] converters bypassed ({} to the sink)",
                      column ? "column NV12" : "I420");
     } else {
-      ihs::log::error("[VideoPlayer] Failed to bypass v4l2convert");
+      ihs::log::error("[VideoPlayer] Failed to bypass the converters");
     }
     gst_object_unref(sink_pad);
-    return GST_PAD_PROBE_REMOVE;
+    return GST_PAD_PROBE_OK;  // stays, for a stream that changes
+  }
+  if (obj->hw_convert_ == nullptr) {
+    return GST_PAD_PROBE_REMOVE;  // videoconvert is the bin's input already
   }
 
   // Negotiation ran against v4l2convert's sink, so the caps may only suit
@@ -2095,9 +2169,9 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
   }
   const bool column = obj->sink_column_.load(std::memory_order_acquire);
   if (column) {
+    // Its own size, which a stream may change: drawing it scales it.
     gst_video_info_set_format(&info, gst_video_format_from_string("NV12_128C8"),
-                              GST_VIDEO_INFO_WIDTH(&obj->info_),
-                              GST_VIDEO_INFO_HEIGHT(&obj->info_));
+                              obj->frame_width_, obj->frame_height_);
   }
   GST_VIDEO_INFO_COLORIMETRY(&info) = obj->frame_color_;
   if (obj->vk_ring_) {
