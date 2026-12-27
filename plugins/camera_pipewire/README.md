@@ -1,45 +1,51 @@
-#Camera Plugin[WIP]
+# Camera Plugin (PipeWire) [WIP]
 
 This plugin is used with the pub.dev package `camera`
 https://pub.dev/packages/camera
 
-This file contains the development plan for the Camera Plugin project.
+It takes its pictures from PipeWire.  The `camera` plugin beside it uses
+libcamera instead; build one of the two.
 
-## Current Progress
+## What it does
 
-This camera plugin provides the following functions in the functional unit test case:
+- Lists the cameras PipeWire has.
+- Shows a live preview, at 640x480 and 30 frames a second.
+- Pauses and resumes the preview.
+- Saves a picture from the preview as a JPEG file in the user's pictures
+  directory.
 
-Enumerates available camera devices
-            .
+Recording a video is not implemented.  `startVideoRecording` does nothing, and
+`stopVideoRecording` never returns.
 
-        Displays a live preview from the selected camera
-            .
+## Build
 
-        Supports pausing and resuming the preview image
-            .
+It is off by default.  Turn it on with `-DBUILD_PLUGIN_CAMERA_PIPEWIRE=ON`.  It
+needs the development files of `libpipewire-0.3`, `glib-2.0` and `libjpeg`.
 
-        Saves a picture from the current camera stream.
+## Environment variables
 
-        ##Functional Test Case
+- `CAMERA_OUTPUT_FORMAT` is what to ask the camera for: `YUY2` (default) or
+  `MJPEG`.  The camera has to offer it at 640x480.  Without the variable the log
+  has an error about an unsupported value, which is harmless.
+
+## Functional Test Case
 
 https://github.com/toyota-connected/tcna-packages/tree/v3.0/packages/camera/camera_linux/example
 
-       ##Error enumerating cameras
+## No camera is found
 
-           If you see errors in homescreen log similar to :
+PipeWire and a session manager such as WirePlumber have to be running, and to
+have found the camera.  It is listed under Video, Sources, by:
 
-``` / dev /
-        media0[] : Failed to open media device at / dev /
-                   media0
-    : Permission denied
+```
+wpctl status
 ```
 
-      Likely the user needs to be added to the `video` group :
+If the camera is missing there, the user may not be allowed to open it.  Add the
+user to the `video` group:
 
-``` sudo usermod -
-    a -
-    G video $LOGNAME
+```
+sudo usermod -a -G video $LOGNAME
 ```
 
-        Reboot after.Logout /
-        login will not always work.
+Reboot after.  Logging out and in again does not always work.
