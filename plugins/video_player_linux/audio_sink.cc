@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include <gst/audio/audio.h>
 #include <gst/base/gstbasesink.h>
@@ -92,6 +93,10 @@ struct PipeWireState {
   GstBufferPool* pool{};
   // Since the last time in READY.
   std::atomic<bool> rendered{};
+  // The streaming thread's.
+  GstAudioInfo audio{};
+  Timeline timeline;
+  CatchUp catch_up;
 };
 
 PipeWireState* StateOf(gpointer sink) {
@@ -123,8 +128,12 @@ gboolean PipeWireSetCaps(GstBaseSink* sink, GstCaps* caps) {
   // Larger than decoders' buffers.  The sink splits one that does not fit.
   constexpr guint kFrames = 4096;
   GstAudioInfo audio;
+  const bool is_audio = gst_audio_info_from_caps(&audio, caps);
+  if (is_audio) {
+    StateOf(sink)->audio = audio;
+  }
   // The sink offers its pool only until the first audio caps; keep it.
-  if (!StateOf(sink)->pool && gst_audio_info_from_caps(&audio, caps)) {
+  if (!StateOf(sink)->pool && is_audio) {
     GstBufferPool* pool = nullptr;
     GstQuery* query = gst_query_new_allocation(caps, TRUE);
     if (GST_BASE_SINK_GET_CLASS(sink)->propose_allocation(sink, query) &&
@@ -149,9 +158,139 @@ gboolean PipeWireSetCaps(GstBaseSink* sink, GstCaps* caps) {
   return GST_BASE_SINK_CLASS(ParentClass(sink))->set_caps(sink, caps);
 }
 
+// When what starts at |start| is due by the pipeline's running time, in ns, as
+// the base class reckons it; -1 when it has no such time.
+gint64 DueTime(GstBaseSink* sink, const GstClockTime start) {
+  const GstClockTime time =
+      gst_segment_to_running_time(&sink->segment, GST_FORMAT_TIME, start);
+  if (!GST_CLOCK_TIME_IS_VALID(time)) {
+    return -1;
+  }
+  return std::max<gint64>(
+      0, static_cast<gint64>(time + gst_base_sink_get_latency(sink)) +
+             gst_base_sink_get_ts_offset(sink));
+}
+
+// How long after its time what starts at |start| comes, in ns; negative when it
+// is early.
+gint64 Lateness(GstBaseSink* sink, const GstClockTime start) {
+  const gint64 due = DueTime(sink, start);
+  GstClock* clock = gst_element_get_clock(GST_ELEMENT(sink));
+  if (!clock) {
+    return 0;
+  }
+  const auto now = GST_CLOCK_DIFF(gst_element_get_base_time(GST_ELEMENT(sink)),
+                                  gst_clock_get_time(clock));
+  gst_object_unref(clock);
+  return due < 0 ? 0 : now - due;
+}
+
+// Waits until |buffer|, which starts at |start|, is due, as the base class does
+// before it renders one. gst_base_sink_wait() would not do: a pause during it
+// never completes.
+GstFlowReturn WaitUntilDue(GstBaseSink* sink,
+                           GstBuffer* buffer,
+                           const GstClockTime start) {
+  const gint64 due = DueTime(sink, start);
+  while (true) {
+    const GstFlowReturn result =
+        gst_base_sink_do_preroll(sink, GST_MINI_OBJECT_CAST(buffer));
+    if (result != GST_FLOW_OK || due < 0) {
+      return result;
+    }
+    const GstClockReturn waited =
+        gst_base_sink_wait_clock(sink, static_cast<GstClockTime>(due), nullptr);
+    if (sink->flushing) {
+      return GST_FLOW_FLUSHING;
+    }
+    if (waited != GST_CLOCK_UNSCHEDULED) {
+      return GST_FLOW_OK;
+    }
+  }
+}
+
+GstClockTime TimeOf(const gint64 frames, const int rate) {
+  return gst_util_uint64_scale_int(static_cast<guint64>(frames), GST_SECOND,
+                                   rate);
+}
+
+// |count| frames of |buffer|, which starts at |start|, from frame |from| on.
+GstBuffer* Part(GstBuffer* buffer,
+                const GstClockTime start,
+                const GstAudioInfo& audio,
+                const gint64 from,
+                const gint64 count) {
+  GstBuffer* part = gst_audio_buffer_truncate(
+      gst_buffer_ref(buffer), GST_AUDIO_INFO_BPF(&audio),
+      static_cast<gsize>(from), static_cast<gsize>(count));
+  // That leaves out the times, not knowing the rate.
+  part = gst_buffer_make_writable(part);
+  GST_BUFFER_PTS(part) = start + TimeOf(from, GST_AUDIO_INFO_RATE(&audio));
+  GST_BUFFER_DURATION(part) = TimeOf(count, GST_AUDIO_INFO_RATE(&audio));
+  return part;
+}
+
+// While nothing comes, the output plays silence.  The sink then queues what is
+// overdue behind it, and the sound stays late by as much for good, while the
+// picture goes by the clock.  So leave out what should have been heard by now.
+GstFlowReturn RenderInTime(GstBaseSink* sink,
+                           GstBuffer* buffer,
+                           const GstClockTime start) {
+  PipeWireState* const state = StateOf(sink);
+  const auto render = GST_BASE_SINK_CLASS(ParentClass(sink))->render;
+  const int rate = GST_AUDIO_INFO_RATE(&state->audio);
+  const int bytes = GST_AUDIO_INFO_BPF(&state->audio);
+  const auto frames = static_cast<gint64>(gst_buffer_get_size(buffer)) / bytes;
+  const gint64 skip = state->catch_up.Skip(Lateness(sink, start), frames, rate);
+  if (skip == 0) {
+    return render(sink, buffer);
+  }
+  IHS_DEBUG("[VideoPlayer] the sound is late; leaving out {} ms",
+            skip * 1000 / rate);
+  if (skip >= frames) {
+    return GST_FLOW_OK;
+  }
+  GstBuffer* rest = Part(buffer, start, state->audio, skip, frames - skip);
+  const GstFlowReturn result = render(sink, rest);
+  gst_buffer_unref(rest);
+  return result;
+}
+
 GstFlowReturn PipeWireRender(GstBaseSink* sink, GstBuffer* buffer) {
-  StateOf(sink)->rendered = true;
-  return GST_BASE_SINK_CLASS(ParentClass(sink))->render(sink, buffer);
+  // What AAC has.  When the whole process is held up, what the sink has queued
+  // waits as well, and that does not show in how late the next buffer is: with
+  // the 96 ms buffers of some files the sound still fell behind.  So hand over
+  // no more than this at once.
+  constexpr gint64 kPiece = 1024;
+  PipeWireState* const state = StateOf(sink);
+  state->rendered = true;
+  const int bytes = GST_AUDIO_INFO_BPF(&state->audio);
+  if (GST_AUDIO_INFO_RATE(&state->audio) <= 0 || bytes <= 0 ||
+      !GST_BUFFER_PTS_IS_VALID(buffer)) {
+    return GST_BASE_SINK_CLASS(ParentClass(sink))->render(sink, buffer);
+  }
+  const auto frames = static_cast<gint64>(gst_buffer_get_size(buffer)) / bytes;
+  const int rate = GST_AUDIO_INFO_RATE(&state->audio);
+  const GstClockTime start = state->timeline.Start(
+      GST_BUFFER_PTS(buffer), TimeOf(frames, rate),
+      GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT));
+  if (frames <= 2 * kPiece) {
+    return RenderInTime(sink, buffer, start);
+  }
+  GstFlowReturn result = GST_FLOW_OK;
+  for (gint64 at = 0; at < frames && result == GST_FLOW_OK; at += kPiece) {
+    const GstClockTime piece_start = start + TimeOf(at, rate);
+    GstBuffer* piece =
+        Part(buffer, start, state->audio, at, std::min(kPiece, frames - at));
+    if (at != 0) {  // the base class has waited for the first
+      result = WaitUntilDue(sink, piece, piece_start);
+    }
+    if (result == GST_FLOW_OK) {
+      result = RenderInTime(sink, piece, piece_start);
+    }
+    gst_buffer_unref(piece);
+  }
+  return result;
 }
 
 // The sink reports a lost output when its buffers go while the pool runs.  They
@@ -319,6 +458,42 @@ std::shared_ptr<Probe> Start(const std::string& name,
 }
 
 }  // namespace
+
+GstClockTime Timeline::Start(const GstClockTime time,
+                             const GstClockTime duration,
+                             const bool discont) {
+  const bool overlaps = !discont && GST_CLOCK_TIME_IS_VALID(end_) &&
+                        end_ > time && GST_CLOCK_DIFF(time, end_) < kJump;
+  const GstClockTime start = overlaps ? end_ : time;
+  end_ = start + duration;
+  return start;
+}
+
+gint64 CatchUp::Skip(const gint64 late, const gint64 frames, const int rate) {
+  if (late > kDelay) {
+    delay_ = std::max(delay_, late);
+  } else if (late <= kOnTime) {
+    passed_ += std::exchange(delay_, 0);
+  }
+  if (late > kLetPass || passed_ > kLetPassInAll) {
+    drain_ = kQueued;
+    passed_ = 0;
+  }
+  if (drain_ <= 0) {
+    return 0;
+  }
+  delay_ = 0;  // made up for below
+  // Until on time, not only below what is let pass: that would leave the rest
+  // behind each time.
+  if (late > kOnTime) {
+    return std::min(frames, static_cast<gint64>(gst_util_uint64_scale_int(
+                                static_cast<guint64>(late), rate, GST_SECOND)));
+  }
+  // Whole buffers, as the rest of one would come before its time.
+  drain_ -= static_cast<gint64>(gst_util_uint64_scale_int(
+      static_cast<guint64>(frames), GST_SECOND, rate));
+  return frames;
+}
 
 std::vector<std::string> Candidates(const char* first) {
   std::vector<std::string> names = {"pipewiresink", "pulsesink", "alsasink",

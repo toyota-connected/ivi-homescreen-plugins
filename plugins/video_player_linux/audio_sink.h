@@ -63,4 +63,51 @@ bool NeedsSystemClock(const std::string& name);
 // Whether |name| plays to a sound server.
 bool IsSoundServer(const std::string& name);
 
+// When each buffer of a stream starts.  At speeds other than 1 scaletempo's
+// times overlap, by 20 ms and more, and by over 100 ms after a seek at half
+// speed, though its sound is continuous.  Streaming thread.
+class Timeline {
+ public:
+  // The start of a buffer said to start at |time|: the end of the one before if
+  // that is later, unless the stream jumps back.
+  GstClockTime Start(GstClockTime time, GstClockTime duration, bool discont);
+
+ private:
+  // More than scaletempo's times overlap.
+  static constexpr gint64 kJump = 500 * GST_MSECOND;
+
+  GstClockTime end_{GST_CLOCK_TIME_NONE};
+};
+
+// How much of the sound to leave out when it comes too late to be heard in
+// time.  Streaming thread.
+class CatchUp {
+ public:
+  // The frames to leave out at the start of a buffer of |frames| that comes
+  // |late| ns after its time; negative when it is early.
+  gint64 Skip(gint64 late, gint64 frames, int rate);
+
+ private:
+  // Up to this much late nothing is left out at once.  The output has about as
+  // much queued, and a gap would be heard for nothing.
+  static constexpr gint64 kLetPass = 20 * GST_MSECOND;
+  // The output may have run dry all the same, and the sound is then behind for
+  // good.  That does not show here, so delays let pass are added up to this.
+  static constexpr gint64 kLetPassInAll = 40 * GST_MSECOND;
+  // Shorter ones are the usual unsteadiness of a busy system.
+  static constexpr gint64 kDelay = 5 * GST_MSECOND;
+  // Late by no more than this is on time.
+  static constexpr gint64 kOnTime = 2 * GST_MSECOND;
+  // What the sink may still have queued from before a delay.  It is heard first
+  // and would hold back all that follows, a little more with each delay, so as
+  // much is left out once on time, for the queue to run empty.
+  static constexpr gint64 kQueued = 40 * GST_MSECOND;
+
+  // Left to leave out for that; above 0 from when the sound is found late.
+  gint64 drain_{0};
+  // The present delay at its most, and the sum of those let pass.
+  gint64 delay_{0};
+  gint64 passed_{0};
+};
+
 }  // namespace video_player_linux::audio_sink

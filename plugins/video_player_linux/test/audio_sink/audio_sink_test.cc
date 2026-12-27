@@ -406,6 +406,63 @@ TEST(MakeSink, UnknownElementIsNull) {
   EXPECT_EQ(Make("no-such-sink-element", nullptr), nullptr);
 }
 
+TEST(Timeline, FollowsOnUnlessTheStreamJumps) {
+  video_player_linux::audio_sink::Timeline timeline;
+  constexpr GstClockTime kMs = GST_MSECOND;
+  EXPECT_EQ(timeline.Start(1000 * kMs, 90 * kMs, true), 1000 * kMs);
+  // Overlaps the one before.
+  EXPECT_EQ(timeline.Start(1064 * kMs, 60 * kMs, false), 1090 * kMs);
+  EXPECT_EQ(timeline.Start(1150 * kMs, 90 * kMs, false), 1150 * kMs);
+  // A short gap.
+  EXPECT_EQ(timeline.Start(1260 * kMs, 30 * kMs, false), 1260 * kMs);
+  // A long gap, a seek to near the same place, and a step back.
+  EXPECT_EQ(timeline.Start(3000 * kMs, 90 * kMs, false), 3000 * kMs);
+  EXPECT_EQ(timeline.Start(3080 * kMs, 90 * kMs, true), 3080 * kMs);
+  EXPECT_EQ(timeline.Start(1000 * kMs, 90 * kMs, false), 1000 * kMs);
+}
+
+TEST(CatchUp, LeavesOutWhatIsOverdue) {
+  using video_player_linux::audio_sink::CatchUp;
+  constexpr int kRate = 48000;
+  constexpr gint64 kFrames = 960;  // 20 ms
+  CatchUp catch_up;
+  EXPECT_EQ(catch_up.Skip(-5 * GST_MSECOND, kFrames, kRate), 0);
+  EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), 0);
+  // The output has this much queued.
+  EXPECT_EQ(catch_up.Skip(15 * GST_MSECOND, kFrames, kRate), 0);
+  // 50 ms late: two whole buffers and half of the third.
+  EXPECT_EQ(catch_up.Skip(50 * GST_MSECOND, kFrames, kRate), kFrames);
+  EXPECT_EQ(catch_up.Skip(30 * GST_MSECOND, kFrames, kRate), kFrames);
+  EXPECT_EQ(catch_up.Skip(10 * GST_MSECOND, kFrames, kRate), kFrames / 2);
+  // On time: two more, for what the sink has queued.
+  EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), kFrames);
+  EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), kFrames);
+  EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), 0);
+  EXPECT_EQ(catch_up.Skip(10 * GST_MSECOND, kFrames, kRate), 0);
+}
+
+TEST(CatchUp, AddsUpWhatIsLetPass) {
+  using video_player_linux::audio_sink::CatchUp;
+  constexpr int kRate = 48000;
+  constexpr gint64 kFrames = 960;  // 20 ms
+  CatchUp catch_up;
+  // Small ones do not count.
+  for (int i = 0; i < 100; i++) {
+    EXPECT_EQ(catch_up.Skip(4 * GST_MSECOND, kFrames, kRate), 0);
+    EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), 0);
+  }
+  // Two of 15 ms pass, each counted once however many buffers it lasts.
+  for (int i = 0; i < 2; i++) {
+    EXPECT_EQ(catch_up.Skip(15 * GST_MSECOND, kFrames, kRate), 0);
+    EXPECT_EQ(catch_up.Skip(12 * GST_MSECOND, kFrames, kRate), 0);
+    EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), 0);
+  }
+  EXPECT_EQ(catch_up.Skip(15 * GST_MSECOND, kFrames, kRate), 0);
+  EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), kFrames);
+  EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), kFrames);
+  EXPECT_EQ(catch_up.Skip(0, kFrames, kRate), 0);
+}
+
 TEST(NeedsSystemClock, AllButPulse) {
   EXPECT_FALSE(NeedsSystemClock("pulsesink"));
   EXPECT_TRUE(NeedsSystemClock("pipewiresink"));
