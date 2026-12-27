@@ -218,6 +218,10 @@ class VideoPlayer {
   GstElement* hw_convert_{};
   GstElement* video_convert_{};
   GstElement* video_scale_{};
+  // The size videoscale scales to: the frames' own in GL.
+  GstElement* size_filter_{};
+  // Set while the bin's input is the sink itself.
+  std::atomic<bool> direct_{false};
   // What fed the sink before OnSinkCaps pointed the bin's input straight at
   // it; null while frames go through the converters.  With the size the
   // direct frames began with.  Streaming thread, and teardown after it.
@@ -477,19 +481,25 @@ class VideoPlayer {
 
   // Says that frames may come with a GstVideoMeta, which fakesink does not:
   // without it a V4L2 decoder whose planes are not laid out as GStreamer
-  // would copies every frame out of its dma-buf.
+  // would copies every frame out of its dma-buf.  Also gives the decoder its
+  // frames back when it asks.
   static GstPadProbeReturn OnFrameAllocation(GstPad* pad,
                                              GstPadProbeInfo* info,
                                              gpointer user_data);
 
+  // Lets go of the decoder's frames the dma-buf import holds.  The picture is
+  // a texture of its own and stays.  Streaming thread.
+  void ReleaseFrames();
+
   // Tells videoconvert the colors of frames whose caps do not, see
-  // dmabuf_import::FillColorimetry.  |user_data| is the filter that sets what
-  // it converts to.
+  // dmabuf_import::FillColorimetry, and sets what it converts to and, in GL,
+  // that videoscale leaves the size alone.
   static GstPadProbeReturn OnConvertCaps(GstPad* pad,
                                          GstPadProbeInfo* info,
                                          gpointer user_data);
 
-  // Lists the frame format first in the bin's answer to a caps query, so a
+  // Answers for videoconvert while frames go straight to the sink.  Otherwise
+  // lists the frame format first in the bin's answer to a caps query, so a
   // decoder that can produce it picks it over a format only v4l2convert takes.
   static GstPadProbeReturn OnSinkCapsQuery(GstPad* pad,
                                            GstPadProbeInfo* info,
