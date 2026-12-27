@@ -235,8 +235,8 @@ class Shader {
   GLuint backTextureId{};
   GLuint backFramebuffer{};
   GLuint program{};
-  // The video's size, and the size it is converted at: the same until
-  // resize_target().
+  // The size of the frames loaded, and the size they are converted at: the
+  // same until resize_source() or resize_target().
   GLsizei width{}, height{};
   GLsizei target_width{}, target_height{};
   bool double_buffer{};
@@ -382,25 +382,7 @@ class Shader {
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    // Allocate the plane textures once; each frame updates them in place.
-    // Re-specifying them per frame makes some drivers reallocate each time.
-    uv_width_ = (width + 1) / 2;
-    uv_height_ = (height + 1) / 2;
-    const GLint y_internal =
-        gles3_ ? static_cast<GLint>(gles3::kR8) : GL_LUMINANCE;
-    const GLenum y_format = gles3_ ? gles3::kRed : GL_LUMINANCE;
-    const GLint uv_internal =
-        gles3_ ? static_cast<GLint>(gles3::kRg8) : GL_LUMINANCE_ALPHA;
-    const GLenum uv_format = gles3_ ? gles3::kRg : GL_LUMINANCE_ALPHA;
-    glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
-    set_plane_sampling();
-    glTexImage2D(GL_TEXTURE_2D, 0, y_internal, width, height, 0, y_format,
-                 GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
-    set_plane_sampling();
-    glTexImage2D(GL_TEXTURE_2D, 0, uv_internal, uv_width_, uv_height_, 0,
-                 uv_format, GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    allocate_planes();
 
     if (use_pbo_) {
       // Double-buffered PBOs for asynchronous upload (ping-pong).
@@ -462,6 +444,16 @@ class Shader {
     glBindFramebuffer(gles3::kReadFramebuffer, 0);
     glBindFramebuffer(gles3::kDrawFramebuffer, 0);
     glFlush();
+  }
+
+  // The frames to load are |w| x |h| from now on.  The target keeps its size.
+  void resize_source(const GLsizei w, const GLsizei h) {
+    if (w == width && h == height) {
+      return;
+    }
+    width = w;
+    height = h;
+    allocate_planes();
   }
 
   // Converts at |w| x |h| from the next draw on, into a new texture.  Returns
@@ -907,6 +899,29 @@ class Shader {
         GL_TEXTURE_2D, 0, 0, 0, uv_width_, uv_height_, GL_LUMINANCE_ALPHA,
         GL_UNSIGNED_BYTE,
         packed_rows(uv_buf, uv_s, uv_width_ * 2, uv_height_, repack_uv_));
+  }
+
+  // The plane textures, once for a frame size; each frame updates them in
+  // place.  Re-specifying them per frame makes some drivers reallocate each
+  // time.
+  void allocate_planes() {
+    uv_width_ = (width + 1) / 2;
+    uv_height_ = (height + 1) / 2;
+    const GLint y_internal =
+        gles3_ ? static_cast<GLint>(gles3::kR8) : GL_LUMINANCE;
+    const GLenum y_format = gles3_ ? gles3::kRed : GL_LUMINANCE;
+    const GLint uv_internal =
+        gles3_ ? static_cast<GLint>(gles3::kRg8) : GL_LUMINANCE_ALPHA;
+    const GLenum uv_format = gles3_ ? gles3::kRg : GL_LUMINANCE_ALPHA;
+    glBindTexture(GL_TEXTURE_2D, innerTexture[0]);
+    set_plane_sampling();
+    glTexImage2D(GL_TEXTURE_2D, 0, y_internal, width, height, 0, y_format,
+                 GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, innerTexture[1]);
+    set_plane_sampling();
+    glTexImage2D(GL_TEXTURE_2D, 0, uv_internal, uv_width_, uv_height_, 0,
+                 uv_format, GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
   }
 
   static void set_plane_sampling() {

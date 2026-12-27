@@ -48,7 +48,8 @@ The plugin follows the shell's backend; there is nothing to configure.
 
 * EGL backends (wayland-egl, drm-kms-egl, headless-egl): each frame is
   converted from NV12 to RGBA by a GL shader into a GL texture.  Works with
-  any Flutter engine.
+  any Flutter engine.  A stream may change size, as adaptive streaming does:
+  the GPU scales its frames to the size it began with.
 * Vulkan backends (wayland-vulkan, drm-kms-vulkan): a compute shader converts
   each NV12, column NV12 or I420 frame into a VkImage on the shell's device, handed to the
   engine as a `kFlutterDesktopGpuSurfaceTypeVkImage` texture.
