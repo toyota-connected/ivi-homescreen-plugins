@@ -48,6 +48,12 @@ TEST(ConvertBudget, KnowsTheMeasuredGpu) {
   EXPECT_EQ(ChooseConvertBudget("Broadcom", "V3D 7.1.7.0", nullptr).rate, 300u);
   // The Raspberry Pi 4's was not measured.
   EXPECT_EQ(ChooseConvertBudget("Broadcom", "V3D 4.2.14.0", nullptr).rate, 0u);
+  EXPECT_EQ(ChooseConvertBudget("Mesa", "Mali-G52 r1 (Panfrost)", nullptr).rate,
+            320u);
+  // Nor were other Malis, or this one with Arm's driver.
+  EXPECT_EQ(ChooseConvertBudget("Mesa", "Mali-G31 (Panfrost)", nullptr).rate,
+            0u);
+  EXPECT_EQ(ChooseConvertBudget("ARM", "Mali-G52", nullptr).rate, 0u);
   // Another Vivante GPU was not measured.
   EXPECT_EQ(
       ChooseConvertBudget("Vivante Corporation", "Vivante GC880", nullptr).rate,
@@ -91,6 +97,17 @@ TEST(ConvertBudget, OnARaspberryPi5) {
   EXPECT_EQ(size_of(6, k1080p), (FrameSize{1280, 720}));
   EXPECT_EQ(size_of(6, k720p), (FrameSize{1280, 720}));
   EXPECT_EQ(size_of(1, {{3840, 2160}, 30}), (FrameSize{2880, 1620}));
+}
+
+TEST(ConvertBudget, OnAnRk3566) {
+  const auto rk3566 =
+      ChooseConvertBudget("Mesa", "Mali-G52 r1 (Panfrost)", nullptr);
+  const auto size_of = [&](const size_t count, const PlayingVideo& video) {
+    return FitConvertSizes(std::vector(count, video), rk3566)[0];
+  };
+  EXPECT_EQ(size_of(4, k1080p), (FrameSize{1920, 1080}));
+  EXPECT_EQ(size_of(6, k1080p), (FrameSize{1440, 810}));
+  EXPECT_EQ(size_of(6, k720p), (FrameSize{1280, 720}));
 }
 
 TEST(ConvertBudget, OneLargerThanTheRestShrinksToTheirSize) {

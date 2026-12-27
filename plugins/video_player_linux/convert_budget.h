@@ -66,6 +66,12 @@ inline std::optional<uint32_t> ParseConvertRate(const std::string_view text) {
 //     311 (four 1080p):                        app 56 fps
 //     467 (six 1080p):                         app 42 fps
 //     One 4K video is 311 as well: app 35 fps, and 48 at 2880x1620.
+//   Mali-G52 r1 (RK3566, Radxa Zero 3), Mesa 25.0.7, from 45 seconds into a
+//   run, by when the board is hot, by load:
+//     259 (six 1080p at 1280x720):             app 59 fps, raster 4.9 ms
+//     303 (six 1080p at 1440x810):             app 59 fps, raster 5.2 ms
+//     311 (four 1080p):                        app 60 fps, raster 3.2 ms
+//     467 (six 1080p):                         app 57 fps, raster 12.6 ms
 // Unlisted GPUs have no limit.
 inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
                                          const std::string_view gl_renderer,
@@ -83,6 +89,7 @@ inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
   static constexpr Known kKnown[] = {
       {"Vivante", "Vivante GC7000UL", {220, "measured for GC7000UL"}},
       {"Broadcom", "V3D 7.1", {300, "measured for V3D 7.1"}},
+      {"Mesa", "Mali-G52 r1 (Panfrost)", {320, "measured for Mali-G52 r1"}},
   };
   for (const auto& known : kKnown) {
     if (gl_vendor.substr(0, known.vendor.size()) == known.vendor &&
