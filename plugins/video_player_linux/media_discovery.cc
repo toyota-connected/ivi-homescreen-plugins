@@ -163,7 +163,27 @@ struct ProbeState {
   MediaInfo* info{nullptr};
   bool done{false};
   bool found{false};
+  // The discoverer's pipeline, once it has made a source.  Owned.
+  GstElement* pipeline{nullptr};
 };
+
+// The discoverer does not hand out its pipeline; the source is inside it.
+void OnSource(GstDiscoverer* /* discoverer */,
+              GstElement* source,
+              gpointer user_data) {
+  auto* state = static_cast<ProbeState*>(user_data);
+  GstObject* top = GST_OBJECT(gst_object_ref(source));
+  while (GstObject* parent = gst_object_get_parent(top)) {
+    gst_object_unref(top);
+    top = parent;
+  }
+  gst_clear_object(&state->pipeline);
+  if (GST_IS_PIPELINE(top)) {
+    state->pipeline = GST_ELEMENT(top);
+  } else {
+    gst_object_unref(top);
+  }
+}
 
 void OnDiscovered(GstDiscoverer* /* discoverer */,
                   GstDiscovererInfo* disc_info,
@@ -303,6 +323,7 @@ DiscoveryWorker::Outcome DiscoveryWorker::Probe(const std::string& url,
   }
   ProbeState state{url.c_str(), &info};
   g_signal_connect(discoverer, "discovered", G_CALLBACK(OnDiscovered), &state);
+  g_signal_connect(discoverer, "source-setup", G_CALLBACK(OnSource), &state);
   gst_discoverer_start(discoverer);
   bool cancelled = false;
   if (gst_discoverer_discover_uri_async(discoverer, url.c_str())) {
@@ -314,8 +335,17 @@ DiscoveryWorker::Outcome DiscoveryWorker::Probe(const std::string& url,
   } else {
     ihs::log::error("[VideoPlayer] Discovery could not start for {}", url);
   }
+  // gst_discoverer_stop() stops the pipeline of a probe still in flight while
+  // it holds its lock, and the streams that go away with it take that lock
+  // again: once the media's streams were known, it hung for good.  Stopped here
+  // first, there are none left by then.  Seen with GStreamer 1.28.10:
+  // https://gitlab.freedesktop.org/gstreamer/gstreamer/-/work_items/5576
+  if (cancelled && state.pipeline != nullptr) {
+    gst_element_set_state(state.pipeline, GST_STATE_READY);
+  }
   // Ends a probe still in flight; nothing calls OnDiscovered after this.
   gst_discoverer_stop(discoverer);
+  gst_clear_object(&state.pipeline);
   g_object_unref(discoverer);
   if (cancelled) {
     return Outcome::kCancelled;
