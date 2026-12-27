@@ -41,6 +41,7 @@
 #include <gst/tag/tag.h>
 
 #include <backend/backend.h>
+#include <ihs/ihs.h>
 #include <plugins/common/common.h>
 #include <utility>
 
@@ -51,6 +52,39 @@ namespace video_player_linux {
 // Serialize access to the shared EGL texture context across all players.
 // EGL contexts can only be current on one thread at a time.
 static std::mutex g_texture_context_mutex;
+
+// The players that share this GPU's conversion budget, or null when it has
+// none.  Made by the first player with a GL context, which must be current.
+static ConvertGroup* GetConvertGroup() {
+  // Never deleted: a streaming thread may still draw while the process exits.
+  static ConvertGroup* const group = []() -> ConvertGroup* {
+    const auto text = [](const GLenum name) {
+      const auto* s = reinterpret_cast<const char*>(glGetString(name));
+      return std::string_view(s != nullptr ? s : "");
+    };
+    const ConvertBudget budget =
+        ChooseConvertBudget(text(GL_VENDOR), text(GL_RENDERER),
+                            std::getenv("VIDEO_PLAYER_CONVERT_RATE"));
+    if (budget.rate == 0) {
+      return nullptr;
+    }
+    ihs::log::info(
+        "[VideoPlayer] conversion budget: {} megapixels a second ({})",
+        budget.rate, budget.why);
+    return new ConvertGroup(budget);
+  }();
+  return group;
+}
+
+// Whether the shell takes a GL texture that changes size (ABI 1.27).
+static bool ShellTakesPerFrameGl() {
+  const IhsApi* api = ihs_get_api(IHS_SHARED_ABI_MAJOR << 16);
+  return api != nullptr && IHS_ABI_MINOR(api->abi_version) >= 27;
+}
+
+static int64_t NowMs() {
+  return g_get_monotonic_time() / 1000;
+}
 
 // Paces audio as a real sink would, or a clip would not play at its speed.
 static GstElement* MakeSilentSink() {
@@ -207,6 +241,16 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
         }
       }
       dmabuf_caps_ready_.store(true, std::memory_order_release);
+      if (ShellTakesPerFrameGl()) {
+        if (ConvertGroup* group = GetConvertGroup()) {
+          gl_lease_ = std::make_shared<GlFrameLease>();
+          gl_lease_->Publish(
+              gl_texture_name_,
+              {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)});
+          convert_id_ = group->Join(
+              {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)});
+        }
+      }
       m_registrar->texture_registrar()->TextureClearCurrent();
     }
 
@@ -228,11 +272,23 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
           return &m_descriptor;
         });
 
+    if (gl_lease_) {
+      // The registrar keeps a pointer into the variant and calls back for
+      // every frame, so it stays alive until unregistration completes.
+      gl_texture_ =
+          std::make_shared<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
+              kFlutterDesktopGpuSurfaceTypeGlTexture2DPerFrame,
+              [lease = gl_lease_.get()](size_t /* width */, size_t /* height */)
+                  -> const FlutterDesktopGpuSurfaceDescriptor* {
+                return lease->Acquire();
+              }));
+    }
     flutter::TextureVariant texture = *gpu_surface_texture_;
     // The id is the one the registrar returns, not the GL name: the driver
     // hands a name out again once its texture is deleted, and the Dart side
     // keeps state by id (#350).
-    m_texture_id = m_registrar->texture_registrar()->RegisterTexture(&texture);
+    m_texture_id = m_registrar->texture_registrar()->RegisterTexture(
+        gl_texture_ ? gl_texture_.get() : &texture);
     if (m_texture_id < 0) {
       ihs::log::error("[VideoPlayer] Texture registration failed");
       m_texture_id = 0;
@@ -581,12 +637,24 @@ void VideoPlayer::ReleaseOnPlatform() {
   if (has_video_) {
     // Ensure no in-flight handoff callback is using the shader
     std::lock_guard gst_lock(gst_mutex_);
+    if (convert_id_ != 0) {
+      GetConvertGroup()->Leave(convert_id_, NowMs());
+      convert_id_ = 0;
+    }
     if (shader_) {
       std::lock_guard ctx_lock(g_texture_context_mutex);
+      // Before any texture goes, so the engine is not given a deleted one.
+      const std::vector<uint32_t> published =
+          gl_lease_ ? gl_lease_->Stop() : std::vector<uint32_t>{};
       if (m_registrar->texture_registrar()->TextureMakeCurrent()) {
         if (dmabuf_import_) {
           dmabuf_import_->Clear();
           dmabuf_import_.reset();
+        }
+        for (const GLuint name : published) {
+          if (name != shader_->textureId) {  // the shader deletes that one
+            glDeleteTextures(1, &name);
+          }
         }
         shader_.reset();
         m_registrar->texture_registrar()->TextureClearCurrent();
@@ -628,7 +696,18 @@ void VideoPlayer::ReleaseOnPlatform() {
     m_texture_id = 0;
   } else if (has_video_ && m_texture_id != 0) {
     IHS_DEBUG("[VideoPlayer] Unregistering texture_id={}", m_texture_id);
-    m_registrar->texture_registrar()->UnregisterTexture(m_texture_id);
+    if (gl_texture_) {
+      // As for the Vulkan texture: the callback owns both until the engine
+      // has given back every frame.
+      m_registrar->texture_registrar()->UnregisterTexture(
+          m_texture_id, [lease = std::move(gl_lease_),
+                         texture = std::move(gl_texture_)]() mutable {
+            texture.reset();
+            lease.reset();
+          });
+    } else {
+      m_registrar->texture_registrar()->UnregisterTexture(m_texture_id);
+    }
     m_texture_id = 0;
   }
 }
@@ -1828,6 +1907,10 @@ GstPadProbeReturn VideoPlayer::OnFrameCaps(GstPad* /* pad */,
     auto* obj = static_cast<VideoPlayer*>(user_data);
     std::lock_guard lock(obj->gst_mutex_);
     obj->frame_color_ = GST_VIDEO_INFO_COLORIMETRY(&video);
+    obj->stream_fps_ = GST_VIDEO_INFO_FPS_D(&video) > 0
+                           ? static_cast<double>(GST_VIDEO_INFO_FPS_N(&video)) /
+                                 GST_VIDEO_INFO_FPS_D(&video)
+                           : 0;
   }
   return GST_PAD_PROBE_OK;
 }
@@ -1946,6 +2029,54 @@ void VideoPlayer::handoff_handler(GstElement* /* fakesink */,
   DrawFrame(obj, buffer);
 }
 
+void VideoPlayer::FitTarget() {
+  if (convert_id_ == 0) {
+    return;
+  }
+  for (const GLuint name : gl_lease_->TakeUnused()) {
+    glDeleteTextures(1, &name);
+  }
+  // A paused video draws only when it is told to; it keeps its size and does
+  // not count.
+  if (resize_failed_ || target_state_ != GST_STATE_PLAYING) {
+    return;
+  }
+  // Played faster, more frames a second are drawn.
+  const double rate = rate_;
+  ConvertGroup* const group = GetConvertGroup();
+  const FrameSize size = group->OnFrame(
+      convert_id_, rate > 0 ? stream_fps_ * rate : stream_fps_, NowMs());
+  const auto w = static_cast<GLsizei>(size.width);
+  const auto h = static_cast<GLsizei>(size.height);
+  if (w == shader_->target_width && h == shader_->target_height) {
+    return;
+  }
+  const GLuint replaced = shader_->resize_target(w, h);
+  if (replaced == 0) {
+    resize_failed_ = true;
+    ihs::log::warn("[VideoPlayer] cannot convert at {}x{}; staying at {}x{}", w,
+                   h, shader_->target_width, shader_->target_height);
+    return;
+  }
+  // Never drawn, so the engine never had it: a size that changed again before
+  // the first frame at it was done.
+  if (replaced != gl_texture_name_) {
+    glDeleteTextures(1, &replaced);
+  }
+  ihs::log::info("[VideoPlayer] converting {}x{} at {}x{}", width_, height_, w,
+                 h);
+}
+
+void VideoPlayer::PublishTarget() {
+  if (convert_id_ == 0) {
+    return;
+  }
+  gl_texture_name_ = shader_->textureId;
+  gl_lease_->Publish(gl_texture_name_,
+                     {static_cast<uint32_t>(shader_->target_width),
+                      static_cast<uint32_t>(shader_->target_height)});
+}
+
 void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
   std::lock_guard lock(obj->gst_mutex_);
   // Checked again under the lock Dispose releases the shader and the ring
@@ -2003,6 +2134,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
       if (!obj->m_registrar->texture_registrar()->TextureMakeCurrent()) {
         return;  // no context (the shell is shutting down): drop the frame
       }
+      obj->FitTarget();
       obj->shader_->bind_vertex_array();
       const dmabuf_import::Frame frame =
           obj->dmabuf_import_->Import(buffer, info);
@@ -2034,6 +2166,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
         }
         // Holds the buffer until the GPU is done reading it.
         obj->dmabuf_import_->Submitted(buffer);
+        obj->PublishTarget();
         drawn = true;
       }
       obj->dmabuf_import_->Count(drawn);
@@ -2098,6 +2231,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
         gst_video_frame_unmap(&frame);
         return;
       }
+      obj->FitTarget();
       obj->shader_->bind_vertex_array();
 
       if (i420) {
@@ -2132,6 +2266,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
       if (obj->shader_->double_buffer) {
         obj->shader_->blit_to_front();
       }
+      obj->PublishTarget();
 
       obj->m_registrar->texture_registrar()->TextureClearCurrent();
     }

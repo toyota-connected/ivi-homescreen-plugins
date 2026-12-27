@@ -31,8 +31,10 @@
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/plugin_registrar_homescreen.h>
 
+#include "convert_group.h"
 #include "dmabuf_import.h"
 #include "dmabuf_probe.h"
+#include "gl_frame_lease.h"
 #include "media_discovery.h"
 #include "nv12.h"
 
@@ -159,6 +161,19 @@ class VideoPlayer {
   uint32_t gl_texture_name_{};
   std::atomic<bool> m_valid = true;
   std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture_;
+  // Set when this GPU has a conversion budget and the shell takes a texture
+  // that changes size: the GL frames then go to the engine through the lease,
+  // which gl_texture_ asks for each one.  Shared, as vk_texture_ is.
+  std::shared_ptr<GlFrameLease> gl_lease_;
+  std::shared_ptr<flutter::TextureVariant> gl_texture_;
+  int convert_id_{0};          // in the process's ConvertGroup
+  bool resize_failed_{false};  // under gst_mutex_
+  double stream_fps_{0};       // from the caps; under gst_mutex_
+  // Before a frame is drawn, with the texture context current: takes on the
+  // size it is to be converted at, and deletes textures no longer in use.
+  void FitTarget();
+  // After it, likewise: the engine may show it.
+  void PublishTarget();
   // Vulkan backends: frames go to the engine as VkImage textures.  Shared
   // so the unregistration callback can own them until the engine is done.
   std::shared_ptr<VkFrameRing> vk_ring_;

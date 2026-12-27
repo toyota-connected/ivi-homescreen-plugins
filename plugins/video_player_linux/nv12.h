@@ -235,13 +235,19 @@ class Shader {
   GLuint backTextureId{};
   GLuint backFramebuffer{};
   GLuint program{};
+  // The video's size, and the size it is converted at: the same until
+  // resize_target().
   GLsizei width{}, height{};
+  GLsizei target_width{}, target_height{};
   bool double_buffer{};
 
   /// Must be called with the texture context current.  Check valid()
   /// afterwards: false when no shader program could be built.
   Shader(GLsizei _width, GLsizei _height, bool _double_buffer = false)
-      : width(_width), height(_height) {
+      : width(_width),
+        height(_height),
+        target_width(_width),
+        target_height(_height) {
     // The GLES 3 path when the context and its entry points allow it; the
     // GLES 2 path otherwise, or when VIDEO_PLAYER_FORCE_GLES2 is set (to test
     // that path on a GLES 3 GPU).
@@ -451,11 +457,39 @@ class Shader {
     // double_buffer is only ever true on the GLES 3 path.
     glBindFramebuffer(gles3::kReadFramebuffer, backFramebuffer);
     glBindFramebuffer(gles3::kDrawFramebuffer, framebuffer);
-    gl3_.blit_framebuffer(0, 0, width, height, 0, 0, width, height,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl3_.blit_framebuffer(0, 0, target_width, target_height, 0, 0, target_width,
+                          target_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(gles3::kReadFramebuffer, 0);
     glBindFramebuffer(gles3::kDrawFramebuffer, 0);
     glFlush();
+  }
+
+  // Converts at |w| x |h| from the next draw on, into a new texture.  Returns
+  // the one drawn into until now, for the caller to delete once the engine is
+  // done with it, or 0 when the GPU refuses the new one and nothing changed.
+  GLuint resize_target(const GLsizei w, const GLsizei h) {
+    const GLuint front = make_target(framebuffer, textureId, w, h);
+    if (front == 0) {
+      return 0;
+    }
+    if (double_buffer) {
+      const GLuint back = make_target(backFramebuffer, backTextureId, w, h);
+      if (back == 0) {
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, textureId, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteTextures(1, &front);
+        return 0;
+      }
+      glDeleteTextures(1, &backTextureId);
+      backTextureId = back;
+    }
+    const GLuint replaced = textureId;
+    textureId = front;
+    target_width = w;
+    target_height = h;
+    return replaced;
   }
 
   /// @brief Return the framebuffer to render into — back when double-buffered,
@@ -574,7 +608,7 @@ class Shader {
   // and texcoord from slot 1.
   void draw_with(GLuint prog) const {
     IHS_TRACE("[VideoPlayer] draw_core");
-    glViewport(0, 0, width, height);
+    glViewport(0, 0, target_width, target_height);
     // No clear: the quad covers the target with opaque pixels, and the
     // engine may sample this texture from its own context mid-draw (a
     // single-buffered target); a clear would show it a transparent frame.
@@ -728,6 +762,36 @@ class Shader {
   }
 
  private:
+  // A |w| x |h| texture attached to |fbo| in place of |current|, or 0 with
+  // |current| still attached.  Its content is undefined until it is drawn.
+  static GLuint make_target(const GLuint fbo,
+                            const GLuint current,
+                            const GLsizei w,
+                            const GLsizei h) {
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           texture, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                             GL_TEXTURE_2D, current, 0);
+      glDeleteTextures(1, &texture);
+      texture = 0;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return texture;
+  }
+
   // VIDEO_PLAYER_UPLOAD=pbo or direct overrides.  Otherwise PBOs, except on
   // Vivante: its driver serves a PBO upload far slower than a direct one (17
   // against 60 fps for 720p on an i.MX 8M Plus).
