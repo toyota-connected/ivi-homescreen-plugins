@@ -58,12 +58,17 @@ class pipewire_graph {
   pw_thread_loop* threadLoop() const { return pw_thread_loop_; }
   pw_core* core() const { return pw_core_; }
 
-  // Initialize and start object discovery
+  // Initialize and start object discovery.  False without a PipeWire server;
+  // calling it again tries again.
   bool initialize();
+  // Waits until what the server had at initialize() is known.  That takes
+  // milliseconds; a server that does not answer is given up on.
+  bool waitForFirstList();
   void shutdown();
 
   // Query methods - optimized for fast access
-  const std::vector<NodeInfo>& getCameraNodes() const;
+  // A copy: PipeWire's thread changes the list.
+  std::vector<NodeInfo> getCameraNodes() const;
   const std::vector<NodeInfo>& getAudioNodes() const;
   const std::vector<NodeInfo>& getAllNodes() const;
 
@@ -86,6 +91,7 @@ class pipewire_graph {
                         const struct spa_dict* props);
 
   static void on_global_remove(void* data, uint32_t id);
+  static void on_core_done(void* data, uint32_t id, int seq);
   // Object-specific handlers
   void handleNodeInfo(uint32_t id, uint32_t version, const spa_dict* props);
   void handlePortInfo(uint32_t id, uint32_t version, const spa_dict* props);
@@ -105,6 +111,12 @@ class pipewire_graph {
   // Registry listener
   spa_hook registry_listener_{};
   static const pw_registry_events registry_events_;
+
+  static constexpr int64_t kFirstListTimeoutNs = SPA_NSEC_PER_SEC;
+  // Under the thread loop's lock.
+  spa_hook core_listener_{};
+  int first_list_seq_ = 0;
+  bool first_list_done_ = false;
 
   // Optimized storage - separate containers for fast filtered access
   mutable std::mutex data_mutex_;
