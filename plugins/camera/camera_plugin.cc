@@ -50,6 +50,12 @@ static std::shared_ptr<CameraContext> FindCamera(const int32_t camera_id) {
   return g_cameras[static_cast<size_t>(camera_id) - 1];
 }
 
+// Says so rather than let an app take it that a file was saved.
+static FlutterError RecordingNotImplemented() {
+  return FlutterError("not_implemented",
+                      "Recording a video is not implemented.");
+}
+
 // static
 void CameraPlugin::RegisterWithRegistrar(flutter::PluginRegistrar* registrar) {
   auto plugin =
@@ -239,117 +245,34 @@ void CameraPlugin::initialize(
 }
 
 void CameraPlugin::takePicture(
-    const flutter::EncodableMap& args,
+    const flutter::EncodableMap& /* args */,
     const std::function<void(ErrorOr<std::string> reply)> result) {
-  // method arguments
-  int32_t cameraId = 0;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    }
-  }
-
-  result(ErrorOr(CameraContext::takePicture()));
+  result(ErrorOr<std::string>(
+      FlutterError("not_implemented", "Taking a picture is not implemented.")));
 }
 
 void CameraPlugin::startVideoRecording(
-    const flutter::EncodableMap& args,
+    const flutter::EncodableMap& /* args */,
     const std::function<void(std::optional<FlutterError> reply)> result) {
-  Encodable::PrintFlutterEncodableMap("startVideoRecording", args);
-  // method arguments
-  int32_t cameraId = 0;
-  bool enableStream{};
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    } else if (key == "enableStream" && std::holds_alternative<bool>(snd)) {
-      enableStream = std::get<bool>(snd);
-    }
-  }
-
-  const auto camera = FindCamera(cameraId);
-  if (!camera) {
-    result(FlutterError("camera_not_found", "No camera for this camera id."));
-    return;
-  }
-  camera->startVideoRecording(enableStream);
-
-  result(std::nullopt);
+  result(RecordingNotImplemented());
 }
 
 void CameraPlugin::pauseVideoRecording(
-    const flutter::EncodableMap& args,
+    const flutter::EncodableMap& /* args */,
     const std::function<void(std::optional<FlutterError> reply)> result) {
-  Encodable::PrintFlutterEncodableMap("pauseVideoRecording", args);
-  // method arguments
-  int32_t cameraId = 0;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    }
-  }
-
-  const auto camera = FindCamera(cameraId);
-  if (!camera) {
-    result(FlutterError("camera_not_found", "No camera for this camera id."));
-    return;
-  }
-  camera->pauseVideoRecording();
-
-  result(std::nullopt);
+  result(RecordingNotImplemented());
 }
 
 void CameraPlugin::resumeVideoRecording(
-    const flutter::EncodableMap& args,
+    const flutter::EncodableMap& /* args */,
     const std::function<void(std::optional<FlutterError> reply)> result) {
-  Encodable::PrintFlutterEncodableMap("resumeVideoRecording", args);
-  // method arguments
-  int32_t cameraId = 0;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    }
-  }
-
-  const auto camera = FindCamera(cameraId);
-  if (!camera) {
-    result(FlutterError("camera_not_found", "No camera for this camera id."));
-    return;
-  }
-  camera->resumeVideoRecording();
-
-  result(std::nullopt);
+  result(RecordingNotImplemented());
 }
 
 void CameraPlugin::stopVideoRecording(
-    const flutter::EncodableMap& args,
+    const flutter::EncodableMap& /* args */,
     const std::function<void(ErrorOr<std::string> reply)> result) {
-  Encodable::PrintFlutterEncodableMap("stopVideoRecording", args);
-  // method arguments
-  int32_t cameraId = 0;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    }
-  }
-
-  const auto camera = FindCamera(cameraId);
-  if (!camera) {
-    result(ErrorOr<std::string>(
-        FlutterError("camera_not_found", "No camera for this camera id.")));
-    return;
-  }
-  result(ErrorOr(camera->stopVideoRecording()));
+  result(ErrorOr<std::string>(RecordingNotImplemented()));
 }
 
 void CameraPlugin::pausePreview(

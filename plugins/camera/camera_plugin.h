@@ -131,9 +131,6 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   static std::string get_camera_lens_facing(
       const std::shared_ptr<libcamera::Camera>& camera);
 
-  static std::optional<std::string> GetFilePathForPicture();
-  static std::optional<std::string> GetFilePathForVideo();
-
   std::string RegisterEventChannel(
       const std::string& prefix,
       const std::string& uid,

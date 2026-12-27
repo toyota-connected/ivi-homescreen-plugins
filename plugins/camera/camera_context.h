@@ -55,17 +55,6 @@ class CameraContext : public flutter::Plugin {
 
   CAM_STATE_T getCameraState() { return mCameraState; }
 
-  static std::optional<std::string> GetFilePathForPicture();
-
-  static std::optional<std::string> GetFilePathForVideo();
-
-  static std::string takePicture();
-
-  static void startVideoRecording(bool enableStream);
-  static void pauseVideoRecording();
-  static void resumeVideoRecording();
-  static std::string stopVideoRecording();
-
  private:
   flutter::TextureRegistrar* texture_registrar_{};
   std::unique_ptr<flutter::MethodChannel<>> camera_channel_;

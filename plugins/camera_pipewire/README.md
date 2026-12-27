@@ -14,8 +14,8 @@ libcamera instead; build one of the two.
 - Saves a picture from the preview as a JPEG file in the user's pictures
   directory.
 
-Recording a video is not implemented.  `startVideoRecording` does nothing, and
-`stopVideoRecording` never returns.
+Recording a video is not implemented.  `startVideoRecording` and
+`stopVideoRecording` fail with the error `not_implemented`.
 
 ## Build
 

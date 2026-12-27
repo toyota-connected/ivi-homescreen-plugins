@@ -30,12 +30,7 @@
 
 #include <plugins/common/common.h>
 
-#include "glib/user_files.h"
-
 namespace camera_plugin {
-
-static constexpr char kPictureCaptureExtension[] = "jpeg";
-static constexpr char kVideoCaptureExtension[] = "mp4";
 
 using namespace plugin_common;
 
@@ -224,50 +219,6 @@ std::string CameraContext::Initialize(
   mPreview.is_initialized = true;
 
   return channel_name;
-}
-
-// These name the file a capture would go to.  This plugin does not write
-// captures yet, so nothing is created here.
-std::optional<std::string> CameraContext::GetFilePathForPicture() {
-  auto path = plugin_common_glib::UserDirectory(G_USER_DIRECTORY_PICTURES);
-  path /= "PhotoCapture_" + TimeTools::GetCurrentTimeString() + "." +
-          kPictureCaptureExtension;
-  return path;
-}
-
-std::optional<std::string> CameraContext::GetFilePathForVideo() {
-  auto path = plugin_common_glib::UserDirectory(G_USER_DIRECTORY_VIDEOS);
-  path /= "VideoCapture_" + TimeTools::GetCurrentTimeString() + "." +
-          kVideoCaptureExtension;
-  return path;
-}
-
-std::string CameraContext::takePicture() {
-  if (auto filename = GetFilePathForPicture(); filename.has_value()) {
-    return filename.value();
-  }
-  return {};
-}
-
-void CameraContext::startVideoRecording(bool /* enableStream */) {
-  IHS_DEBUG("[camera_plugin] startVideoRecording");
-}
-
-void CameraContext::pauseVideoRecording() {
-  IHS_DEBUG("[camera_plugin] pauseVideoRecording");
-}
-
-void CameraContext::resumeVideoRecording() {
-  IHS_DEBUG("[camera_plugin] resumeVideoRecording");
-}
-
-std::string CameraContext::stopVideoRecording() {
-  if (auto filename = GetFilePathForVideo(); filename.has_value()) {
-    IHS_DEBUG("[camera_plugin] stopVideoRecording: [{}]", filename.value());
-    return filename.value();
-  }
-  IHS_DEBUG("[camera_plugin] stopVideoRecording: []");
-  return {};
 }
 
 }  // namespace camera_plugin

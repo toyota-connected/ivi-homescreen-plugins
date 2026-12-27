@@ -129,15 +129,16 @@ bool pipewire_graph::initialize() {
         if (!pw_core_) {
           ihs::log::error(
               "[CameraManager] could not connect to PipeWire core.");
+        } else {
+          pw_registry_ = pw_core_get_registry(pw_core_, PW_VERSION_REGISTRY, 0);
+          static pw_registry_events registry_events = {
+              .version = PW_VERSION_REGISTRY_EVENTS,
+              .global = on_global,
+              .global_remove = on_global_remove,
+          };
+          pw_registry_add_listener(pw_registry_, &registry_listener_,
+                                   &registry_events, this);
         }
-        pw_registry_ = pw_core_get_registry(pw_core_, PW_VERSION_REGISTRY, 0);
-        static pw_registry_events registry_events = {
-            .version = PW_VERSION_REGISTRY_EVENTS,
-            .global = on_global,
-            .global_remove = on_global_remove,
-        };
-        pw_registry_add_listener(pw_registry_, &registry_listener_,
-                                 &registry_events, this);
       }
     }
   }
@@ -145,8 +146,12 @@ bool pipewire_graph::initialize() {
 
   // Check we have context & core
   if (!pw_context_ || !pw_core_) {
-    // Something failed
+    // Something failed, such as no PipeWire server running.
     pw_thread_loop_stop(pw_thread_loop_);
+    if (pw_context_) {
+      pw_context_destroy(pw_context_);
+      pw_context_ = nullptr;
+    }
     pw_thread_loop_destroy(pw_thread_loop_);
     pw_thread_loop_ = nullptr;
     pw_deinit();

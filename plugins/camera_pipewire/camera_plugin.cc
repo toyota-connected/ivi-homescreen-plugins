@@ -64,6 +64,12 @@ using namespace plugin_common;
 
 namespace camera_plugin {
 
+// Says so rather than let an app wait, or take it that a video was saved.
+static FlutterError RecordingNotImplemented() {
+  return FlutterError("not_implemented",
+                      "Recording a video is not implemented.");
+}
+
 void CameraPlugin::RegisterWithRegistrar(
     flutter::PluginRegistrarDesktop* registrar) {
   auto plugin =
@@ -288,12 +294,14 @@ void CameraPlugin::TakePicture(
 void CameraPlugin::StartVideoRecording(
     const int64_t /*camera_id*/,
     const std::function<void(std::optional<FlutterError> reply)> result) {
-  result({});
+  result(RecordingNotImplemented());
 }
 
 void CameraPlugin::StopVideoRecording(
     const int64_t /*camera_id*/,
-    const std::function<void(ErrorOr<std::string> reply)> /*result*/) {}
+    const std::function<void(ErrorOr<std::string> reply)> result) {
+  result(ErrorOr<std::string>(RecordingNotImplemented()));
+}
 
 void CameraPlugin::PausePreview(
     const int64_t texture_id,
