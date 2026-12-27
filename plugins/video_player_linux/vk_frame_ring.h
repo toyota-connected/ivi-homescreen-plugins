@@ -58,7 +58,8 @@ class VkFrameRing {
   VkFrameRing(const VkFrameRing&) = delete;
   VkFrameRing& operator=(const VkFrameRing&) = delete;
 
-  // Streaming thread.  Converts |buffer|, an NV12 or I420 frame as |info|
+  // Streaming thread.  Converts |buffer|, an NV12, I420 or column NV12 (see
+  // dmabuf_import::IsColumnNv12) frame as |info|
   // describes it (the colors too), into a free image and waits for the GPU,
   // so the image is complete when the caller marks the frame available.
   // False when every image is still held by the engine (the frame is dropped)
@@ -89,6 +90,7 @@ class VkFrameRing {
     VkBuffer staging{VK_NULL_HANDLE};
     VkDeviceMemory staging_memory{VK_NULL_HANDLE};
     uint8_t* mapped{nullptr};
+    VkDeviceSize staging_size{0};
     VkDescriptorSet set{VK_NULL_HANDLE};
     VkCommandBuffer cmd{VK_NULL_HANDLE};
     VkFence fence{VK_NULL_HANDLE};
@@ -106,13 +108,23 @@ class VkFrameRing {
   // and its GPU work retires, and the contract asks for at least two.
   static constexpr size_t kSlots = 3;
 
+  // What the shader is built for.
+  enum class Kind : uint8_t { kI420, kNv12, kColumn };
+
   // Where the planes of a frame are in a buffer, in bytes.
   struct Layout {
+    Kind kind{Kind::kNv12};
     std::array<uint32_t, 3> start{};  // Y, U and V (as U when interleaved)
     uint32_t y_stride{0};
     uint32_t uv_stride{0};
     uint32_t uv_step{0};  // from one U to the next: 2 when interleaved
-    uint64_t end{0};      // one past the last byte read
+    // Column NV12: the strides are from one column to the next.
+  };
+  // The buffers the planes are in: the same one twice unless column NV12 came
+  // with a buffer a plane.
+  struct Source {
+    VkBuffer luma{VK_NULL_HANDLE};
+    VkBuffer chroma{VK_NULL_HANDLE};
   };
   // A dma-buf of the decoder's as a buffer on the device.
   struct Import {
@@ -132,22 +144,35 @@ class VkFrameRing {
   bool InitPipeline();
   // Compiles one conversion; null when it could not be created.  Uses only
   // what Init set up, so it may run beside the streaming thread.
-  VkPipeline BuildPipeline(bool nv12, bool hue) const;
+  VkPipeline BuildPipeline(Kind kind, bool hue) const;
   // The pipeline to convert with, or null when it could not be created.  The
   // one without a hue is compiled here, on the first frame.  The one with a
   // hue is compiled on a thread of its own when a hue is first set, and until
   // it is ready the frames get the pipeline without: |with_hue| says which
   // was returned, since the two take different constants.
-  VkPipeline PipelineFor(bool nv12, bool hue, bool* with_hue);
+  VkPipeline PipelineFor(Kind kind, bool hue, bool* with_hue);
   bool InitSlot(Slot& slot);
-  bool InitStaging(Slot& slot);
+  bool InitStaging(Slot& slot, Kind kind, VkDeviceSize size);
   // A slot neither the engine nor the GPU uses, or -1.
   int FreeSlot();
-  // The frame's dma-buf as a buffer, or null when it has to be copied.
-  const Import* ImportFrame(GstBuffer* buffer,
-                            const GstVideoInfo& info,
-                            Layout& layout);
-  bool CreateImport(int fd, VkDeviceSize size, Import& import);
+  // The frame's dma-bufs as buffers, or false when it has to be copied.
+  bool ImportFrame(GstBuffer* buffer,
+                   const GstVideoInfo& info,
+                   Layout& layout,
+                   Source& source);
+  bool ImportColumns(GstBuffer* buffer,
+                     const GstVideoInfo& info,
+                     Layout& layout,
+                     Source& source);
+  // A dma-buf as a buffer, of which the first |end| bytes are read; null when
+  // it is too small or the device refuses it.
+  VkBuffer ImportMemory(GstMemory* memory, uint64_t end);
+  void LogImport(const GstVideoInfo& info);
+  // |size| is the whole dma-buf, of which the first |end| bytes are read.
+  bool CreateImport(int fd,
+                    VkDeviceSize size,
+                    VkDeviceSize end,
+                    Import& import);
   void DestroyImport(const Import& import);
   bool CopyFrame(GstBuffer* buffer,
                  const GstVideoInfo& info,
@@ -155,7 +180,7 @@ class VkFrameRing {
                  Layout& layout);
   // |held| is the frame when |source| is its own memory, else null.
   bool Convert(Slot& slot,
-               VkBuffer source,
+               const Source& source,
                const Layout& layout,
                const GstVideoColorimetry& color,
                const dmabuf_import::Balance& balance,
@@ -181,8 +206,9 @@ class VkFrameRing {
     // Compiles a hue pipeline.  Joined before the ring's Vulkan objects go.
     std::thread builder;
   };
-  // For I420 and NV12, then the same two with a hue setting.
-  std::array<Pipeline, 4> pipelines_{};
+  static constexpr size_t kKinds = 3;
+  // One for each Kind, then the same with a hue setting.
+  std::array<Pipeline, 2 * kKinds> pipelines_{};
   GroupSize group_{};
 
   // Streaming thread only.

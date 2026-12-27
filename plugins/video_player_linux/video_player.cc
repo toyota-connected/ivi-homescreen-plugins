@@ -2000,28 +2000,30 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
   const bool i420 =
       format != nullptr && (std::string_view(format) == "I420" ||
                             std::string_view(format).substr(0, 4) == "YU12");
-  // Column NV12, a Pi's HEVC decoder's, goes straight to the sink too when the
-  // GL setup can import it: the ISP does not take it, and videoconvert turns
-  // 1080p into NV12 at about half speed on a Pi 4.  Otherwise it is left to
-  // videoconvert below.
+  // Column NV12, a Pi's HEVC decoder's, goes straight to the sink too: the
+  // Vulkan shader takes it, and so does the GL setup when it can import it.
+  // The ISP does not take it, and videoconvert turns 1080p into NV12 at about
+  // half speed on a Pi 4.  Otherwise it is left to videoconvert below.
+  const bool gl_column =
+      obj->dmabuf_caps_ready_.load(std::memory_order_acquire) &&
+      obj->dmabuf_import_ != nullptr &&
+      dmabuf_import::Importer::ColumnUsable(obj->dmabuf_caps_);
   const bool column = format != nullptr &&
                       std::string_view(format) == "NV12_128C8" &&
-                      !obj->vk_ring_ &&
-                      obj->dmabuf_caps_ready_.load(std::memory_order_acquire) &&
-                      obj->dmabuf_import_ != nullptr &&
-                      dmabuf_import::Importer::ColumnUsable(obj->dmabuf_caps_);
+                      (obj->vk_ring_ || gl_column);
 
   // Later caps, with frames going straight to the sink.  Column frames may
-  // change size, which drawing them takes care of.  Anything else new goes
-  // through videoconvert and videoscale from here on.
+  // change size in GL, where drawing them takes care of it.  Anything else new
+  // goes through videoconvert and videoscale from here on.
   if (obj->scale_src_ != nullptr) {
     int width = 0;
     int height = 0;
     gst_structure_get_int(st, "width", &width);
     gst_structure_get_int(st, "height", &height);
-    if (obj->sink_column_ ? column
-                          : i420 && width == obj->direct_width_ &&
-                                height == obj->direct_height_) {
+    const bool same_size =
+        width == obj->direct_width_ && height == obj->direct_height_;
+    if (obj->sink_column_ ? column && (same_size || !obj->vk_ring_)
+                          : i420 && same_size) {
       return GST_PAD_PROBE_OK;
     }
     obj->ConvertAgain(GST_GHOST_PAD(pad));

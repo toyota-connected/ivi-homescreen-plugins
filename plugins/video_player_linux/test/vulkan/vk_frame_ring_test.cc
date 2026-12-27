@@ -585,6 +585,123 @@ TEST_F(VkFrameRingTest, LeavesOutAFramesPadding) {
   }
 }
 
+// Column NV12, as a Raspberry Pi's HEVC decoder writes it: the picture is the
+// one the same samples give as plain NV12, which ConvertsLikeTheFormula covers.
+TEST_F(VkFrameRingTest, ColumnsComeOutAsPlainNv12) {
+  const GstVideoFormat column = gst_video_format_from_string("NV12_128C8");
+  if (column == GST_VIDEO_FORMAT_UNKNOWN) {
+    GTEST_SKIP() << "GStreamer has no column NV12";
+  }
+  struct Size {
+    int width;
+    int height;
+    int rows;  // luma rows a column, a multiple of 8
+  };
+  video_player_linux::dmabuf_import::Balance hue;
+  hue.hue = 0.3f;
+  for (const Size s : {Size{128, 32, 32}, Size{384, 64, 64}, Size{400, 48, 48},
+                       Size{270, 50, 56}, Size{131, 35, 48}, Size{16, 2, 8}}) {
+    const int across = (s.width + 127) / 128;
+    const auto columns = static_cast<size_t>(across * 128);
+    const auto rows = static_cast<size_t>(s.rows);
+    std::vector<uint8_t> plain(columns * rows * 3 / 2);
+    uint32_t seed = 11;
+    for (auto& b : plain) {
+      seed = seed * 1103515245U + 12345U;
+      b = static_cast<uint8_t>(seed >> 16);
+    }
+    std::vector<uint8_t> tiled(plain.size());
+    const size_t luma = columns * rows;
+    for (size_t y = 0; y < rows * 3 / 2; ++y) {
+      const bool uv = y >= rows;
+      const size_t row = uv ? y - rows : y;
+      const size_t high = uv ? rows / 2 : rows;
+      for (size_t x = 0; x < columns; ++x) {
+        tiled[(uv ? luma : 0) + x / 128 * 128 * high + row * 128 + x % 128] =
+            plain[y * columns + x];
+      }
+    }
+    GstVideoInfo info;
+    gst_video_info_set_format(&info, GST_VIDEO_FORMAT_NV12,
+                              static_cast<guint>(s.width),
+                              static_cast<guint>(s.height));
+    GstVideoInfo column_info;
+    gst_video_info_set_format(&column_info, column, static_cast<guint>(s.width),
+                              static_cast<guint>(s.height));
+    gsize offset[GST_VIDEO_MAX_PLANES] = {0, luma, 0, 0};
+    gint stride[GST_VIDEO_MAX_PLANES] = {static_cast<gint>(columns),
+                                         static_cast<gint>(columns), 0, 0};
+    GstBuffer* want_buffer = gst_buffer_new_memdup(plain.data(), plain.size());
+    gst_buffer_add_video_meta_full(
+        want_buffer, GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_FORMAT_NV12,
+        static_cast<guint>(s.width), static_cast<guint>(s.height), 2, offset,
+        stride);
+    stride[0] = stride[1] =
+        static_cast<gint>(GST_VIDEO_TILE_MAKE_STRIDE(across, s.rows / 8));
+    for (const bool dmabuf : {false, true}) {
+      GstBuffer* buffer = gst_buffer_new();
+      if (dmabuf) {
+        // A buffer a plane, with the last page of each left over.
+        GstAllocator* allocator = gst_dmabuf_allocator_new();
+        const std::array<size_t, 3> at = {0, luma, tiled.size()};
+        for (size_t p = 0; p < 2; ++p) {
+          const size_t used = at[p + 1] - at[p];
+          const size_t size = (used + 4095) & ~size_t{4095};
+          const int fd = MakeDmabuf(size);
+          if (fd < 0) {
+            break;
+          }
+          void* map =
+              mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+          ASSERT_NE(map, MAP_FAILED);
+          std::memcpy(map, tiled.data() + at[p], used);
+          munmap(map, size);
+          GstMemory* memory = gst_dmabuf_allocator_alloc(allocator, fd, size);
+          gst_memory_resize(memory, 0, used);
+          gst_buffer_append_memory(buffer, memory);
+        }
+        gst_object_unref(allocator);
+        if (gst_buffer_n_memory(buffer) != 2) {
+          gst_buffer_unref(buffer);
+          continue;  // no /dev/udmabuf
+        }
+      } else {
+        gst_buffer_append_memory(
+            buffer, gst_allocator_alloc(nullptr, tiled.size(), nullptr));
+        gst_buffer_fill(buffer, 0, tiled.data(), tiled.size());
+      }
+      gst_buffer_add_video_meta_full(buffer, GST_VIDEO_FRAME_FLAG_NONE, column,
+                                     static_cast<guint>(s.width),
+                                     static_cast<guint>(s.height), 2, offset,
+                                     stride);
+      for (const auto& balance :
+           {video_player_linux::dmabuf_import::Balance{}, hue}) {
+        std::array<std::vector<uint8_t>, 2> got;
+        size_t i = 0;
+        for (const auto& [frame, frame_info] :
+             {std::pair{want_buffer, &info}, std::pair{buffer, &column_info}}) {
+          const auto ring = VkFrameRing::Create(
+              static_cast<uint32_t>(s.width), static_cast<uint32_t>(s.height));
+          ASSERT_NE(ring, nullptr);
+          ASSERT_TRUE(ring->Draw(frame, *frame_info, balance));
+          ring->WaitForPipelines();
+          for (int k = 0; k < 4; ++k) {
+            ASSERT_TRUE(ring->Draw(frame, *frame_info, balance));
+          }
+          got[i++] = Read(*ring);
+        }
+        ASSERT_EQ(got[0].size(), static_cast<size_t>(s.width * s.height * 4));
+        EXPECT_EQ(got[0], got[1])
+            << s.width << "x" << s.height << " rows " << s.rows
+            << (dmabuf ? " dma-buf" : " system memory")
+            << (balance.hue != 0.0f ? " hue" : "");
+      }
+      gst_buffer_unref(buffer);
+    }
+    gst_buffer_unref(want_buffer);
+  }
+}
+
 // A frame smaller than the picture, or larger by more than padding, is not
 // one this ring was made for.
 TEST_F(VkFrameRingTest, RefusesAFrameOfAnotherSize) {
