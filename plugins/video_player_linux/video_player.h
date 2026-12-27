@@ -218,16 +218,14 @@ class VideoPlayer {
   GstElement* hw_convert_{};
   GstElement* video_convert_{};
   GstElement* video_scale_{};
-  // The size videoscale scales to: the frames' own in GL.
+  // The size videoscale scales to: the frames' own.
   GstElement* size_filter_{};
   // Set while the bin's input is the sink itself.
   std::atomic<bool> direct_{false};
   // What fed the sink before OnSinkCaps pointed the bin's input straight at
-  // it; null while frames go through the converters.  With the size the
-  // direct frames began with.  Streaming thread, and teardown after it.
+  // it; null while frames go through the converters.  Streaming thread, and
+  // teardown after it.
   GstPad* scale_src_{};
-  int direct_width_{0};
-  int direct_height_{0};
   // Columns and rows the decoder's frames have past the picture (640x368
   // frames for a 640x360 stream).  The frames keep them; what draws a frame
   // takes width_ x height_ of it.
@@ -492,8 +490,8 @@ class VideoPlayer {
   void ReleaseFrames();
 
   // Tells videoconvert the colors of frames whose caps do not, see
-  // dmabuf_import::FillColorimetry, and sets what it converts to and, in GL,
-  // that videoscale leaves the size alone.
+  // dmabuf_import::FillColorimetry, and sets what it converts to, and that
+  // videoscale leaves the size alone.
   static GstPadProbeReturn OnConvertCaps(GstPad* pad,
                                          GstPadProbeInfo* info,
                                          gpointer user_data);

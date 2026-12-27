@@ -1912,13 +1912,13 @@ GstPadProbeReturn VideoPlayer::OnConvertCaps(GstPad* /* pad */,
   GstCaps* yuv = dmabuf_import::YuvCaps(caps, kFrameFormat);
   g_object_set(obj->frame_filter_, "caps", yuv, nullptr);
   gst_caps_unref(yuv);
-  // Drawing a frame with GL scales it, so it keeps its size.  videoscale would
-  // read it with the CPU, which takes 0.4 s for a 720p frame of the i.MX 8M
-  // Plus' v4l2h264dec.  The Vulkan ring takes one size only.
+  // The GPU scales a frame when it is shown, so it keeps its size.  videoscale
+  // would read it with the CPU, which takes 0.4 s for a 720p frame of the
+  // i.MX 8M Plus' v4l2h264dec.
   int width = 0;
   int height = 0;
   const GstStructure* st = gst_caps_get_structure(caps, 0);
-  if (!obj->vk_ring_ && gst_structure_get_int(st, "width", &width) &&
+  if (gst_structure_get_int(st, "width", &width) &&
       gst_structure_get_int(st, "height", &height)) {
     GstCaps* size =
         gst_caps_new_simple("video/x-raw", "width", G_TYPE_INT, width, "height",
@@ -2080,17 +2080,11 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
                       std::string_view(format) == "NV12_128C8" &&
                       (obj->vk_ring_ || gl_column);
 
-  // Later caps, with frames going straight to the sink.  They may change size
-  // in GL, where drawing them takes care of it.  Anything else new goes through
-  // videoconvert and videoscale from here on.
+  // Later caps, with frames going straight to the sink.  They may change size,
+  // which drawing them takes care of.  Another format goes through videoconvert
+  // from here on.
   if (obj->scale_src_ != nullptr) {
-    int width = 0;
-    int height = 0;
-    gst_structure_get_int(st, "width", &width);
-    gst_structure_get_int(st, "height", &height);
-    const bool same_size =
-        width == obj->direct_width_ && height == obj->direct_height_;
-    if ((obj->sink_column_ ? column : i420) && (same_size || !obj->vk_ring_)) {
+    if (obj->sink_column_ ? column : i420) {
       return GST_PAD_PROBE_OK;
     }
     obj->ConvertAgain(GST_GHOST_PAD(pad));
@@ -2103,8 +2097,6 @@ GstPadProbeReturn VideoPlayer::OnSinkCaps(GstPad* pad,
       gst_pad_unlink(peer, sink_pad);
       obj->scale_src_ = peer;  // linked again by ConvertAgain
     }
-    gst_structure_get_int(st, "width", &obj->direct_width_);
-    gst_structure_get_int(st, "height", &obj->direct_height_);
     if (gst_ghost_pad_set_target(GST_GHOST_PAD(pad), sink_pad)) {
       (column ? obj->sink_column_ : obj->sink_i420_)
           .store(true, std::memory_order_release);
@@ -2230,12 +2222,11 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
     return;
   }
   // The frame as it arrives: NV12, or what OnSinkCaps routed straight to the
-  // sink.  In GL it has its own size, which a stream may change.
+  // sink, at its own size, which a stream may change.
   GstVideoInfo info = obj->info_;
   const bool column = obj->sink_column_.load(std::memory_order_acquire);
   const bool direct_i420 = obj->sink_i420_.load(std::memory_order_acquire);
-  const bool sized =
-      !obj->vk_ring_ && obj->frame_width_ != 0 && obj->frame_height_ != 0;
+  const bool sized = obj->frame_width_ != 0 && obj->frame_height_ != 0;
   if (column || direct_i420 || sized) {
     gst_video_info_set_format(
         &info,
@@ -2247,6 +2238,12 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
               : static_cast<guint>(GST_VIDEO_INFO_HEIGHT(&obj->info_)));
   }
   GST_VIDEO_INFO_COLORIMETRY(&info) = obj->frame_color_;
+  // The padding is known for the size the stream began with.
+  const bool first_size =
+      GST_VIDEO_INFO_WIDTH(&info) == obj->width_ + obj->pad_right_ &&
+      GST_VIDEO_INFO_HEIGHT(&info) == obj->height_ + obj->pad_bottom_;
+  const int pad_right = first_size ? obj->pad_right_ : 0;
+  const int pad_bottom = first_size ? obj->pad_bottom_ : 0;
   if (obj->vk_ring_) {
     if (obj->vk_stopped_) {
       return;
@@ -2260,6 +2257,9 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
       obj->vk_stopped_ = true;
       return;
     }
+    obj->vk_ring_->SetSize(
+        static_cast<uint32_t>(GST_VIDEO_INFO_WIDTH(&info) - pad_right),
+        static_cast<uint32_t>(GST_VIDEO_INFO_HEIGHT(&info) - pad_bottom));
     // Not drawn: every image is still in use (the frame is dropped), or the
     // conversion failed.
     if (obj->vk_ring_->Draw(buffer, info, obj->DrawBalance())) {
@@ -2272,12 +2272,6 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
     return;
   }
   const bool i420 = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_I420;
-  // The padding is known for the size the stream began with.
-  const bool first_size =
-      GST_VIDEO_INFO_WIDTH(&info) == obj->width_ + obj->pad_right_ &&
-      GST_VIDEO_INFO_HEIGHT(&info) == obj->height_ + obj->pad_bottom_;
-  const int pad_right = first_size ? obj->pad_right_ : 0;
-  const int pad_bottom = first_size ? obj->pad_bottom_ : 0;
   // Zero copy where the context allows it: sample the decoder's dma-buf in
   // place.  A frame that cannot be imported takes the upload path below.
   if (obj->dmabuf_import_) {

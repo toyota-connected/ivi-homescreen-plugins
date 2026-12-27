@@ -552,6 +552,41 @@ int32_t FindMemoryType(const VkPhysicalDeviceMemoryProperties& props,
 bool VkFrameRing::InitSlot(Slot& slot) {
   auto& f = *fn_;
   slot.ring = this;
+  VkDescriptorSetAllocateInfo set_info{};
+  set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  set_info.descriptorPool = set_pool_;
+  set_info.descriptorSetCount = 1;
+  set_info.pSetLayouts = &set_layout_;
+  if (f.AllocateDescriptorSets(device_, &set_info, &slot.set) != VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] descriptor set allocation failed");
+    return false;
+  }
+  VkCommandBufferAllocateInfo cmd_info{};
+  cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cmd_info.commandPool = pool_;
+  cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cmd_info.commandBufferCount = 1;
+  VkFenceCreateInfo fence_info{};
+  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  if (f.AllocateCommandBuffers(device_, &cmd_info, &slot.cmd) != VK_SUCCESS ||
+      f.CreateFence(device_, &fence_info, nullptr, &slot.fence) != VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] command buffer or fence creation failed");
+    return false;
+  }
+
+  slot.vk_image.struct_size = sizeof(FlutterDesktopVulkanImage);
+  slot.vk_image.format = VK_FORMAT_R8G8B8A8_UNORM;
+  slot.descriptor.struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor);
+  slot.descriptor.handle = &slot.vk_image;
+  slot.descriptor.format = kFlutterDesktopPixelFormatRGBA8888;
+  slot.descriptor.release_callback = &VkFrameRing::Release;
+  slot.descriptor.release_context = &slot;
+  return MakeImage(slot);
+}
+
+bool VkFrameRing::MakeImage(Slot& slot) {
+  auto& f = *fn_;
+  FreeImage(slot);
   VkPhysicalDeviceMemoryProperties props{};
   f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
 
@@ -597,15 +632,9 @@ bool VkFrameRing::InitSlot(Slot& slot) {
   view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
   view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
   view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  VkDescriptorSetAllocateInfo set_info{};
-  set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-  set_info.descriptorPool = set_pool_;
-  set_info.descriptorSetCount = 1;
-  set_info.pSetLayouts = &set_layout_;
   if (f.CreateImageView(device_, &view_info, nullptr, &slot.view) !=
-          VK_SUCCESS ||
-      f.AllocateDescriptorSets(device_, &set_info, &slot.set) != VK_SUCCESS) {
-    ihs::log::error("[VideoPlayer] texture view or descriptor set failed");
+      VK_SUCCESS) {
+    ihs::log::error("[VideoPlayer] vkCreateImageView failed");
     return false;
   }
   VkDescriptorImageInfo target{};
@@ -620,44 +649,54 @@ bool VkFrameRing::InitSlot(Slot& slot) {
   write.pImageInfo = &target;
   f.UpdateDescriptorSets(device_, 1, &write, 0, nullptr);
 
-  VkCommandBufferAllocateInfo cmd_info{};
-  cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  cmd_info.commandPool = pool_;
-  cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cmd_info.commandBufferCount = 1;
-  VkFenceCreateInfo fence_info{};
-  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-  if (f.AllocateCommandBuffers(device_, &cmd_info, &slot.cmd) != VK_SUCCESS ||
-      f.CreateFence(device_, &fence_info, nullptr, &slot.fence) != VK_SUCCESS) {
-    ihs::log::error("[VideoPlayer] command buffer or fence creation failed");
-    return false;
-  }
-
-  slot.vk_image.struct_size = sizeof(FlutterDesktopVulkanImage);
   slot.vk_image.image = HandleBits(slot.image);
-  slot.vk_image.format = VK_FORMAT_R8G8B8A8_UNORM;
-  slot.descriptor.struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor);
-  slot.descriptor.handle = &slot.vk_image;
   slot.descriptor.width = width_;
   slot.descriptor.height = height_;
   slot.descriptor.visible_width = width_;
   slot.descriptor.visible_height = height_;
-  slot.descriptor.format = kFlutterDesktopPixelFormatRGBA8888;
-  slot.descriptor.release_callback = &VkFrameRing::Release;
-  slot.descriptor.release_context = &slot;
   return true;
+}
+
+void VkFrameRing::FreeImage(Slot& slot) {
+  auto& f = *fn_;
+  slot.descriptor.width = 0;  // no image of any size
+  if (slot.view != VK_NULL_HANDLE) {
+    f.DestroyImageView(device_, slot.view, nullptr);
+    slot.view = VK_NULL_HANDLE;
+  }
+  if (slot.image != VK_NULL_HANDLE) {
+    f.DestroyImage(device_, slot.image, nullptr);
+    slot.image = VK_NULL_HANDLE;
+  }
+  if (slot.image_memory != VK_NULL_HANDLE) {
+    f.FreeMemory(device_, slot.image_memory, nullptr);
+    slot.image_memory = VK_NULL_HANDLE;
+  }
+}
+
+void VkFrameRing::FreeStaging(Slot& slot) {
+  auto& f = *fn_;
+  if (slot.staging != VK_NULL_HANDLE) {
+    f.DestroyBuffer(device_, slot.staging, nullptr);
+    slot.staging = VK_NULL_HANDLE;
+  }
+  if (slot.staging_memory != VK_NULL_HANDLE) {
+    f.FreeMemory(device_, slot.staging_memory, nullptr);  // unmaps too
+    slot.staging_memory = VK_NULL_HANDLE;
+  }
+  slot.mapped = nullptr;
+  slot.staging_size = 0;
+}
+
+void VkFrameRing::SetSize(const uint32_t width, const uint32_t height) {
+  width_ = width;
+  height_ = height;
 }
 
 bool VkFrameRing::InitStaging(Slot& slot,
                               const Kind kind,
                               const VkDeviceSize size) {
-  if (slot.mapped != nullptr) {
-    return size <= slot.staging_size;
-  }
   auto& f = *fn_;
-  if (slot.staging != VK_NULL_HANDLE) {
-    return false;  // failed before
-  }
   VkPhysicalDeviceMemoryProperties props{};
   f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
   VkBufferCreateInfo buffer_info{};
@@ -670,6 +709,10 @@ bool VkFrameRing::InitStaging(Slot& slot,
   if (kind == Kind::kColumn) {
     buffer_info.size = std::max(buffer_info.size, size);
   }
+  if (slot.mapped != nullptr && buffer_info.size <= slot.staging_size) {
+    return true;
+  }
+  FreeStaging(slot);  // none, too small, or one that failed part way
   buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   if (f.CreateBuffer(device_, &buffer_info, nullptr, &slot.staging) !=
@@ -731,21 +774,8 @@ VkFrameRing::~VkFrameRing() {
     if (slot.fence != VK_NULL_HANDLE) {
       f.DestroyFence(device_, slot.fence, nullptr);
     }
-    if (slot.staging != VK_NULL_HANDLE) {
-      f.DestroyBuffer(device_, slot.staging, nullptr);
-    }
-    if (slot.staging_memory != VK_NULL_HANDLE) {
-      f.FreeMemory(device_, slot.staging_memory, nullptr);  // unmaps too
-    }
-    if (slot.view != VK_NULL_HANDLE) {
-      f.DestroyImageView(device_, slot.view, nullptr);
-    }
-    if (slot.image != VK_NULL_HANDLE) {
-      f.DestroyImage(device_, slot.image, nullptr);
-    }
-    if (slot.image_memory != VK_NULL_HANDLE) {
-      f.FreeMemory(device_, slot.image_memory, nullptr);
-    }
+    FreeStaging(slot);
+    FreeImage(slot);
   }
   if (leaked) {
     ihs::log::error(
@@ -816,6 +846,11 @@ bool VkFrameRing::Draw(GstBuffer* buffer,
     return false;  // every other image is held or being written: drop it
   }
   Slot& slot = slots_[static_cast<size_t>(index)];
+  // Free: neither the engine nor the GPU has any use for its image.
+  if ((slot.descriptor.width != width_ || slot.descriptor.height != height_) &&
+      !MakeImage(slot)) {
+    return false;
+  }
 
   Layout layout;
   layout.kind = column                            ? Kind::kColumn

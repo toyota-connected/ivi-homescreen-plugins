@@ -71,6 +71,11 @@ class VkFrameRing {
             const GstVideoInfo& info,
             const dmabuf_import::Balance& balance = {});
 
+  // Streaming thread.  The size of the picture from the next Draw on.  Each
+  // image takes it when it is drawn to, so the engine may still show one of
+  // the size before.
+  void SetSize(uint32_t width, uint32_t height);
+
   // Waits for a shader being compiled in the background (see PipelineFor).
   // For tests, which compare the picture with the hue applied.
   void WaitForPipelines();
@@ -152,6 +157,11 @@ class VkFrameRing {
   // was returned, since the two take different constants.
   VkPipeline PipelineFor(Kind kind, bool hue, bool* with_hue);
   bool InitSlot(Slot& slot);
+  // The image, of the picture's size, in place of the one |slot| has.  Only for
+  // a slot nothing uses.
+  bool MakeImage(Slot& slot);
+  void FreeImage(Slot& slot);
+  void FreeStaging(Slot& slot);
   bool InitStaging(Slot& slot, Kind kind, VkDeviceSize size);
   // A slot neither the engine nor the GPU uses, or -1.
   int FreeSlot();
@@ -187,8 +197,9 @@ class VkFrameRing {
                GstBuffer* held);
   static void Release(void* release_context);
 
-  const uint32_t width_;
-  const uint32_t height_;
+  // The picture's size.  Streaming thread only.
+  uint32_t width_;
+  uint32_t height_;
   std::unique_ptr<Fn> fn_;
   VkPhysicalDevice physical_device_{VK_NULL_HANDLE};
   VkDevice device_{VK_NULL_HANDLE};
