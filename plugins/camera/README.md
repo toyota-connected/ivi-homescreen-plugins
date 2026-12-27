@@ -9,6 +9,8 @@ This file contains the development plan for the Camera Plugin project.
 
 The Camera Plugin can currently handle `availableCameras`, `create`, and `initialize`.
 
+Taking a picture and recording a video are not implemented: the calls fail with the error `not_implemented`.
+
 ## Future Development
 
 The following aspects are still under development:
