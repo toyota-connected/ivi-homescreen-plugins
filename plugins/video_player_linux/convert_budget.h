@@ -58,6 +58,14 @@ inline std::optional<uint32_t> ParseConvertRate(const std::string_view text) {
 //     223 (1080p at 1440x810 with five 720p):  app 52 fps
 //     259 (six 1080p at 1280x720):             app 35 fps
 //     467 (six 1080p):                         app  5 fps, videos 21
+//   V3D 7.1 (Raspberry Pi 5), Mesa 26.2.2, at 1280x1440, frames decoded in
+//   software and uploaded, by load:
+//     233 (three 1080p):                       app 59 fps
+//     259 (six 1080p at 1280x720):             app 60 fps, GPU 60 % busy
+//     303 (six 1080p at 1440x810):             app 59 fps, GPU 70 % busy
+//     311 (four 1080p):                        app 56 fps
+//     467 (six 1080p):                         app 42 fps
+//     One 4K video is 311 as well: app 35 fps, and 48 at 2880x1620.
 // Unlisted GPUs have no limit.
 inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
                                          const std::string_view gl_renderer,
@@ -74,6 +82,7 @@ inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
   };
   static constexpr Known kKnown[] = {
       {"Vivante", "Vivante GC7000UL", {220, "measured for GC7000UL"}},
+      {"Broadcom", "V3D 7.1", {300, "measured for V3D 7.1"}},
   };
   for (const auto& known : kKnown) {
     if (gl_vendor.substr(0, known.vendor.size()) == known.vendor &&

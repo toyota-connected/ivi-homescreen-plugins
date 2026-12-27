@@ -45,7 +45,9 @@ TEST(ConvertBudget, KnowsTheMeasuredGpu) {
   const auto known =
       ChooseConvertBudget("Vivante Corporation", "Vivante GC7000UL", nullptr);
   EXPECT_EQ(known.rate, 220u);
-  EXPECT_EQ(ChooseConvertBudget("Broadcom", "V3D 7.1.10.2", nullptr).rate, 0u);
+  EXPECT_EQ(ChooseConvertBudget("Broadcom", "V3D 7.1.7.0", nullptr).rate, 300u);
+  // The Raspberry Pi 4's was not measured.
+  EXPECT_EQ(ChooseConvertBudget("Broadcom", "V3D 4.2.14.0", nullptr).rate, 0u);
   // Another Vivante GPU was not measured.
   EXPECT_EQ(
       ChooseConvertBudget("Vivante Corporation", "Vivante GC880", nullptr).rate,
@@ -77,6 +79,18 @@ TEST(ConvertBudget, SixVideosAsMeasured) {
   for (const auto& size : FitConvertSizes(std::vector(6, k1080p), kImx)) {
     EXPECT_EQ(size, (FrameSize{960, 540}));
   }
+}
+
+TEST(ConvertBudget, OnARaspberryPi5) {
+  const auto pi5 = ChooseConvertBudget("Broadcom", "V3D 7.1.7.0", nullptr);
+  const auto size_of = [&](const size_t count, const PlayingVideo& video) {
+    return FitConvertSizes(std::vector(count, video), pi5)[0];
+  };
+  EXPECT_EQ(size_of(3, k1080p), (FrameSize{1920, 1080}));
+  EXPECT_EQ(size_of(4, k1080p), (FrameSize{1440, 810}));
+  EXPECT_EQ(size_of(6, k1080p), (FrameSize{1280, 720}));
+  EXPECT_EQ(size_of(6, k720p), (FrameSize{1280, 720}));
+  EXPECT_EQ(size_of(1, {{3840, 2160}, 30}), (FrameSize{2880, 1620}));
 }
 
 TEST(ConvertBudget, OneLargerThanTheRestShrinksToTheirSize) {
