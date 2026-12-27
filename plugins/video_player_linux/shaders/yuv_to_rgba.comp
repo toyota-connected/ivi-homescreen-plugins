@@ -2,12 +2,16 @@
 // Copyright 2026 Toyota Connected North America
 // SPDX-License-Identifier: Apache-2.0
 //
-// Converts one NV12 or I420 frame, read from a plain buffer, to RGBA.  Built
-// for each format, with and without a hue setting:
+// Converts one NV12, I420 or column NV12 frame, read from plain buffers, to
+// RGBA.  Built for each format, with and without a hue setting:
 //   glslc -O -mfmt=c -DINTERLEAVED=true -DHUE=0 -o nv12_to_rgba.inc
 //   glslc -O -mfmt=c -DINTERLEAVED=false -DHUE=0 -o i420_to_rgba.inc
 //   glslc -O -mfmt=c -DINTERLEAVED=true -DHUE=1 -o nv12_hue_to_rgba.inc
 //   glslc -O -mfmt=c -DINTERLEAVED=false -DHUE=1 -o i420_hue_to_rgba.inc
+//   glslc -O -mfmt=c -DINTERLEAVED=true -DCOLUMNS=1 -DHUE=0 -o
+//       column_to_rgba.inc
+//   glslc -O -mfmt=c -DINTERLEAVED=true -DCOLUMNS=1 -DHUE=1 -o
+//       column_hue_to_rgba.inc
 // each with yuv_to_rgba.comp as its input.
 //
 // On a small GPU the reads take nearly all the time, however little each one
@@ -31,6 +35,24 @@ layout(std430, set = 0, binding = 0) readonly buffer Source {
   uvec4 data[];
 };
 layout(rgba8, set = 0, binding = 1) writeonly uniform highp image2D target;
+
+// COLUMNS: NV12 as a Raspberry Pi's HEVC decoder writes it.  Each plane is cut
+// into columns 128 bytes wide, one after another in memory, and may be in a
+// buffer of its own.  A plane's "stride" is then the way from one column to
+// the next, and a row is 8 reads from the one above it.
+#if COLUMNS
+layout(std430, set = 0, binding = 2) readonly buffer Chroma {
+  uvec4 chroma_data[];
+};
+#define UV chroma_data
+#define ROW(row, stride) ((row) * 8u)
+#define AT(line, block, stride) \
+  (line) + (block) / 8u * (stride) + (block) % 8u
+#else
+#define UV data
+#define ROW(row, stride) (row) * (stride)
+#define AT(line, block, stride) (line) + (block)
+#endif
 
 // For Y, U and V as bytes:
 //   r = y * Y + u_r * U + v_r * V + base.r
@@ -66,7 +88,8 @@ struct Samples {
 // The U and V of one sample, |line| being the row's offset.
 vec2 one(uint line, uint col) {
   if (interleaved) {
-    const uint w = data[p.u_start + line + col / 8u][(col / 2u) & 3u] >>
+    const uint w = UV[AT(p.u_start + line, col / 8u, p.uv_stride)]
+                     [(col / 2u) & 3u] >>
                    ((col & 1u) * 16u);
     return vec2(w & 255u, (w >> 8) & 255u);
   }
@@ -80,9 +103,9 @@ vec2 one(uint line, uint col) {
 // Row |row| from column |first|, a multiple of 8.  Past the edges, the sample
 // at the edge.
 void chroma(int row, uint first, uvec2 last, out Samples u, out Samples v) {
-  const uint line = uint(clamp(row, 0, int(last.y))) * p.uv_stride;
+  const uint line = ROW(uint(clamp(row, 0, int(last.y))), p.uv_stride);
   if (interleaved) {
-    const uvec4 w = data[p.u_start + line + first / 8u];
+    const uvec4 w = UV[AT(p.u_start + line, first / 8u, p.uv_stride)];
     u.even = vec4(w & 255u);
     v.even = vec4((w >> 8) & 255u);
     u.odd = vec4((w >> 16) & 255u);
@@ -103,11 +126,21 @@ void chroma(int row, uint first, uvec2 last, out Samples u, out Samples v) {
   if (interleaved) {
     // The last and the first sample of the reads on either side.  Picking a
     // component by a variable, or reading under a branch, costs more.
+#if COLUMNS
+    const uint block = first / 8u;
+    const uint left = first == 0u ? 0u : block - 1u;
+    const uint l = UV[AT(p.u_start + line, left, p.uv_stride)].w >> 16;
+#else
     const uint at = p.u_start + line + first / 8u;
     const uint l = data[first == 0u ? at : at - 1u].w >> 16;
+#endif
     before = first == 0u ? vec2(u.even.x, v.even.x) : vec2(l & 255u, l >> 8);
     if (first + 8u <= last.x) {
+#if COLUMNS
+      const uint r = UV[AT(p.u_start + line, block + 1u, p.uv_stride)].x;
+#else
       const uint r = data[at + 1u].x;
+#endif
       after = vec2(r & 255u, (r >> 8) & 255u);
     } else {
       after = one(line, last.x);
@@ -142,7 +175,8 @@ mat4 blend(Samples near, Samples far) {
 }
 
 void convert(uvec2 pos, mat4 u, mat4 v) {
-  const uvec4 luma = data[p.y_start + pos.y * p.y_stride + pos.x / 16u];
+  const uvec4 luma =
+      data[AT(p.y_start + ROW(pos.y, p.y_stride), pos.x / 16u, p.y_stride)];
   for (uint k = 0u; k < 4u; ++k) {
     const vec4 y = p.y * vec4((luma >> (k * 8u)) & 255u);
     // In this order: with blue before green the i.MX 8M Plus driver takes 37

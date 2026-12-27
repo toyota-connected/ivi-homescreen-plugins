@@ -60,10 +60,19 @@ constexpr uint32_t kNv12HueShader[] =
 constexpr uint32_t kI420HueShader[] =
 #include "shaders/i420_hue_to_rgba.inc"
     ;
+constexpr uint32_t kColumnShader[] =
+#include "shaders/column_to_rgba.inc"
+    ;
+constexpr uint32_t kColumnHueShader[] =
+#include "shaders/column_hue_to_rgba.inc"
+    ;
 
 // What the shader reads at once: where a plane starts and its stride have to
 // be multiples of it.
 constexpr uint32_t kReadSize = 16;
+
+// How wide a column of column NV12 is.
+constexpr uint32_t kColumnBytes = 128;
 
 // The shader's push constants.
 struct Params {
@@ -311,7 +320,7 @@ bool VkFrameRing::Init() {
 
 bool VkFrameRing::InitPipeline() {
   auto& f = *fn_;
-  std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+  std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
   bindings[0].binding = 0;
   bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   bindings[0].descriptorCount = 1;
@@ -319,13 +328,15 @@ bool VkFrameRing::InitPipeline() {
   bindings[1] = bindings[0];
   bindings[1].binding = 1;
   bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  bindings[2] = bindings[0];
+  bindings[2].binding = 2;  // the chroma, for column NV12
   VkDescriptorSetLayoutCreateInfo set_info{};
   set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   set_info.bindingCount = static_cast<uint32_t>(bindings.size());
   set_info.pBindings = bindings.data();
 
   const std::array<VkDescriptorPoolSize, 2> sizes{{
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(kSlots)},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(2 * kSlots)},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<uint32_t>(kSlots)},
   }};
   VkDescriptorPoolCreateInfo pool_info{};
@@ -361,13 +372,14 @@ bool VkFrameRing::InitPipeline() {
 // and the hue variant only once a hue is set.  That one must not hold up the
 // streaming thread, which would freeze the picture for as long: it is compiled
 // on a thread of its own, and the hue shows when it is ready.
-VkPipeline VkFrameRing::PipelineFor(const bool nv12,
+VkPipeline VkFrameRing::PipelineFor(const Kind kind,
                                     const bool hue,
                                     bool* with_hue) {
   *with_hue = false;
-  auto& plain = pipelines_[nv12 ? 1U : 0U];
+  const auto index = static_cast<size_t>(kind);
+  auto& plain = pipelines_[index];
   if (plain.state.load(std::memory_order_acquire) == PipelineState::kNone) {
-    plain.pipeline = BuildPipeline(nv12, false);
+    plain.pipeline = BuildPipeline(kind, false);
     plain.state.store(plain.pipeline != VK_NULL_HANDLE ? PipelineState::kReady
                                                        : PipelineState::kFailed,
                       std::memory_order_release);
@@ -375,15 +387,15 @@ VkPipeline VkFrameRing::PipelineFor(const bool nv12,
   if (!hue || plain.pipeline == VK_NULL_HANDLE) {
     return plain.pipeline;
   }
-  auto& entry = pipelines_[(nv12 ? 1U : 0U) + 2U];
+  auto& entry = pipelines_[index + kKinds];
   switch (entry.state.load(std::memory_order_acquire)) {
     case PipelineState::kReady:
       *with_hue = true;
       return entry.pipeline;
     case PipelineState::kNone:
       entry.state.store(PipelineState::kBuilding, std::memory_order_release);
-      entry.builder = std::thread([this, &entry, nv12] {
-        entry.pipeline = BuildPipeline(nv12, true);
+      entry.builder = std::thread([this, &entry, kind] {
+        entry.pipeline = BuildPipeline(kind, true);
         if (entry.pipeline == VK_NULL_HANDLE) {
           ihs::log::warn(
               "[VideoPlayer] Vulkan: no hue shader; the hue setting is "
@@ -410,17 +422,24 @@ void VkFrameRing::WaitForPipelines() {
   }
 }
 
-VkPipeline VkFrameRing::BuildPipeline(const bool nv12, const bool hue) const {
+VkPipeline VkFrameRing::BuildPipeline(const Kind kind, const bool hue) const {
   const auto& f = *fn_;
   VkShaderModuleCreateInfo module_info{};
   module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  if (hue) {
-    module_info.codeSize =
-        nv12 ? sizeof(kNv12HueShader) : sizeof(kI420HueShader);
-    module_info.pCode = nv12 ? kNv12HueShader : kI420HueShader;
-  } else {
-    module_info.codeSize = nv12 ? sizeof(kNv12Shader) : sizeof(kI420Shader);
-    module_info.pCode = nv12 ? kNv12Shader : kI420Shader;
+  const auto use = [&module_info](const auto& code) {
+    module_info.codeSize = sizeof(code);
+    module_info.pCode = code;
+  };
+  switch (kind) {
+    case Kind::kI420:
+      hue ? use(kI420HueShader) : use(kI420Shader);
+      break;
+    case Kind::kNv12:
+      hue ? use(kNv12HueShader) : use(kNv12Shader);
+      break;
+    case Kind::kColumn:
+      hue ? use(kColumnHueShader) : use(kColumnShader);
+      break;
   }
   VkShaderModule shader = VK_NULL_HANDLE;
   if (f.CreateShaderModule(device_, &module_info, nullptr, &shader) !=
@@ -629,9 +648,11 @@ bool VkFrameRing::InitSlot(Slot& slot) {
   return true;
 }
 
-bool VkFrameRing::InitStaging(Slot& slot) {
+bool VkFrameRing::InitStaging(Slot& slot,
+                              const Kind kind,
+                              const VkDeviceSize size) {
   if (slot.mapped != nullptr) {
-    return true;
+    return size <= slot.staging_size;
   }
   auto& f = *fn_;
   if (slot.staging != VK_NULL_HANDLE) {
@@ -646,6 +667,9 @@ bool VkFrameRing::InitStaging(Slot& slot) {
   const VkDeviceSize chroma_row = Aligned((width_ + 1) / 2);
   buffer_info.size = VkDeviceSize{Aligned(width_)} * height_ +
                      2 * chroma_row * ((height_ + 1) / 2);
+  if (kind == Kind::kColumn) {
+    buffer_info.size = std::max(buffer_info.size, size);
+  }
   buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   if (f.CreateBuffer(device_, &buffer_info, nullptr, &slot.staging) !=
@@ -678,6 +702,7 @@ bool VkFrameRing::InitStaging(Slot& slot) {
     return false;
   }
   slot.mapped = static_cast<uint8_t*>(mapped);
+  slot.staging_size = buffer_info.size;
   return true;
 }
 
@@ -779,7 +804,9 @@ bool VkFrameRing::Draw(GstBuffer* buffer,
   // touched.
   const auto frame_width = static_cast<uint32_t>(GST_VIDEO_INFO_WIDTH(&info));
   const auto frame_height = static_cast<uint32_t>(GST_VIDEO_INFO_HEIGHT(&info));
-  if ((format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420) ||
+  const bool column = dmabuf_import::IsColumnNv12(format);
+  if ((format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_I420 &&
+       !column) ||
       frame_width < width_ || frame_width - width_ > kMaxFramePadding ||
       frame_height < height_ || frame_height - height_ > kMaxFramePadding) {
     return false;
@@ -791,14 +818,20 @@ bool VkFrameRing::Draw(GstBuffer* buffer,
   Slot& slot = slots_[static_cast<size_t>(index)];
 
   Layout layout;
-  layout.uv_step = format == GST_VIDEO_FORMAT_NV12 ? 2 : 1;
+  layout.kind = column                            ? Kind::kColumn
+                : format == GST_VIDEO_FORMAT_NV12 ? Kind::kNv12
+                                                  : Kind::kI420;
+  layout.uv_step = layout.kind == Kind::kI420 ? 1 : 2;
   const GstVideoColorimetry& color = GST_VIDEO_INFO_COLORIMETRY(&info);
   bool ok = false;
-  if (const Import* import = ImportFrame(buffer, info, layout)) {
-    ok = Convert(slot, import->buffer, layout, color, balance, buffer);
+  Source source;
+  if (column ? ImportColumns(buffer, info, layout, source)
+             : ImportFrame(buffer, info, layout, source)) {
+    ok = Convert(slot, source, layout, color, balance, buffer);
   } else {
     ok = CopyFrame(buffer, info, slot, layout) &&
-         Convert(slot, slot.staging, layout, color, balance, nullptr);
+         Convert(slot, {slot.staging, slot.staging}, layout, color, balance,
+                 nullptr);
   }
   if (ok) {
     std::scoped_lock lock(mutex_);
@@ -807,37 +840,25 @@ bool VkFrameRing::Draw(GstBuffer* buffer,
   return ok;
 }
 
-const VkFrameRing::Import* VkFrameRing::ImportFrame(GstBuffer* buffer,
-                                                    const GstVideoInfo& info,
-                                                    Layout& layout) {
-  if (!can_import_) {
-    return nullptr;
-  }
+bool VkFrameRing::ImportFrame(GstBuffer* buffer,
+                              const GstVideoInfo& info,
+                              Layout& layout,
+                              Source& source) {
   // One dma-buf with all the planes, which is what a decoder hands over.
-  if (gst_buffer_n_memory(buffer) != 1) {
-    return nullptr;
+  if (!can_import_ || gst_buffer_n_memory(buffer) != 1) {
+    return false;
   }
   GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-  if (!gst_is_dmabuf_memory(memory)) {
-    return nullptr;
-  }
-  const int fd = gst_dmabuf_memory_get_fd(memory);
-  struct stat st {};
-  const off_t held = lseek(fd, 0, SEEK_END);
-  if (held <= 0 || fstat(fd, &st) != 0) {
-    return nullptr;
-  }
 
   // Each plane's place: GstVideoMeta when the decoder padded or offset its
-  // planes, the negotiated layout otherwise.  The shader reads what it is
-  // told to, so nothing may reach past the end.
+  // planes, the negotiated layout otherwise.
   const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
   const bool nv12 = layout.uv_step == 2;
   std::array<uint64_t, 3> start{};
   std::array<uint64_t, 3> stride{};
   const uint64_t cw = (width_ + 1) / 2;
   const uint64_t ch = (height_ + 1) / 2;
-  layout.end = 0;
+  uint64_t end = 0;
   for (guint p = 0; p < (nv12 ? 2U : 3U); ++p) {
     const gint plane_stride = meta != nullptr
                                   ? meta->stride[p]
@@ -848,33 +869,110 @@ const VkFrameRing::Import* VkFrameRing::ImportFrame(GstBuffer* buffer,
     const uint64_t row = p == 0 ? width_ : cw * layout.uv_step;
     const uint64_t rows = p == 0 ? height_ : ch;
     if (plane_stride < 0 || static_cast<uint64_t>(plane_stride) < row ||
-        offset > static_cast<uint64_t>(held)) {
-      return nullptr;
+        offset > UINT32_MAX) {
+      return false;
     }
     stride[p] = static_cast<uint64_t>(plane_stride);
     start[p] = memory->offset + offset;
-    layout.end = std::max(layout.end, start[p] + stride[p] * (rows - 1) + row);
+    end = std::max(end, start[p] + stride[p] * (rows - 1) + row);
   }
   if (nv12) {
     start[2] = start[1];
   } else if (stride[1] != stride[2]) {
-    return nullptr;
+    return false;
   }
   for (const uint64_t v :
        {start[0], start[1], start[2], stride[0], stride[1]}) {
     if (v % kReadSize != 0) {
-      return nullptr;
+      return false;
     }
   }
-  const uint64_t size = static_cast<uint64_t>(held) & ~uint64_t{kReadSize - 1};
-  if (layout.end > size || size > UINT32_MAX) {
-    return nullptr;
+  source.luma = source.chroma = ImportMemory(memory, end);
+  if (source.luma == VK_NULL_HANDLE) {
+    return false;
   }
   for (size_t p = 0; p < start.size(); ++p) {
     layout.start[p] = static_cast<uint32_t>(start[p]);
   }
   layout.y_stride = static_cast<uint32_t>(stride[0]);
   layout.uv_stride = static_cast<uint32_t>(stride[1]);
+  LogImport(info);
+  return true;
+}
+
+bool VkFrameRing::ImportColumns(GstBuffer* buffer,
+                                const GstVideoInfo& info,
+                                Layout& layout,
+                                Source& source) {
+  const guint memories = gst_buffer_n_memory(buffer);
+  if (!can_import_ || memories < 1 || memories > 2) {
+    return false;
+  }
+  const bool split = memories == 2;
+  const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
+  const dmabuf_import::ColumnLayout columns = dmabuf_import::ColumnNv12Layout(
+      GST_VIDEO_INFO_WIDTH(&info), GST_VIDEO_INFO_HEIGHT(&info),
+      meta != nullptr ? GST_VIDEO_TILE_Y_TILES(meta->stride[0]) : 0, split);
+  // Rows a column, and from one column to the next.
+  const auto rows = [&columns](const size_t p) {
+    return static_cast<uint64_t>(columns.rows[p]);
+  };
+  const auto width = static_cast<uint64_t>(columns.columns_width);
+  const std::array<uint64_t, 2> pitch = {kColumnBytes * rows(0),
+                                         kColumnBytes * rows(split ? 1 : 0)};
+  std::array<uint64_t, 2> start{};
+  for (guint p = 0; p < 2; ++p) {
+    start[p] = gst_buffer_peek_memory(buffer, split ? p : 0)->offset +
+               static_cast<uint64_t>(columns.offset[p]);
+    if (start[p] % kReadSize != 0 || start[p] > UINT32_MAX ||
+        pitch[p] > UINT32_MAX) {
+      return false;
+    }
+  }
+  // Every column is whole, the last one too.
+  source.luma =
+      ImportMemory(gst_buffer_peek_memory(buffer, 0),
+                   gst_buffer_peek_memory(buffer, 0)->offset + width * rows(0));
+  source.chroma = split && source.luma != VK_NULL_HANDLE
+                      ? ImportMemory(gst_buffer_peek_memory(buffer, 1),
+                                     start[1] + width * rows(1))
+                      : source.luma;
+  if (source.luma == VK_NULL_HANDLE || source.chroma == VK_NULL_HANDLE) {
+    return false;
+  }
+  layout.start = {static_cast<uint32_t>(start[0]),
+                  static_cast<uint32_t>(start[1]),
+                  static_cast<uint32_t>(start[1])};
+  layout.y_stride = static_cast<uint32_t>(pitch[0]);
+  layout.uv_stride = static_cast<uint32_t>(pitch[1]);
+  LogImport(info);
+  return true;
+}
+
+void VkFrameRing::LogImport(const GstVideoInfo& info) {
+  if (!logged_import_) {
+    logged_import_ = true;
+    ihs::log::info(
+        "[VideoPlayer] Vulkan: reading the decoder's {} frames in place",
+        GST_VIDEO_INFO_NAME(&info));
+  }
+}
+
+VkBuffer VkFrameRing::ImportMemory(GstMemory* memory, const uint64_t end) {
+  if (!gst_is_dmabuf_memory(memory)) {
+    return VK_NULL_HANDLE;
+  }
+  const int fd = gst_dmabuf_memory_get_fd(memory);
+  struct stat st {};
+  const off_t held = lseek(fd, 0, SEEK_END);
+  if (held <= 0 || fstat(fd, &st) != 0) {
+    return VK_NULL_HANDLE;
+  }
+  // The shader reads what it is told to, so nothing may reach past the end.
+  const uint64_t size = static_cast<uint64_t>(held) & ~uint64_t{kReadSize - 1};
+  if (end > size || size > UINT32_MAX) {
+    return VK_NULL_HANDLE;
+  }
 
   // Buffers on memory the decoder has freed (a new pool, a flush) pin it.
   // The GPU is done with every one unless a conversion timed out.
@@ -895,12 +993,12 @@ const VkFrameRing::Import* VkFrameRing::ImportFrame(GstBuffer* buffer,
         import.ino == static_cast<uint64_t>(st.st_ino) && import.size == size &&
         !import.gone->load()) {
       import.last_used = ++tick_;
-      return &import;
+      return import.buffer;
     }
   }
   if (imports_.size() >= kMaxImports) {
     if (!idle) {
-      return nullptr;
+      return VK_NULL_HANDLE;
     }
     const auto oldest = std::min_element(imports_.begin(), imports_.end(),
                                          [](const Import& a, const Import& b) {
@@ -911,13 +1009,13 @@ const VkFrameRing::Import* VkFrameRing::ImportFrame(GstBuffer* buffer,
   }
 
   Import import;
-  if (!CreateImport(fd, size, import)) {
+  if (!CreateImport(fd, size, end, import)) {
     DestroyImport(import);
     if (++import_failures_ >= kMaxImportFailures) {
       ihs::log::warn("[VideoPlayer] dma-buf import disabled for this player");
       can_import_ = false;
     }
-    return nullptr;
+    return VK_NULL_HANDLE;
   }
   import_failures_ = 0;
   import.dev = static_cast<uint64_t>(st.st_dev);
@@ -929,18 +1027,13 @@ const VkFrameRing::Import* VkFrameRing::ImportFrame(GstBuffer* buffer,
   gst_mini_object_set_qdata(GST_MINI_OBJECT_CAST(memory), BufferQuark(),
                             new std::shared_ptr<std::atomic<bool>>(import.gone),
                             OnMemoryFreed);
-  if (!logged_import_) {
-    logged_import_ = true;
-    ihs::log::info(
-        "[VideoPlayer] Vulkan: reading the decoder's {} frames in place",
-        GST_VIDEO_INFO_NAME(&info));
-  }
   imports_.push_back(std::move(import));
-  return &imports_.back();
+  return imports_.back().buffer;
 }
 
 bool VkFrameRing::CreateImport(const int fd,
                                const VkDeviceSize size,
+                               const VkDeviceSize end,
                                Import& import) {
   auto& f = *fn_;
   VkExternalMemoryBufferCreateInfo external{};
@@ -966,6 +1059,20 @@ bool VkFrameRing::CreateImport(const int fd,
   }
   VkMemoryRequirements req{};
   f.GetBufferMemoryRequirements(device_, import.buffer, &req);
+  // Some devices want more memory than the buffer's size (V3D 256 bytes), and
+  // the dma-buf has no more.  Then only what is read.
+  const VkDeviceSize needed =
+      (end + kReadSize - 1) & ~VkDeviceSize{kReadSize - 1};
+  if (req.size > size && needed < size) {
+    f.DestroyBuffer(device_, import.buffer, nullptr);
+    import.buffer = VK_NULL_HANDLE;
+    buffer_info.size = needed;
+    rc = f.CreateBuffer(device_, &buffer_info, nullptr, &import.buffer);
+    if (rc != VK_SUCCESS) {
+      return false;
+    }
+    f.GetBufferMemoryRequirements(device_, import.buffer, &req);
+  }
   VkPhysicalDeviceMemoryProperties props{};
   f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
   const int32_t type =
@@ -1021,7 +1128,23 @@ bool VkFrameRing::CopyFrame(GstBuffer* buffer,
                             const GstVideoInfo& info,
                             Slot& slot,
                             Layout& layout) {
-  if (!InitStaging(slot)) {
+  const bool column = layout.kind == Kind::kColumn;
+  dmabuf_import::ColumnLayout columns;
+  std::array<size_t, 2> column_size{};
+  if (column) {
+    const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
+    columns = dmabuf_import::ColumnNv12Layout(
+        GST_VIDEO_INFO_WIDTH(&info), GST_VIDEO_INFO_HEIGHT(&info),
+        GST_VIDEO_TILE_Y_TILES(meta != nullptr
+                                   ? meta->stride[0]
+                                   : GST_VIDEO_INFO_PLANE_STRIDE(&info, 0)),
+        true);
+    for (size_t p = 0; p < 2; ++p) {
+      column_size[p] = static_cast<size_t>(columns.columns_width) *
+                       static_cast<size_t>(columns.rows[p]);
+    }
+  }
+  if (!InitStaging(slot, layout.kind, column_size[0] + column_size[1])) {
     return false;
   }
   GstVideoFrame frame;
@@ -1032,7 +1155,25 @@ bool VkFrameRing::CopyFrame(GstBuffer* buffer,
   const uint32_t cw = (width_ + 1) / 2;
   const uint32_t ch = (height_ + 1) / 2;
   size_t at = 0;
-  for (guint p = 0; p < GST_VIDEO_FRAME_N_PLANES(&frame); ++p) {
+  if (column) {
+    // As they are: the shader reads columns.
+    for (size_t p = 0; p < 2; ++p) {
+      const auto* from =
+          static_cast<const guint8*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, p));
+      const GstMapInfo& map = frame.map[frame.meta != nullptr ? p : 0];
+      if (from < map.data ||
+          map.size - static_cast<size_t>(from - map.data) < column_size[p]) {
+        gst_video_frame_unmap(&frame);
+        return false;
+      }
+      std::memcpy(slot.mapped + at, from, column_size[p]);
+      layout.start[p] = static_cast<uint32_t>(at);
+      at += column_size[p];
+    }
+    layout.y_stride = kColumnBytes * static_cast<uint32_t>(columns.rows[0]);
+    layout.uv_stride = kColumnBytes * static_cast<uint32_t>(columns.rows[1]);
+  }
+  for (guint p = 0; !column && p < GST_VIDEO_FRAME_N_PLANES(&frame); ++p) {
     const uint32_t row = p == 0 ? width_ : cw * layout.uv_step;
     const uint32_t rows = p == 0 ? height_ : ch;
     const size_t to_stride = Aligned(row);
@@ -1054,8 +1195,10 @@ bool VkFrameRing::CopyFrame(GstBuffer* buffer,
   if (layout.uv_step == 2) {
     layout.start[2] = layout.start[1];
   }
-  layout.y_stride = Aligned(width_);
-  layout.uv_stride = Aligned(cw * layout.uv_step);
+  if (!column) {
+    layout.y_stride = Aligned(width_);
+    layout.uv_stride = Aligned(cw * layout.uv_step);
+  }
   if (!logged_copy_) {
     logged_copy_ = true;
     ihs::log::info("[VideoPlayer] Vulkan: copying {} frames to the GPU",
@@ -1065,7 +1208,7 @@ bool VkFrameRing::CopyFrame(GstBuffer* buffer,
 }
 
 bool VkFrameRing::Convert(Slot& slot,
-                          VkBuffer source,
+                          const Source& source,
                           const Layout& layout,
                           const GstVideoColorimetry& color,
                           const dmabuf_import::Balance& balance,
@@ -1074,7 +1217,7 @@ bool VkFrameRing::Convert(Slot& slot,
   // first hue and used once compiled; until then the hue is left out.
   bool with_hue = false;
   VkPipeline pipeline =
-      PipelineFor(layout.uv_step == 2, balance.hue != 0.0f, &with_hue);
+      PipelineFor(layout.kind, balance.hue != 0.0f, &with_hue);
   if (pipeline == VK_NULL_HANDLE) {
     return false;
   }
@@ -1083,17 +1226,22 @@ bool VkFrameRing::Convert(Slot& slot,
     applied.hue = 0.0f;
   }
   auto& f = *fn_;
-  VkDescriptorBufferInfo frame{};
-  frame.buffer = source;
-  frame.range = VK_WHOLE_SIZE;
-  VkWriteDescriptorSet write{};
-  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  write.dstSet = slot.set;
-  write.dstBinding = 0;
-  write.descriptorCount = 1;
-  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  write.pBufferInfo = &frame;
-  f.UpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+  const std::array<VkDescriptorBufferInfo, 2> planes{{
+      {source.luma, 0, VK_WHOLE_SIZE},
+      {source.chroma, 0, VK_WHOLE_SIZE},
+  }};
+  std::array<VkWriteDescriptorSet, 2> writes{};
+  writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[0].dstSet = slot.set;
+  writes[0].dstBinding = 0;
+  writes[0].descriptorCount = 1;
+  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  writes[0].pBufferInfo = &planes[0];
+  writes[1] = writes[0];
+  writes[1].dstBinding = 2;
+  writes[1].pBufferInfo = &planes[1];
+  f.UpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()),
+                         writes.data(), 0, nullptr);
 
   std::array<float, 9> matrix{};
   std::array<float, 3> offset{};
@@ -1134,19 +1282,26 @@ bool VkFrameRing::Convert(Slot& slot,
 
   // The decoder wrote its memory outside Vulkan: take it over, and give it
   // back after.  A copy needs neither; submitting makes host writes visible.
-  VkBufferMemoryBarrier acquire{};
-  acquire.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-  acquire.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  acquire.srcQueueFamilyIndex = foreign_family_;
-  acquire.dstQueueFamilyIndex = queue_family_;
-  acquire.buffer = source;
-  acquire.size = VK_WHOLE_SIZE;
-  VkBufferMemoryBarrier release = acquire;
-  release.srcAccessMask = 0;
-  release.dstAccessMask = 0;
-  release.srcQueueFamilyIndex = queue_family_;
-  release.dstQueueFamilyIndex = foreign_family_;
-  const uint32_t buffers = held != nullptr ? 1 : 0;
+  std::array<VkBufferMemoryBarrier, 2> acquire{};
+  acquire[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+  acquire[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  acquire[0].srcQueueFamilyIndex = foreign_family_;
+  acquire[0].dstQueueFamilyIndex = queue_family_;
+  acquire[0].buffer = source.luma;
+  acquire[0].size = VK_WHOLE_SIZE;
+  acquire[1] = acquire[0];
+  acquire[1].buffer = source.chroma;
+  std::array<VkBufferMemoryBarrier, 2> release = acquire;
+  for (VkBufferMemoryBarrier& barrier : release) {
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = 0;
+    barrier.srcQueueFamilyIndex = queue_family_;
+    barrier.dstQueueFamilyIndex = foreign_family_;
+  }
+  uint32_t buffers = 0;
+  if (held != nullptr) {
+    buffers = source.chroma != source.luma ? 2 : 1;
+  }
 
   VkImageMemoryBarrier to_write{};
   to_write.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1162,7 +1317,7 @@ bool VkFrameRing::Convert(Slot& slot,
   to_write.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   f.CmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
-                       buffers, &acquire, 1, &to_write);
+                       buffers, acquire.data(), 1, &to_write);
 
   f.CmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
   f.CmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1182,7 +1337,7 @@ bool VkFrameRing::Convert(Slot& slot,
   to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   f.CmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
-                       buffers, &release, 1, &to_read);
+                       buffers, release.data(), 1, &to_read);
   if (f.EndCommandBuffer(slot.cmd) != VK_SUCCESS) {
     return false;
   }
