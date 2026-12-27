@@ -149,11 +149,23 @@ frame:
 
 One or two 1080p videos at 30 fps keep their size there.
 
-* The limits are in `convert_budget.h`; so far only the i.MX 8M Plus has one.
-  Other GPUs always convert at full size.
+On a Raspberry Pi 5 at 1280x1440, with `drm-kms-egl` and the same app:
+
+| Playing at 30 fps              | Converted at            | App, no limit | App    |
+| ------------------------------ | ----------------------- | ------------- | ------ |
+| Six 1080p                      | 1280x720                | 42 fps        | 60 fps |
+| Four 1080p                     | 1440x810                | 56 fps        | 60 fps |
+| One 2160p                      | 2880x1620               | 35 fps        | 48 fps |
+
+Up to three 1080p videos at 30 fps keep their size there.  The limit helps the
+app, not the decoder: H.264 is decoded on the CPU, and six 1080p videos still
+drop frames.
+
+* The limits are in `convert_budget.h`.  GPUs other than these two always
+  convert at full size.
 * `VIDEO_PLAYER_CONVERT_RATE` sets the limit by hand, in megapixels a second:
   the pixels written, plus a quarter of the pixels read.  The i.MX 8M Plus has
-  220.  `0` turns it off.
+  220, the Raspberry Pi 5 300.  `0` turns it off.
 * It needs ivi-homescreen 3.2.0 (ihs_shared ABI 1.27), which takes a texture
   that changes size.  On an older one videos stay at full size.
 * The Vulkan backends always convert at full size.
