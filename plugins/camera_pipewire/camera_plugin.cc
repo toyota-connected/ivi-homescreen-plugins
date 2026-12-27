@@ -132,7 +132,11 @@ std::shared_ptr<camera_stream> CameraPlugin::FindStream(
 
 ErrorOr<flutter::EncodableList> CameraPlugin::GetAvailableCameras() {
   flutter::EncodableList list;
-  const pipewire_graph& mgr = pipewire_graph::instance();
+  pipewire_graph& mgr = pipewire_graph::instance();
+  // The server may have started after the shell.
+  if (mgr.initialize() && !mgr.waitForFirstList()) {
+    ihs::log::error("[camera_plugin] PipeWire does not answer.");
+  }
 
   const auto cameras = mgr.getCameraNodes();
   for (auto camera : cameras) {

@@ -16,6 +16,8 @@
 
 #include "pipewire_graph.h"
 
+#include <algorithm>
+
 #include <cstring>
 #include "logging/logging.h"
 
@@ -64,6 +66,7 @@ void pipewire_graph::on_global_remove(void* data, const uint32_t id) {
     return;
   }
   auto* self = static_cast<pipewire_graph*>(data);
+  std::lock_guard lock(self->data_mutex_);
   self->nodes_.erase(id);
   self->node_ports_.erase(id);
   self->links_.erase(id);
@@ -83,6 +86,32 @@ void pipewire_graph::on_global_remove(void* data, const uint32_t id) {
       std::remove_if(self->all_nodes_.begin(), self->all_nodes_.end(),
                      [id](const NodeInfo& node) { return node.id == id; }),
       self->all_nodes_.end());
+}
+
+void pipewire_graph::on_core_done(void* data,
+                                  const uint32_t id,
+                                  const int seq) {
+  auto* self = static_cast<pipewire_graph*>(data);
+  if (id == PW_ID_CORE && seq == self->first_list_seq_) {
+    self->first_list_done_ = true;
+    pw_thread_loop_signal(self->pw_thread_loop_, false);
+  }
+}
+
+bool pipewire_graph::waitForFirstList() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_) {
+    return false;
+  }
+  pw_thread_loop_lock(pw_thread_loop_);
+  timespec deadline{};
+  pw_thread_loop_get_time(pw_thread_loop_, &deadline, kFirstListTimeoutNs);
+  while (!first_list_done_ &&
+         pw_thread_loop_timed_wait_full(pw_thread_loop_, &deadline) >= 0) {
+  }
+  const bool done = first_list_done_;
+  pw_thread_loop_unlock(pw_thread_loop_);
+  return done;
 }
 
 bool pipewire_graph::initialize() {
@@ -138,6 +167,22 @@ bool pipewire_graph::initialize() {
           };
           pw_registry_add_listener(pw_registry_, &registry_listener_,
                                    &registry_events, this);
+          // The server answers this once it has sent what it has now.
+          static pw_core_events core_events = {
+              .version = PW_VERSION_CORE_EVENTS,
+              .info = nullptr,
+              .done = on_core_done,
+              .ping = nullptr,
+              .error = nullptr,
+              .remove_id = nullptr,
+              .bound_id = nullptr,
+              .add_mem = nullptr,
+              .remove_mem = nullptr,
+              .bound_props = nullptr,
+          };
+          first_list_done_ = false;
+          pw_core_add_listener(pw_core_, &core_listener_, &core_events, this);
+          first_list_seq_ = pw_core_sync(pw_core_, PW_ID_CORE, 0);
         }
       }
     }
@@ -175,6 +220,11 @@ void pipewire_graph::shutdown() {
   // 2) Lock while destroying
   pw_thread_loop_lock(pw_thread_loop_);
   {
+    // Before what they listen to is gone.
+    spa_hook_remove(&registry_listener_);
+    spa_hook_remove(&core_listener_);
+    pw_proxy_destroy(reinterpret_cast<pw_proxy*>(pw_registry_));
+    pw_registry_ = nullptr;
     if (pw_core_) {
       pw_core_disconnect(pw_core_);
       pw_core_ = nullptr;
@@ -183,7 +233,6 @@ void pipewire_graph::shutdown() {
       pw_context_destroy(pw_context_);
       pw_context_ = nullptr;
     }
-    spa_hook_remove(&registry_listener_);
   }
   pw_thread_loop_unlock(pw_thread_loop_);
 
@@ -193,6 +242,17 @@ void pipewire_graph::shutdown() {
 
   // 4) De-init PipeWire
   pw_deinit();
+  {
+    // A new connection lists them again.
+    std::lock_guard data_lock(data_mutex_);
+    nodes_.clear();
+    node_ports_.clear();
+    links_.clear();
+    camera_nodes_.clear();
+    audio_nodes_.clear();
+    all_nodes_.clear();
+    active_links_.clear();
+  }
   initialized_ = false;
   ihs::log::info("[PipewireGraph] Shutdown completed");
 }
@@ -289,7 +349,7 @@ std::string pipewire_graph::getStringProperty(const spa_dict* props,
   return value ? std::string(value) : std::string();
 }
 
-const std::vector<NodeInfo>& pipewire_graph::getCameraNodes() const {
+std::vector<NodeInfo> pipewire_graph::getCameraNodes() const {
   std::lock_guard lock(data_mutex_);
   return camera_nodes_;
 }

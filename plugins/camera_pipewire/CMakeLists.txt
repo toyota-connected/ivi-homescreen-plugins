@@ -42,3 +42,7 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
         plugin_common
         plugin_common_glib
 )
+
+if (BUILD_UNIT_TESTS)
+    add_subdirectory(test/find_cameras)
+endif ()
