@@ -72,6 +72,18 @@ inline std::optional<uint32_t> ParseConvertRate(const std::string_view text) {
 //     303 (six 1080p at 1440x810):             app 59 fps, raster 5.2 ms
 //     311 (four 1080p):                        app 60 fps, raster 3.2 ms
 //     467 (six 1080p):                         app 57 fps, raster 12.6 ms
+//   V3D 4.2 (Raspberry Pi 4), Mesa 26.2.8, at 1280x1440, by load; where two
+//   figures are given, runs came out one way or the other:
+//      62 (two 1080p at 960x540):              app 60 fps
+//      69 (two 720p):                          app 60 fps
+//      78 (one 1080p):                         app 60 or 30 fps
+//      86 (two 1080p at 1280x720):             app 60 fps
+//      93 (three 1080p at 960x540):            app 60 or 45 fps
+//     104 (three 720p):                        app 60 fps
+//     138 (four 720p):                         app 39 fps
+//     156 (two 1080p):                         app 16 fps
+//   One 1080p frame takes so much of the GPU at once that the app misses its
+//   own; hence less than what several smaller videos would allow.
 // Unlisted GPUs have no limit.
 inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
                                          const std::string_view gl_renderer,
@@ -89,6 +101,7 @@ inline ConvertBudget ChooseConvertBudget(const std::string_view gl_vendor,
   static constexpr Known kKnown[] = {
       {"Vivante", "Vivante GC7000UL", {220, "measured for GC7000UL"}},
       {"Broadcom", "V3D 7.1", {300, "measured for V3D 7.1"}},
+      {"Broadcom", "V3D 4.2", {75, "measured for V3D 4.2"}},
       {"Mesa", "Mali-G52 r1 (Panfrost)", {320, "measured for Mali-G52 r1"}},
   };
   for (const auto& known : kKnown) {
