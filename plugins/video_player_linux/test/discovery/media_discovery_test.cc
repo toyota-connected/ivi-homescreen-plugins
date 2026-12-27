@@ -28,6 +28,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -277,6 +279,44 @@ TEST(MediaDiscovery, EndingDoesNotWaitForASourceThatNeverAnswers) {
   EXPECT_TRUE(answers.Wait(1, milliseconds(0)).empty());
 }
 
+// A probe abandoned once the clip's streams are known hung for good inside
+// GStreamer: gst_discoverer_stop() removes their pads while it holds the lock
+// that removing one takes.  When that is depends on the machine, so this ends
+// workers at many moments of a probe.
+TEST(MediaDiscovery, EndingAtAnyMomentOfAProbeDoesNotHang) {
+  // How long a whole probe takes here.
+  const auto start = steady_clock::now();
+  MediaInfo info;
+  ASSERT_TRUE(DiscoverMedia(kClip, info));
+  const auto whole = steady_clock::now() - start;
+
+  constexpr int kRounds = 200;
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool finished = false;
+  std::thread rounds([&] {
+    for (int i = 0; i < kRounds; ++i) {
+      Answers answers;
+      DiscoveryWorker worker(answers.Sink());
+      worker.Submit(1, kClip);
+      std::this_thread::sleep_for(whole * i / kRounds);
+    }
+    const std::lock_guard lock(mutex);
+    finished = true;
+    changed.notify_all();
+  });
+  {
+    std::unique_lock lock(mutex);
+    if (!changed.wait_for(lock, std::chrono::seconds(60),
+                          [&] { return finished; })) {
+      // The thread can neither be joined nor left behind.
+      std::cerr << "a worker hangs while it ends\n";
+      std::_Exit(1);
+    }
+  }
+  rounds.join();
+}
+
 TEST(MediaDiscovery, CancelAllDropsTheProbesAndKeepsTheWorker) {
   if (!HaveRtsp()) {
     GTEST_SKIP() << "no rtspsrc element";
@@ -316,10 +356,12 @@ TEST(MediaDiscovery, CancelAllCanBeCalledWithNothingToCancel) {
 }  // namespace video_player_linux
 
 // GStreamer does not free the result it was filling in when a probe is
-// stopped part-way (about 400 bytes each), which the two cancelling tests do.
+// stopped part-way (under 1 KB each), which the cancelling tests do.
 // NOLINTNEXTLINE(bugprone-reserved-identifier,readability-identifier-naming)
 extern "C" const char* __lsan_default_suppressions() {
-  return "leak:start_discovering\n";
+  return "leak:start_discovering\n"
+         "leak:gst_discoverer_discover_uri_async\n"
+         "leak:gst_bus_async_signal_func\n";
 }
 
 int main(int argc, char** argv) {
