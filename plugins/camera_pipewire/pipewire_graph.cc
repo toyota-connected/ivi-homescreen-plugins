@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 
 #include <cstring>
 #include <utility>
@@ -76,6 +77,17 @@ void pipewire_graph::on_global_remove(void* data, const uint32_t id) {
   self->nodes_.erase(id);
   self->node_ports_.erase(id);
   self->links_.erase(id);
+  // |id| may be a port's: ports are kept by their node's id.
+  for (auto& [node_id, ports] : self->node_ports_) {
+    ports.erase(
+        std::remove_if(ports.begin(), ports.end(),
+                       [id](const PortInfo& port) { return port.id == id; }),
+        ports.end());
+  }
+  self->active_links_.erase(
+      std::remove_if(self->active_links_.begin(), self->active_links_.end(),
+                     [id](const LinkInfo& link) { return link.id == id; }),
+      self->active_links_.end());
 
   // Rebuild filtered views efficiently
   self->camera_nodes_.erase(
@@ -373,8 +385,8 @@ void pipewire_graph::handlePortInfo(const uint32_t id,
   port.direction = getStringProperty(props, PW_KEY_PORT_DIRECTION);
   port.format = getStringProperty(props, PW_KEY_FORMAT_DSP);
 
-  if (const char* node_id_str = spa_dict_lookup(props, PW_KEY_NODE_ID)) {
-    port.node_id = std::stoul(node_id_str);
+  if (const auto node_id = getIdProperty(props, PW_KEY_NODE_ID)) {
+    port.node_id = *node_id;
     node_ports_[port.node_id].push_back(port);
   }
 
@@ -389,19 +401,12 @@ void pipewire_graph::handleLinkInfo(const uint32_t id,
   LinkInfo link{};
   link.id = id;
 
-  const char* output_node = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
-  const char* input_node = spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE);
-  const char* output_port = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_PORT);
-  const char* input_port = spa_dict_lookup(props, PW_KEY_LINK_INPUT_PORT);
-
-  if (output_node)
-    link.output_node_id = std::stoul(output_node);
-  if (input_node)
-    link.input_node_id = std::stoul(input_node);
-  if (output_port)
-    link.output_port_id = std::stoul(output_port);
-  if (input_port)
-    link.input_port_id = std::stoul(input_port);
+  link.output_node_id =
+      getIdProperty(props, PW_KEY_LINK_OUTPUT_NODE).value_or(0);
+  link.input_node_id = getIdProperty(props, PW_KEY_LINK_INPUT_NODE).value_or(0);
+  link.output_port_id =
+      getIdProperty(props, PW_KEY_LINK_OUTPUT_PORT).value_or(0);
+  link.input_port_id = getIdProperty(props, PW_KEY_LINK_INPUT_PORT).value_or(0);
 
   links_[id] = link;
   active_links_.push_back(link);
@@ -427,38 +432,73 @@ std::string pipewire_graph::getStringProperty(const spa_dict* props,
   return value ? std::string(value) : std::string();
 }
 
+std::optional<uint32_t> pipewire_graph::getIdProperty(const spa_dict* props,
+                                                      const char* key) {
+  const char* value = spa_dict_lookup(props, key);
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  const char* end = value + std::strlen(value);
+  uint32_t id = 0;
+  const auto [ptr, ec] = std::from_chars(value, end, id);
+  if (ec != std::errc() || ptr != end) {
+    return std::nullopt;
+  }
+  return id;
+}
+
 std::vector<NodeInfo> pipewire_graph::getCameraNodes() const {
   std::lock_guard lock(data_mutex_);
   return camera_nodes_;
 }
 
-const std::vector<NodeInfo>& pipewire_graph::getAudioNodes() const {
+std::vector<NodeInfo> pipewire_graph::getAudioNodes() const {
   std::lock_guard lock(data_mutex_);
   return audio_nodes_;
 }
 
-const std::vector<NodeInfo>& pipewire_graph::getAllNodes() const {
+std::vector<NodeInfo> pipewire_graph::getAllNodes() const {
   std::lock_guard lock(data_mutex_);
   return all_nodes_;
 }
 
-const NodeInfo* pipewire_graph::getNodeById(const uint32_t id) const {
+std::optional<NodeInfo> pipewire_graph::getNodeById(const uint32_t id) const {
   std::lock_guard lock(data_mutex_);
   const auto it = nodes_.find(id);
-  return (it != nodes_.end()) ? &it->second : nullptr;
+  if (it == nodes_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
 }
 
-const std::vector<PortInfo>& pipewire_graph::getPortsForNode(
+std::vector<PortInfo> pipewire_graph::getPortsForNode(
     const uint32_t node_id) const {
   std::lock_guard lock(data_mutex_);
   const auto it = node_ports_.find(node_id);
-  static const std::vector<PortInfo> empty_vector;
-  return (it != node_ports_.end()) ? it->second : empty_vector;
+  if (it == node_ports_.end()) {
+    return {};
+  }
+  return it->second;
 }
 
-const std::vector<LinkInfo>& pipewire_graph::getActiveLinks() const {
+std::vector<LinkInfo> pipewire_graph::getActiveLinks() const {
   std::lock_guard lock(data_mutex_);
   return active_links_;
+}
+
+size_t pipewire_graph::getNodeCount() const {
+  std::lock_guard lock(data_mutex_);
+  return nodes_.size();
+}
+
+size_t pipewire_graph::getCameraCount() const {
+  std::lock_guard lock(data_mutex_);
+  return camera_nodes_.size();
+}
+
+size_t pipewire_graph::getAudioCount() const {
+  std::lock_guard lock(data_mutex_);
+  return audio_nodes_.size();
 }
 
 void pipewire_graph::printDebugNodeInfo(const NodeInfo& node) {

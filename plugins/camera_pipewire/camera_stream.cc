@@ -559,18 +559,23 @@ void camera_stream::HandleProcess() {
 
     if (ret == 0 && on_image_frame && wants_image_frames &&
         wants_image_frames()) {
-      const int y_stride = width_;
-      const int u_stride = (width_ + 1) / 2;
-      const int v_stride = u_stride;
+      I420Frame frame;
+      frame.width = width_;
+      frame.height = height_;
+      frame.y_stride = width_;
+      frame.u_stride = (width_ + 1) / 2;
+      frame.v_stride = frame.u_stride;
       // An odd last row is converted as a pair.
       const size_t rows = (static_cast<size_t>(height_) + 1) / 2;
-      std::vector<uint8_t> y(y_stride * rows * 2);
-      std::vector<uint8_t> u(u_stride * rows);
-      std::vector<uint8_t> v(v_stride * rows);
-      YUY2ToI420Planes(in_ptr, in_stride, width_, height_, y.data(), y_stride,
-                       u.data(), u_stride, v.data(), v_stride);
-      on_image_frame(y.data(), y_stride, u.data(), u_stride, v.data(), v_stride,
-                     width_, height_, "I420");
+      frame.y.resize(static_cast<size_t>(frame.y_stride) * rows * 2);
+      frame.u.resize(static_cast<size_t>(frame.u_stride) * rows);
+      frame.v.resize(static_cast<size_t>(frame.v_stride) * rows);
+      YUY2ToI420Planes(in_ptr, in_stride, width_, height_, frame.y.data(),
+                       frame.y_stride, frame.u.data(), frame.u_stride,
+                       frame.v.data(), frame.v_stride);
+      // The pair's second row is not part of the picture.
+      frame.y.resize(static_cast<size_t>(frame.y_stride) * height_);
+      on_image_frame(std::move(frame));
     }
   } else {
     ret = decode_mjpeg(compressedData, compressedSize, next_buffer_.get(),

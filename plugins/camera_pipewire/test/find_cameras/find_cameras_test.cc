@@ -41,10 +41,12 @@ namespace {
 std::filesystem::path g_dir;  // NOLINT
 
 // A PipeWire daemon with no session manager, so it opens no hardware, and with
-// one node that says it is a camera.
+// one node that says it is a camera.  |modules| and |objects| are added to
+// its own.
 class Server {
  public:
-  Server() {
+  explicit Server(const std::string& modules = "",
+                  const std::string& objects = "") {
     const std::string conf = (g_dir / "pipewire.conf").string();
     std::ofstream(conf) << R"(
 context.properties = { core.daemon = true core.name = pipewire-0 }
@@ -58,10 +60,13 @@ context.modules = [
   { name = libpipewire-module-adapter }
   { name = libpipewire-module-metadata }
   { name = libpipewire-module-access }
+)" << modules << R"(
 ]
 context.objects = [ { factory = adapter args = {
   factory.name = support.null-audio-sink node.name = camera
-  media.class = Video/Source } } ]
+  media.class = Video/Source } }
+)" << objects << R"(
+]
 )";
     pid_ = fork();
     if (pid_ == 0) {
@@ -160,6 +165,91 @@ TEST(FindCameras, AgainWhenTheServerRestarts) {
   EXPECT_FALSE(graph.lost());
   EXPECT_TRUE(graph.waitForFirstList());
   EXPECT_EQ(graph.getCameraNodes().size(), 1U);
+}
+
+// What the server's command-line tools run, with this test's server.
+bool RunTool(const std::string& command) {
+  return std::system((command + " > /dev/null 2>&1").c_str()) == 0;
+}
+
+template <typename Done>
+bool WaitFor(Done done) {
+  for (int i = 0; i < 100 && !done(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return done();
+}
+
+// A sink with ports and a link between two of them; then the link goes, and
+// the ports are replaced.  Nothing else is done by the server, so what goes
+// is only what is removed.
+TEST(FindCameras, ForgetsPortsAndLinksThatGo) {
+  const Server server(R"({ name = libpipewire-module-link-factory })",
+                      R"({ factory = adapter args = {
+  factory.name = support.null-audio-sink node.name = sink
+  media.class = Audio/Sink audio.position = [ FL FR ] } })");
+  if (!Server::listening() || !RunTool("pw-cli --version") ||
+      !RunTool("pw-link --version")) {
+    GTEST_SKIP() << "no pipewire, pw-cli or pw-link to run";
+  }
+  pipewire_graph graph;
+  ASSERT_TRUE(graph.initialize());
+  ASSERT_TRUE(graph.waitForFirstList());
+  uint32_t sink = 0;
+  for (const auto& node : graph.getAllNodes()) {
+    if (node.name == "sink") {
+      sink = node.id;
+    }
+  }
+  ASSERT_NE(sink, 0U);
+  ASSERT_TRUE(graph.getNodeById(sink).has_value());
+  EXPECT_FALSE(graph.getNodeById(sink + 1000).has_value());
+
+  // What a session manager does: ports to play to, and their monitors.
+  const std::string format =
+      "format: { mediaType: audio, mediaSubtype: raw, format: F32P, "
+      "rate: 48000, channels: 2, position: [ FL, FR ] }";
+  const std::string set = "pw-cli s " + std::to_string(sink) + " PortConfig ";
+  ASSERT_TRUE(RunTool(set + "'{ direction: Input, mode: dsp, monitor: true, " +
+                      format + " }'"));
+  ASSERT_TRUE(WaitFor([&] { return graph.getPortsForNode(sink).size() == 4; }));
+
+  ASSERT_TRUE(RunTool("pw-link sink:monitor_FL sink:playback_FL"));
+  ASSERT_TRUE(WaitFor([&] { return graph.getActiveLinks().size() == 1; }));
+  ASSERT_TRUE(RunTool("pw-link -d sink:monitor_FL sink:playback_FL"));
+  EXPECT_TRUE(WaitFor([&] { return graph.getActiveLinks().empty(); }));
+
+  // Fewer ports, none of them the old ones.
+  ASSERT_TRUE(RunTool(set +
+                      "'{ direction: Input, mode: convert, monitor: false, " +
+                      format + " }'"));
+  EXPECT_TRUE(WaitFor([&] {
+    const auto ports = graph.getPortsForNode(sink);
+    return !ports.empty() && ports.size() < 4;
+  }));
+  EXPECT_EQ(graph.getNodeCount(), graph.getAllNodes().size());
+}
+
+TEST(FindCameras, TakesOnlyWholeIds) {
+  const spa_dict_item items[] = {
+      SPA_DICT_ITEM_INIT("id", "42"),
+      SPA_DICT_ITEM_INIT("zero", "0"),
+      SPA_DICT_ITEM_INIT("max", "4294967295"),
+      SPA_DICT_ITEM_INIT("too_big", "4294967296"),
+      SPA_DICT_ITEM_INIT("negative", "-1"),
+      SPA_DICT_ITEM_INIT("word", "camera"),
+      SPA_DICT_ITEM_INIT("trailing", "7x"),
+      SPA_DICT_ITEM_INIT("space", " 7"),
+      SPA_DICT_ITEM_INIT("empty", ""),
+  };
+  const spa_dict props = SPA_DICT_INIT_ARRAY(items);
+  EXPECT_EQ(pipewire_graph::getIdProperty(&props, "id"), 42U);
+  EXPECT_EQ(pipewire_graph::getIdProperty(&props, "zero"), 0U);
+  EXPECT_EQ(pipewire_graph::getIdProperty(&props, "max"), 4294967295U);
+  for (const char* key : {"too_big", "negative", "word", "trailing", "space",
+                          "empty", "missing"}) {
+    EXPECT_FALSE(pipewire_graph::getIdProperty(&props, key)) << key;
+  }
 }
 
 TEST(FindCameras, DoesNotHangOnASilentServer) {
