@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <GLES2/gl2.h>
 
@@ -95,16 +96,20 @@ class camera_stream {
   // returns its path, or nullopt, after logging, if it could not be saved.
   [[nodiscard]] std::optional<std::string> takePicture() const;
 
-  std::function<void(const uint8_t* y,
-                     int y_stride,
-                     const uint8_t* u_or_uv,
-                     int u_stride,
-                     const uint8_t* v,
-                     int v_stride,
-                     int width,
-                     int height,
-                     const char* raw)>
-      on_image_frame;
+  // A picture for the image stream, in I420.
+  struct I420Frame {
+    int width{};
+    int height{};
+    int y_stride{};
+    int u_stride{};
+    int v_stride{};
+    // |height| rows of Y, and (height + 1) / 2 rows of U and of V.
+    std::vector<uint8_t> y;
+    std::vector<uint8_t> u;
+    std::vector<uint8_t> v;
+  };
+  // Called on PipeWire's thread.
+  std::function<void(I420Frame frame)> on_image_frame;
   // Whether on_image_frame is to be called: the pictures are converted for it.
   // Read on PipeWire's thread.
   std::function<bool()> wants_image_frames;

@@ -130,6 +130,14 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
           -> std::unique_ptr<
               flutter::StreamHandlerError<flutter::EncodableValue>> {
         ihs::log::info("[camera_plugin] image_stream on_listen");
+        if (!CanPostToPlatformThread()) {
+          // Frames come on PipeWire's thread, and the sink is not to be used
+          // there.
+          return std::make_unique<
+              flutter::StreamHandlerError<flutter::EncodableValue>>(
+              "not_supported",
+              "This shell cannot run tasks on the platform thread.", nullptr);
+        }
         image_sink_ = std::move(sink);
         StartImageStream();  // start PipeWire or a test generator
         return nullptr;
@@ -141,6 +149,8 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
         ihs::log::info("[camera_plugin] image_stream on_cancel");
         StopImageStream();
         image_sink_.reset();
+        const std::lock_guard lock(image_mutex_);
+        pending_image_.reset();
         return nullptr;
       });
 
@@ -357,51 +367,10 @@ void CameraPlugin::Create(
       return image_stream_active_.load();
     };
 
-    new_camera->on_image_frame =
-        [this](const uint8_t* y, const int ys, const uint8_t* u_or_uv,
-               const int us, const uint8_t* v, const int vs, const int w,
-               const int h, const char* raw) {
-          if (!image_stream_active_ || !image_sink_)
-            return;
-
-          struct Payload {
-            CameraPlugin* self;
-            std::vector<uint8_t> y, u, v;
-            int ys, us, vs, w, h;
-            std::string raw;
-          };
-          auto up = std::make_unique<Payload>(Payload{
-              this,
-              std::vector<uint8_t>(y, y + ys * h),
-              std::vector<uint8_t>(u_or_uv, u_or_uv + us * ((h + 1) / 2)),
-              (v ? std::vector<uint8_t>(v, v + vs * ((h + 1) / 2))
-                 : std::vector<uint8_t>()),
-              ys,
-              us,
-              vs,
-              w,
-              h,
-              raw ? std::string(raw) : std::string("I420"),
-          });
-
-          // hand off to GLib; after release(), up no longer owns it
-          Payload* p = up.release();
-
-          g_main_context_invoke_full(
-              nullptr, G_PRIORITY_DEFAULT,
-              +[](gpointer data) -> gboolean {  // '+' forces C-function pointer
-                auto* P = static_cast<Payload*>(data);
-                if (P->self->image_sink_ && P->raw == "I420") {
-                  P->self->SendI420Frame(P->y.data(), P->ys, P->u.data(), P->us,
-                                         P->v.data(), P->vs, P->w, P->h);
-                }
-                return G_SOURCE_REMOVE;
-              },
-              p,
-              +[](gpointer data) {  // exact GDestroyNotify
-                delete static_cast<Payload*>(data);
-              });
-        };
+    new_camera->on_image_frame = [this, texture_id = new_camera->texture_id()](
+                                     camera_stream::I420Frame frame) {
+      OnImageFrame(texture_id, std::move(frame));
+    };
 
     if (new_camera->texture_id() < 0) {
       result(ErrorOr<int64_t>(FlutterError(
@@ -574,14 +543,54 @@ void CameraPlugin::StopImageStream() {
   image_stream_active_ = false;
 }
 
-void CameraPlugin::SendI420Frame(const uint8_t* y,
-                                 int y_stride,
-                                 const uint8_t* u,
-                                 int u_stride,
-                                 const uint8_t* v,
-                                 int v_stride,
-                                 int width,
-                                 int height) const {
+void CameraPlugin::OnImageFrame(const int64_t texture_id,
+                                camera_stream::I420Frame frame) {
+  if (!image_stream_active_ || ihs_pv_post_platform_task == nullptr) {
+    return;
+  }
+  bool post = false;
+  {
+    const std::lock_guard lock(image_mutex_);
+    post = !pending_image_.has_value();
+    pending_image_ = PendingImage{texture_id, std::move(frame)};
+  }
+  if (post) {
+    // As in OnChange: the token is not a pointer.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    ihs_pv_post_platform_task(&OnImageTask, reinterpret_cast<void*>(token_));
+  }
+}
+
+// static
+void CameraPlugin::OnImageTask(void* user_data) {
+  CameraPlugin* plugin = nullptr;
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    const auto it = g_plugins.find(reinterpret_cast<uintptr_t>(user_data));
+    if (it != g_plugins.end()) {
+      plugin = it->second;
+    }
+  }
+  // The plugin is destroyed on this thread, so it cannot go in between.
+  if (plugin) {
+    plugin->SendPendingImage();
+  }
+}
+
+void CameraPlugin::SendPendingImage() {
+  std::optional<PendingImage> pending;
+  {
+    const std::lock_guard lock(image_mutex_);
+    pending.swap(pending_image_);
+  }
+  // Not from a camera disposed of since.
+  if (pending && image_stream_active_ && image_sink_ &&
+      FindStream(pending->texture_id)) {
+    SendI420Frame(std::move(pending->frame));
+  }
+}
+
+void CameraPlugin::SendI420Frame(camera_stream::I420Frame frame) const {
   if (!image_sink_) {
     return;
   }
@@ -590,17 +599,14 @@ void CameraPlugin::SendI420Frame(const uint8_t* y,
   using flutter::EncodableMap;
   using flutter::EncodableValue;
 
-  // size math as size_t
-  const auto y_size =
-      static_cast<std::size_t>(y_stride) * static_cast<std::size_t>(height);
-  const auto u_size =
-      static_cast<std::size_t>(u_stride) * static_cast<std::size_t>(height / 2);
-  const auto v_size =
-      static_cast<std::size_t>(v_stride) * static_cast<std::size_t>(height / 2);
-
-  auto yv = std::vector<std::uint8_t>(y, y + y_size);
-  auto uvv = std::vector<std::uint8_t>(u, u + u_size);
-  auto vv = std::vector<std::uint8_t>(v, v + v_size);
+  const int width = frame.width;
+  const int height = frame.height;
+  const int y_stride = frame.y_stride;
+  const int u_stride = frame.u_stride;
+  const int v_stride = frame.v_stride;
+  auto yv = std::move(frame.y);
+  auto uvv = std::move(frame.u);
+  auto vv = std::move(frame.v);
 
   // EncodableValue number arm often expects 32- or 64-bit; use int32_t here.
   const auto w32 = static_cast<std::int32_t>(width);

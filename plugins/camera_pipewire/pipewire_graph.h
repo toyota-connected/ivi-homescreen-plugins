@@ -77,20 +77,24 @@ class pipewire_graph {
   [[nodiscard]] bool lost() const { return lost_; }
   void shutdown();
 
-  // Query methods - optimized for fast access
-  // A copy: PipeWire's thread changes the list.
+  // Copies, as PipeWire's thread changes the lists.
   std::vector<NodeInfo> getCameraNodes() const;
-  const std::vector<NodeInfo>& getAudioNodes() const;
-  const std::vector<NodeInfo>& getAllNodes() const;
+  std::vector<NodeInfo> getAudioNodes() const;
+  std::vector<NodeInfo> getAllNodes() const;
 
-  const NodeInfo* getNodeById(uint32_t id) const;
-  const std::vector<PortInfo>& getPortsForNode(uint32_t node_id) const;
-  const std::vector<LinkInfo>& getActiveLinks() const;
+  std::optional<NodeInfo> getNodeById(uint32_t id) const;
+  std::vector<PortInfo> getPortsForNode(uint32_t node_id) const;
+  std::vector<LinkInfo> getActiveLinks() const;
 
   // Statistics
-  size_t getNodeCount() const { return nodes_.size(); }
-  size_t getCameraCount() const { return camera_nodes_.size(); }
-  size_t getAudioCount() const { return audio_nodes_.size(); }
+  size_t getNodeCount() const;
+  size_t getCameraCount() const;
+  size_t getAudioCount() const;
+
+  // The id in |key|, if it holds one.  Does not throw: it runs on PipeWire's
+  // thread, where an exception would end the process.
+  static std::optional<uint32_t> getIdProperty(const spa_dict* props,
+                                               const char* key);
 
  private:
   // Registry event handlers
@@ -150,7 +154,7 @@ class pipewire_graph {
   std::unordered_map<uint32_t, std::vector<PortInfo>> node_ports_;
   std::unordered_map<uint32_t, LinkInfo> links_;
 
-  // Filtered views for fast iteration - stored as vectors of indices
+  // Filtered views for fast iteration.  All of these are under data_mutex_.
   std::vector<NodeInfo> camera_nodes_;
   std::vector<NodeInfo> audio_nodes_;
   std::vector<NodeInfo> all_nodes_;

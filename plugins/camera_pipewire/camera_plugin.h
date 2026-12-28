@@ -33,15 +33,6 @@ namespace camera_plugin {
 class CameraPlugin final : public flutter::Plugin, public CameraApi {
  public:
   static void RegisterWithRegistrar(flutter::PluginRegistrarDesktop* registrar);
-  void SendI420Frame(const uint8_t* y,
-                     int y_stride,
-                     const uint8_t* u,
-                     int u_stride,
-                     const uint8_t* v,
-                     int v_stride,
-                     int width,
-                     int height) const;
-
   CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
                flutter::BinaryMessenger* messenger);
 
@@ -158,9 +149,24 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
 
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
       image_channel_;
+  // Used on the platform thread only.
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> image_sink_;
   void StartImageStream();
   void StopImageStream();
+  // Called on PipeWire's thread: keeps the frame for the platform thread.
+  void OnImageFrame(int64_t texture_id, camera_stream::I420Frame frame);
+  static void OnImageTask(void* user_data);
+  void SendPendingImage();
+  void SendI420Frame(camera_stream::I420Frame frame) const;
+  // The newest frame not yet sent, and the texture of the camera it is from.
+  // A task to send it is posted when there is none, so a frame that comes
+  // before it runs takes the place of this one.
+  struct PendingImage {
+    int64_t texture_id;
+    camera_stream::I420Frame frame;
+  };
+  std::mutex image_mutex_;
+  std::optional<PendingImage> pending_image_;
 };
 }  // namespace camera_plugin
 
