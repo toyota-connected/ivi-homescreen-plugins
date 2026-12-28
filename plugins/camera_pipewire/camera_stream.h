@@ -30,8 +30,10 @@
 #include <flutter/texture_registrar.h>
 #include <pipewire/pipewire.h>
 
+#include "camera_modes.h"
+
 /**
- * CameraStream manages a single PipeWire MJPEG camera stream and its Flutter
+ * CameraStream manages a single PipeWire camera stream and its Flutter
  * texture.
  */
 class camera_stream {
@@ -41,13 +43,11 @@ class camera_stream {
    * @param plugin_registrar  A Flutter TextureRegistrar used to create and
    * update a Flutter texture.
    * @param camera_id The id of the camera
-   * @param width      Desired width of the MJPEG frames.
-   * @param height     Desired height of the MJPEG frames.
+   * @param mode      What to ask the camera for.
    */
   camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
                 std::string camera_id,
-                int width,
-                int height);
+                const CameraMode& mode);
 
   /**
    * Destructor. Automatically stops the camera stream if running.
@@ -105,6 +105,9 @@ class camera_stream {
                      int height,
                      const char* raw)>
       on_image_frame;
+  // Whether on_image_frame is to be called: the pictures are converted for it.
+  // Read on PipeWire's thread.
+  std::function<bool()> wants_image_frames;
 
  private:
   // PipeWire objects
@@ -128,21 +131,22 @@ class camera_stream {
   std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture;
   FlutterDesktopGpuSurfaceDescriptor descriptor{};
 
-  // Decoded buffer + sync
+  // The picture on show, RGB, under |frame_mutex_|, and the one PipeWire's
+  // thread is decoding.
   std::unique_ptr<uint8_t[]> decoded_buffer_;
-  std::mutex frame_mutex_;
+  std::unique_ptr<uint8_t[]> next_buffer_;
+  mutable std::mutex frame_mutex_;
   std::atomic<bool> new_frame_available_{false};
 
-  // Dimensions
-  int width_ = 640;
-  int height_ = 480;
+  const CameraMode mode_;
+  const int width_;
+  const int height_;
 
   // Private methods
   void HandleProcess();
 
   // Camera name
   std::string camera_id_;
-  std::string camera_output_format = "YUY2";
   // PipeWire callbacks (static => dispatch to instance)
   static void OnStreamStateChanged(void* data,
                                    pw_stream_state old_state,

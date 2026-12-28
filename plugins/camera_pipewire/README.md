@@ -9,7 +9,8 @@ libcamera instead; build one of the two.
 ## What it does
 
 - Lists the cameras PipeWire has.
-- Shows a live preview, at 640x480 and 30 frames a second.
+- Shows a live preview, in the size and at the rate the app asks for, or the
+  nearest the camera offers.
 - Pauses and resumes the preview.
 - Saves a picture from the preview as a JPEG file in the user's pictures
   directory.
@@ -21,6 +22,21 @@ and the preview does not go over to another camera.  Dispose of the camera
 then, and ask for the cameras again.  `CameraController` passes the error on
 since version 0.11.3+1 of the package `camera`.
 
+| `ResolutionPreset` | Size asked for |
+| --- | --- |
+| `low` | 320x240 |
+| `medium` | 640x480 |
+| `high` | 1280x720 |
+| `veryHigh` | 1920x1080 |
+| `ultraHigh` | 3840x2160 |
+| `max`, or none | the largest there is |
+
+A camera without that size gives the largest that fits in it, or else its
+smallest.  The size counts before the rate: a camera that has 1920x1080 at only 5
+frames a second gives that.  `fps` is 30 if the app does not say.  A picture has
+the size of the preview.  The image stream works only with YUY2, so for a size
+or rate the camera has only as MJPEG there is none.
+
 Recording a video is not implemented.  `startVideoRecording` and
 `stopVideoRecording` fail with the error `not_implemented`.
 
@@ -31,9 +47,9 @@ needs the development files of `libpipewire-0.3`, `glib-2.0` and `libjpeg`.
 
 ## Environment variables
 
-- `CAMERA_OUTPUT_FORMAT` is what to ask the camera for: `YUY2` (default) or
-  `MJPEG`.  The camera has to offer it at 640x480.  Without the variable the log
-  has an error about an unsupported value, which is harmless.
+- `CAMERA_OUTPUT_FORMAT` takes only `YUY2` or only `MJPEG` from the camera.
+  Without it the plugin takes the one that suits the size and rate, and YUY2 if
+  both do.
 
 ## Functional Test Case
 

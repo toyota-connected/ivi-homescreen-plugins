@@ -21,9 +21,12 @@
 #include <pipewire/pipewire.h>
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "camera_modes.h"
 
 struct NodeInfo {
   uint32_t id;
@@ -65,6 +68,10 @@ class pipewire_graph {
   // Waits until what the server had at initialize() is known.  That takes
   // milliseconds; a server that does not answer is given up on.
   bool waitForFirstList();
+  // What the camera with this node id offers.  Asks it, which does not start
+  // it, and waits like waitForFirstList().  Empty without an answer, or if
+  // there is no such camera.
+  std::optional<std::vector<CameraOffer>> getCameraOffers(uint32_t id);
   // Whether the server has gone since initialize().  To connect again, stop
   // what uses the connection, then shutdown() and initialize().
   [[nodiscard]] bool lost() const { return lost_; }
@@ -124,8 +131,14 @@ class pipewire_graph {
   static constexpr int64_t kFirstListTimeoutNs = SPA_NSEC_PER_SEC;
   // Under the thread loop's lock.
   spa_hook core_listener_{};
+  // The last sync the server was asked for and the last it has answered, which
+  // it does in order.
   int first_list_seq_ = 0;
   bool first_list_done_ = false;
+  std::optional<int> done_seq_;
+  // Waits, with the loop locked, until |done| or the time is up.
+  template <typename Done>
+  bool waitUntil(Done done);
   std::atomic<bool> lost_{false};
 
   // Optimized storage - separate containers for fast filtered access
