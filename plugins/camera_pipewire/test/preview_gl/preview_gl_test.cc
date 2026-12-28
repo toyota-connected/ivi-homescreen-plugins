@@ -16,7 +16,8 @@
 
 // Draws pictures with PreviewGl into a framebuffer of an OpenGL ES 2.0 context
 // without a window, reads them back and checks them against a conversion on
-// the CPU.  Skipped without an EGL display that offers such a context.
+// the CPU.  Skipped without an EGL display that offers such a context; the
+// dma-buf tests also without dma-buf import, or without /dev/udmabuf.
 
 #include "preview_gl.h"
 
@@ -25,6 +26,12 @@
 #include <cstring>
 #include <iostream>
 #include <vector>
+
+#include <fcntl.h>
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -149,24 +156,113 @@ void Reference(const int y, const int u, const int v, int* rgb) {
 // The GPU's arithmetic is not the CPU's integer one.
 constexpr int kTolerance = 3;
 
+// Not a power of two, and every pixel of a pair different from the other.
+constexpr int kWidth = 102;
+constexpr int kHeight = 37;
+
+// Where byte |column| of row |row| is, in rows of |stride| bytes.
+size_t Offset(const int row, const int stride, const int column) {
+  return static_cast<size_t>(row) * static_cast<size_t>(stride) +
+         static_cast<size_t>(column);
+}
+
+// A YUY2 picture of rows of |stride| bytes; |seed| makes another.
+std::vector<uint8_t> Yuy2(const int stride, const int seed) {
+  std::vector<uint8_t> yuy2(Offset(kHeight, stride, 0));
+  for (int row = 0; row < kHeight; ++row) {
+    for (int x = 0; x < kWidth; x += 2) {
+      uint8_t* p = &yuy2[Offset(row, stride, x * 2)];
+      const int r = row + seed;
+      p[0] = static_cast<uint8_t>(16 + (x * 7 + r * 3) % 220);   // Y0
+      p[1] = static_cast<uint8_t>((x * 5 + r * 11) % 256);       // U
+      p[2] = static_cast<uint8_t>(235 - (x * 3 + r * 5) % 220);  // Y1
+      p[3] = static_cast<uint8_t>((x * 13 + r * 2) % 256);       // V
+    }
+  }
+  return yuy2;
+}
+
+// The furthest a channel of |rgba| is from the CPU's conversion of |yuy2|.
+// -1 if an alpha is not 255.
+int Worst(const std::vector<uint8_t>& yuy2,
+          const int stride,
+          const std::vector<uint8_t>& rgba) {
+  int worst = 0;
+  for (int row = 0; row < kHeight; ++row) {
+    for (int x = 0; x < kWidth; ++x) {
+      const uint8_t* p = &yuy2[Offset(row, stride, (x & ~1) * 2)];
+      int want[3];
+      Reference(p[(x & 1) != 0 ? 2 : 0], p[1], p[3], want);
+      const uint8_t* got = &rgba[Offset(row, kWidth * 4, x * 4)];
+      for (int i = 0; i < 3; ++i) {
+        worst = std::max(worst, std::abs(got[i] - want[i]));
+      }
+      if (got[3] != 255) {
+        return -1;
+      }
+    }
+  }
+  return worst;
+}
+
+// A dma-buf of system memory, as V4L2's are, mapped for writing.
+class DmaBuf {
+ public:
+  explicit DmaBuf(const size_t size) {
+    const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    size_ = (size + page - 1) / page * page;
+    const int device = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (device < 0) {
+      return;
+    }
+    memfd_ = memfd_create("preview_gl_test", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    if (memfd_ >= 0 && ftruncate(memfd_, static_cast<off_t>(size_)) == 0 &&
+        fcntl(memfd_, F_ADD_SEALS, F_SEAL_SHRINK) == 0) {
+      udmabuf_create create{};
+      create.memfd = static_cast<__u32>(memfd_);
+      create.flags = UDMABUF_FLAGS_CLOEXEC;
+      create.offset = 0;
+      create.size = size_;
+      fd_ = ioctl(device, UDMABUF_CREATE, &create);
+    }
+    close(device);
+    if (fd_ >= 0) {
+      void* data =
+          mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, memfd_, 0);
+      data_ = data != MAP_FAILED ? static_cast<uint8_t*>(data) : nullptr;
+    }
+  }
+  ~DmaBuf() {
+    if (data_ != nullptr) {
+      munmap(data_, size_);
+    }
+    if (fd_ >= 0) {
+      close(fd_);
+    }
+    if (memfd_ >= 0) {
+      close(memfd_);
+    }
+  }
+  DmaBuf(const DmaBuf&) = delete;
+  DmaBuf& operator=(const DmaBuf&) = delete;
+
+  [[nodiscard]] bool ok() const { return data_ != nullptr; }
+  [[nodiscard]] int fd() const { return fd_; }
+  [[nodiscard]] uint8_t* data() const { return data_; }
+
+ private:
+  size_t size_{};
+  int memfd_{-1};
+  int fd_{-1};
+  uint8_t* data_{};
+};
+
 TEST(PreviewGl, ConvertsYuy2) {
   const Context context;
   if (!context.ok()) {
     GTEST_SKIP() << "no OpenGL ES 2.0 context without a window";
   }
-  // Not a power of two, and every pixel of a pair different from the other.
-  constexpr int kWidth = 102;
-  constexpr int kHeight = 37;
-  std::vector<uint8_t> yuy2(static_cast<size_t>(kWidth) * kHeight * 2);
-  for (int row = 0; row < kHeight; ++row) {
-    for (int x = 0; x < kWidth; x += 2) {
-      uint8_t* p = &yuy2[(static_cast<size_t>(row) * kWidth + x) * 2];
-      p[0] = static_cast<uint8_t>(16 + (x * 7 + row * 3) % 220);   // Y0
-      p[1] = static_cast<uint8_t>((x * 5 + row * 11) % 256);       // U
-      p[2] = static_cast<uint8_t>(235 - (x * 3 + row * 5) % 220);  // Y1
-      p[3] = static_cast<uint8_t>((x * 13 + row * 2) % 256);       // V
-    }
-  }
+  const auto yuy2 = Yuy2(kWidth * 2, 0);
   // What was tested: it differs from one board to the next.
   std::cout << "GL_RENDERER: "
             << reinterpret_cast<const char*>(glGetString(GL_RENDERER)) << "\n";
@@ -177,23 +273,57 @@ TEST(PreviewGl, ConvertsYuy2) {
   ASSERT_TRUE(preview.Draw(yuy2.data(), target.framebuffer()));
   ASSERT_TRUE(preview.Draw(yuy2.data(), target.framebuffer()));
   ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
-  const auto rgba = target.Read();
-
-  int worst = 0;
-  for (int row = 0; row < kHeight; ++row) {
-    for (int x = 0; x < kWidth; ++x) {
-      const uint8_t* p =
-          &yuy2[(static_cast<size_t>(row) * kWidth + (x & ~1)) * 2];
-      int want[3];
-      Reference(p[(x & 1) != 0 ? 2 : 0], p[1], p[3], want);
-      const uint8_t* got = &rgba[(static_cast<size_t>(row) * kWidth + x) * 4];
-      for (int i = 0; i < 3; ++i) {
-        worst = std::max(worst, std::abs(got[i] - want[i]));
-      }
-      ASSERT_EQ(got[3], 255);
-    }
-  }
+  const int worst = Worst(yuy2, kWidth * 2, target.Read());
+  EXPECT_GE(worst, 0) << "an alpha is not 255";
   EXPECT_LE(worst, kTolerance);
+  preview.Release();
+}
+
+TEST(PreviewGl, DrawsYuy2FromDmaBuf) {
+  const Context context;
+  if (!context.ok()) {
+    GTEST_SKIP() << "no OpenGL ES 2.0 context without a window";
+  }
+  if (!PreviewGl::CanImport()) {
+    GTEST_SKIP() << "no dma-buf import";
+  }
+  // Rows padded past their 204 bytes, as a camera may.
+  constexpr int kStride = 256;
+  const DmaBuf buffer(static_cast<size_t>(kStride) * kHeight);
+  if (!buffer.ok()) {
+    GTEST_SKIP() << "no /dev/udmabuf to make a dma-buf with";
+  }
+  const Target target(kWidth, kHeight);
+  ASSERT_TRUE(target.complete());
+  PreviewGl preview(CameraFormat::kYuy2, kWidth, kHeight);
+  // The buffer is written again between the pictures, as the camera does: the
+  // second shows what it holds then.
+  for (const int seed : {0, 17}) {
+    const auto yuy2 = Yuy2(kStride, seed);
+    std::memcpy(buffer.data(), yuy2.data(), yuy2.size());
+    ASSERT_TRUE(
+        preview.DrawDmaBuf({buffer.fd(), 0, kStride}, target.framebuffer()));
+    ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    const int worst = Worst(yuy2, kStride, target.Read());
+    EXPECT_GE(worst, 0) << "an alpha is not 255, picture " << seed;
+    EXPECT_LE(worst, kTolerance) << "picture " << seed;
+  }
+  preview.Release();
+}
+
+TEST(PreviewGl, RefusesDmaBufItCannotImport) {
+  const Context context;
+  if (!context.ok() || !PreviewGl::CanImport()) {
+    GTEST_SKIP() << "no dma-buf import";
+  }
+  const Target target(kWidth, kHeight);
+  ASSERT_TRUE(target.complete());
+  PreviewGl preview(CameraFormat::kYuy2, kWidth, kHeight);
+  // Not a dma-buf: the caller copies the picture instead.
+  EXPECT_FALSE(preview.DrawDmaBuf({-1, 0, kWidth * 2}, target.framebuffer()));
+  const auto yuy2 = Yuy2(kWidth * 2, 0);
+  EXPECT_TRUE(preview.Draw(yuy2.data(), target.framebuffer()));
+  EXPECT_LE(Worst(yuy2, kWidth * 2, target.Read()), kTolerance);
   preview.Release();
 }
 
