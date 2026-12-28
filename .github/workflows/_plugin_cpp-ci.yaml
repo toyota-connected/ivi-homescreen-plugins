@@ -26,6 +26,16 @@ on:
         type: string
         required: false
         default: ""
+      unit-tests:
+        description: "Whether to build and run the plugin's unit tests: the ctest tests named <name>_*"
+        type: boolean
+        required: false
+        default: false
+      skips-allowed:
+        description: "A regular expression of the tests (Suite.Test) that may be skipped.  Any other skip fails the job."
+        type: string
+        required: false
+        default: ""
 
 jobs:
   install:
@@ -284,6 +294,95 @@ jobs:
           category: "/language:${{matrix.language}}"
           checkout_path: ${{ github.workspace }}/plugins_source/
 
-  # TODO: add a `docs` job
+  test:
+    if: inputs.unit-tests
+    permissions:
+      contents: read
+    needs: install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
-  # TODO: add a `test` job
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugins_source
+          fetch-depth: 1
+          submodules: 'true'
+          persist-credentials: false
+      - name: 'ivi-homescreen setup'
+        uses: ./plugins_source/.github/actions/homescreen-build
+        with:
+          name: ${{ inputs.name }}
+          plugins-ref: ${{ github.sha }}
+          clang-version: ${{ inputs.clang-version }}
+          libcamera-enable: ${{ inputs.libcamera-enable }}
+          libcamera-version: ${{ inputs.libcamera-version }}
+          apt-packages: ${{ inputs.apt-packages }}
+
+      # After the setup has saved its cache, which stays without the tests.
+      - name: configure
+        working-directory: ${{github.workspace}}/build
+        run: |
+          cmake -D BUILD_UNIT_TESTS=ON .
+
+      # The plugin's tests only: the shell's own are built in its repository.
+      - name: build
+        working-directory: ${{github.workspace}}/build
+        env:
+          PLUGIN_NAME: ${{ inputs.name }}
+        run: |
+          targets=$(ninja -t targets all | sed -nE "s/^(${PLUGIN_NAME}_[A-Za-z0-9_]+_test): .*/\1/p" | sort -u)
+          if [ -z "${targets}" ]; then
+            echo "::error::No unit tests named ${PLUGIN_NAME}_*_test"
+            exit 1
+          fi
+          echo "${targets}"
+          ninja ${targets}
+
+      # No GPU: OpenGL is Mesa's, on the CPU.  Each test writes a report.
+      - name: test
+        working-directory: ${{github.workspace}}/build
+        env:
+          PLUGIN_NAME: ${{ inputs.name }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GTEST_OUTPUT: json:${{ runner.temp }}/test-results/
+        run: |
+          ctest -R "^${PLUGIN_NAME}_" --output-on-failure --no-tests=error
+
+      # A skipped test passes: one that cannot run here would pass unnoticed.
+      - name: skipped
+        if: always()
+        env:
+          SKIPS_ALLOWED: ${{ inputs.skips-allowed }}
+          RESULTS: ${{ runner.temp }}/test-results
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, re, sys
+          allowed = os.environ["SKIPS_ALLOWED"]
+          reports = sorted(glob.glob(os.path.join(os.environ["RESULTS"], "*.json")))
+          if not reports:
+              print("::error::No test reports")
+              sys.exit(1)
+          bad = 0
+          for report in reports:
+              for suite in json.load(open(report))["testsuites"]:
+                  for test in suite["testsuite"]:
+                      name = suite["name"] + "." + test["name"]
+                      if test.get("result") != "SKIPPED":
+                          continue
+                      if allowed and re.fullmatch(allowed, name):
+                          print(f"skipped, as allowed: {name}")
+                      else:
+                          print(f"::error::Skipped: {name}")
+                          bad += 1
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: ${{ runner.temp }}/test-results/
+
+  # TODO: add a `docs` job
