@@ -110,6 +110,32 @@ static int decode_mjpeg(const uint8_t* input,
   return 0;
 }
 
+// Copies the rows of a YUY2 picture without the padding at their ends.
+static int copy_yuy2(const uint8_t* input,
+                     size_t input_size,
+                     uint8_t* output,
+                     const int stride,
+                     const int width,
+                     const int height) {
+  const size_t row = static_cast<size_t>(width) * 2;
+  // The last row need not be padded.
+  if (const size_t expected_size =
+          static_cast<size_t>(stride) * (height - 1) + row;
+      stride < static_cast<int>(row) || input_size < expected_size) {
+    ihs::log::error("[copy_yuy2] {} bytes, {} a row, for {}x{}", input_size,
+                    stride, width, height);
+    return -1;
+  }
+  if (static_cast<size_t>(stride) == row) {
+    std::memcpy(output, input, row * height);
+    return 0;
+  }
+  for (int y = 0; y < height; ++y) {
+    std::memcpy(output + row * y, input + static_cast<size_t>(stride) * y, row);
+  }
+  return 0;
+}
+
 static int decode_yuy2(const uint8_t* input,
                        size_t input_size,
                        uint8_t* output,
@@ -173,28 +199,15 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
       mode_(mode),
       width_(static_cast<int>(mode.size.width)),
       height_(static_cast<int>(mode.size.height)),
+      preview_gl_(mode.format,
+                  static_cast<int>(mode.size.width),
+                  static_cast<int>(mode.size.height)),
       camera_id_(std::move(camera_id)) {
-  // Allocate RGB buffer for frames
-  const size_t bytes = static_cast<size_t>(width_) * height_ * 3;
+  // A picture as it is kept: YUY2, or RGB from MJPEG.
+  const size_t bytes = static_cast<size_t>(width_) * height_ *
+                       (mode_.format == CameraFormat::kYuy2 ? 2 : 3);
   decoded_buffer_ = std::make_unique<uint8_t[]>(bytes);
   next_buffer_ = std::make_unique<uint8_t[]>(bytes);
-
-  // Create the Flutter PixelBufferTexture
-  auto pixel_buffer_texture = std::make_unique<flutter::PixelBufferTexture>(
-      [this](size_t /*width*/,
-             size_t /*height*/) -> const FlutterDesktopPixelBuffer* {
-        static FlutterDesktopPixelBuffer pixel_buffer = {};
-        static std::mutex s_mutex;
-        std::lock_guard lock(s_mutex);
-
-        pixel_buffer.width = width_;
-        pixel_buffer.height = height_;
-        pixel_buffer.buffer = decoded_buffer_.get();
-
-        pixel_buffer.release_context = nullptr;
-        pixel_buffer.release_callback = nullptr;
-        return &pixel_buffer;
-      });
 
   registrar_->texture_registrar()->TextureMakeCurrent();
 
@@ -202,8 +215,6 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
 
   glGenTextures(1, &gl_texture_);
-  glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
 
   glBindTexture(GL_TEXTURE_2D, gl_texture_);
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -219,6 +230,10 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   if (auto status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
       status != GL_FRAMEBUFFER_COMPLETE) {
     ihs::log::error("[camera_plugin] framebufferStatus: 0x{:X}", status);
+  } else {
+    // Black until the first picture.
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
   }
 
   glFinish();
@@ -276,6 +291,7 @@ void camera_stream::ReleaseTexture() {
   if (gl_texture_ != 0 || framebuffer_ != 0) {
     // Without a context (the shell is shutting down) the objects go with it.
     if (textures->TextureMakeCurrent()) {
+      preview_gl_.Release();
       glDeleteFramebuffers(1, &framebuffer_);
       glDeleteTextures(1, &gl_texture_);
       textures->TextureClearCurrent();
@@ -554,8 +570,8 @@ void camera_stream::HandleProcess() {
 
   int ret = -1;
   if (mode_.format == CameraFormat::kYuy2) {
-    ret = decode_yuy2(compressedData, compressedSize, next_buffer_.get(),
-                      in_stride, width_, height_);
+    ret = copy_yuy2(compressedData, compressedSize, next_buffer_.get(),
+                    in_stride, width_, height_);
 
     if (ret == 0 && on_image_frame && wants_image_frames &&
         wants_image_frames()) {
@@ -583,35 +599,30 @@ void camera_stream::HandleProcess() {
   }
 
   if (ret == 0) {
+    bool drawn = false;
+    // The GL objects cannot be made: no picture will be shown.
+    bool broken = false;
     {
       std::lock_guard lock(frame_mutex_);
       decoded_buffer_.swap(next_buffer_);
       new_frame_available_ = true;
-      registrar_->texture_registrar()->TextureMakeCurrent();
-      glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
-      glViewport(0, 0, width_, height_);
-
-      glActiveTexture(GL_TEXTURE0);
-      glBindTexture(GL_TEXTURE_2D, gl_texture_);
-      glUniform1i(0, 0);
-      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                      GL_LINEAR_MIPMAP_LINEAR);
-
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width_, height_, 0, GL_RGB,
-                   GL_UNSIGNED_BYTE, decoded_buffer_.get());
-      glGenerateMipmap(GL_TEXTURE_2D);
-
-      glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-      registrar_->texture_registrar()->TextureClearCurrent();
-      registrar_->texture_registrar()->MarkTextureFrameAvailable(texture_id_);
+      auto* textures = registrar_->texture_registrar();
+      if (textures->TextureMakeCurrent()) {
+        drawn = preview_gl_.Draw(decoded_buffer_.get(), framebuffer_);
+        broken = !drawn;
+        textures->TextureClearCurrent();
+      } else {
+        ihs::log::error("[CameraStream] no context to draw a picture with.");
+      }
+      if (drawn) {
+        textures->MarkTextureFrameAvailable(texture_id_);
+      }
     }
-    ReportShown();
+    if (broken) {
+      ReportFailed("The preview cannot be drawn.");
+    } else if (drawn) {
+      ReportShown();
+    }
   } else {
     ihs::log::error("[CameraStream] a picture could not be decoded.");
   }
@@ -767,9 +778,18 @@ std::optional<std::string> camera_stream::takePicture() const {
       ihs::log::error("[camera_stream] takePicture: no picture yet");
       return std::nullopt;
     }
-    picture.assign(
-        decoded_buffer_.get(),
-        decoded_buffer_.get() + static_cast<size_t>(width_) * height_ * 3);
+    if (mode_.format == CameraFormat::kYuy2) {
+      const size_t row = static_cast<size_t>(width_) * 2;
+      picture.resize(static_cast<size_t>(width_) * height_ * 3);
+      if (decode_yuy2(decoded_buffer_.get(), row * height_, picture.data(),
+                      static_cast<int>(row), width_, height_) != 0) {
+        return std::nullopt;
+      }
+    } else {
+      picture.assign(
+          decoded_buffer_.get(),
+          decoded_buffer_.get() + static_cast<size_t>(width_) * height_ * 3);
+    }
   }
 
   const auto directory =

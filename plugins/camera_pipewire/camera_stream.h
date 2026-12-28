@@ -32,6 +32,7 @@
 #include <pipewire/pipewire.h>
 
 #include "camera_modes.h"
+#include "preview_gl.h"
 
 /**
  * CameraStream manages a single PipeWire camera stream and its Flutter
@@ -136,8 +137,8 @@ class camera_stream {
   std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture;
   FlutterDesktopGpuSurfaceDescriptor descriptor{};
 
-  // The picture on show, RGB, under |frame_mutex_|, and the one PipeWire's
-  // thread is decoding.
+  // The picture on show, under |frame_mutex_|, and the one PipeWire's thread
+  // is reading: YUY2 rows of width * 2 bytes, or for MJPEG, RGB.
   std::unique_ptr<uint8_t[]> decoded_buffer_;
   std::unique_ptr<uint8_t[]> next_buffer_;
   mutable std::mutex frame_mutex_;
@@ -146,6 +147,8 @@ class camera_stream {
   const CameraMode mode_;
   const int width_;
   const int height_;
+  // Draws the pictures into |gl_texture_|, with the texture context current.
+  PreviewGl preview_gl_;
 
   // Private methods
   void HandleProcess();

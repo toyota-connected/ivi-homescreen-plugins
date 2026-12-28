@@ -1,0 +1,225 @@
+/*
+ * Copyright 2026 Toyota Connected North America
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Draws pictures with PreviewGl into a framebuffer of an OpenGL ES 2.0 context
+// without a window, reads them back and checks them against a conversion on
+// the CPU.  Skipped without an EGL display that offers such a context.
+
+#include "preview_gl.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+
+#include <gtest/gtest.h>
+
+namespace {
+
+class Context {
+ public:
+  Context() {
+    const char* extensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    if (extensions != nullptr &&
+        std::strstr(extensions, "EGL_MESA_platform_surfaceless") != nullptr) {
+      display_ = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                       EGL_DEFAULT_DISPLAY, nullptr);
+    }
+    if (display_ == EGL_NO_DISPLAY) {
+      display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    }
+    if (display_ == EGL_NO_DISPLAY ||
+        eglInitialize(display_, nullptr, nullptr) != EGL_TRUE) {
+      display_ = EGL_NO_DISPLAY;
+      return;
+    }
+    eglBindAPI(EGL_OPENGL_ES_API);
+    // Any surface type: it draws to a framebuffer, and a display without
+    // windows has no configs for them.
+    const EGLint config_attributes[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                                        EGL_SURFACE_TYPE, 0, EGL_NONE};
+    EGLConfig config = nullptr;
+    EGLint count = 0;
+    if (eglChooseConfig(display_, config_attributes, &config, 1, &count) !=
+            EGL_TRUE ||
+        count == 0) {
+      return;
+    }
+    // ES 2.0, as the shell may give the plugin.
+    const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2,
+                                         EGL_NONE};
+    context_ =
+        eglCreateContext(display_, config, EGL_NO_CONTEXT, context_attributes);
+    if (context_ != EGL_NO_CONTEXT &&
+        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, context_) !=
+            EGL_TRUE) {
+      eglDestroyContext(display_, context_);
+      context_ = EGL_NO_CONTEXT;
+    }
+  }
+  ~Context() {
+    if (context_ != EGL_NO_CONTEXT) {
+      eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      eglDestroyContext(display_, context_);
+    }
+    if (display_ != EGL_NO_DISPLAY) {
+      eglTerminate(display_);
+    }
+  }
+  Context(const Context&) = delete;
+  Context& operator=(const Context&) = delete;
+  [[nodiscard]] bool ok() const { return context_ != EGL_NO_CONTEXT; }
+
+ private:
+  EGLDisplay display_{EGL_NO_DISPLAY};
+  EGLContext context_{EGL_NO_CONTEXT};
+};
+
+// An RGBA texture as the plugin gives Flutter, and a framebuffer to draw it.
+class Target {
+ public:
+  Target(const int width, const int height) : width_(width), height_(height) {
+    glGenTextures(1, &texture_);
+    glBindTexture(GL_TEXTURE_2D, texture_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffers(1, &framebuffer_);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           texture_, 0);
+    complete_ =
+        glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+  ~Target() {
+    glDeleteFramebuffers(1, &framebuffer_);
+    glDeleteTextures(1, &texture_);
+  }
+  Target(const Target&) = delete;
+  Target& operator=(const Target&) = delete;
+  [[nodiscard]] bool complete() const { return complete_; }
+  [[nodiscard]] GLuint framebuffer() const { return framebuffer_; }
+  // Row 0 first, as the texture holds them.
+  [[nodiscard]] std::vector<uint8_t> Read() const {
+    std::vector<uint8_t> rgba(static_cast<size_t>(width_) * height_ * 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return rgba;
+  }
+
+ private:
+  int width_;
+  int height_;
+  GLuint texture_{};
+  GLuint framebuffer_{};
+  bool complete_{false};
+};
+
+// BT.601, limited range, as decode_yuy2 does it.
+void Reference(const int y, const int u, const int v, int* rgb) {
+  const int c = y - 16;
+  const int d = u - 128;
+  const int e = v - 128;
+  rgb[0] = std::clamp((298 * c + 409 * e + 128) >> 8, 0, 255);
+  rgb[1] = std::clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255);
+  rgb[2] = std::clamp((298 * c + 516 * d + 128) >> 8, 0, 255);
+}
+
+// The GPU's arithmetic is not the CPU's integer one.
+constexpr int kTolerance = 3;
+
+TEST(PreviewGl, ConvertsYuy2) {
+  const Context context;
+  if (!context.ok()) {
+    GTEST_SKIP() << "no OpenGL ES 2.0 context without a window";
+  }
+  // Not a power of two, and every pixel of a pair different from the other.
+  constexpr int kWidth = 102;
+  constexpr int kHeight = 37;
+  std::vector<uint8_t> yuy2(static_cast<size_t>(kWidth) * kHeight * 2);
+  for (int row = 0; row < kHeight; ++row) {
+    for (int x = 0; x < kWidth; x += 2) {
+      uint8_t* p = &yuy2[(static_cast<size_t>(row) * kWidth + x) * 2];
+      p[0] = static_cast<uint8_t>(16 + (x * 7 + row * 3) % 220);   // Y0
+      p[1] = static_cast<uint8_t>((x * 5 + row * 11) % 256);       // U
+      p[2] = static_cast<uint8_t>(235 - (x * 3 + row * 5) % 220);  // Y1
+      p[3] = static_cast<uint8_t>((x * 13 + row * 2) % 256);       // V
+    }
+  }
+  // What was tested: it differs from one board to the next.
+  std::cout << "GL_RENDERER: "
+            << reinterpret_cast<const char*>(glGetString(GL_RENDERER)) << "\n";
+  const Target target(kWidth, kHeight);
+  ASSERT_TRUE(target.complete());
+  PreviewGl preview(CameraFormat::kYuy2, kWidth, kHeight);
+  // A second picture over the first: the storage is kept.
+  ASSERT_TRUE(preview.Draw(yuy2.data(), target.framebuffer()));
+  ASSERT_TRUE(preview.Draw(yuy2.data(), target.framebuffer()));
+  ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+  const auto rgba = target.Read();
+
+  int worst = 0;
+  for (int row = 0; row < kHeight; ++row) {
+    for (int x = 0; x < kWidth; ++x) {
+      const uint8_t* p =
+          &yuy2[(static_cast<size_t>(row) * kWidth + (x & ~1)) * 2];
+      int want[3];
+      Reference(p[(x & 1) != 0 ? 2 : 0], p[1], p[3], want);
+      const uint8_t* got = &rgba[(static_cast<size_t>(row) * kWidth + x) * 4];
+      for (int i = 0; i < 3; ++i) {
+        worst = std::max(worst, std::abs(got[i] - want[i]));
+      }
+      ASSERT_EQ(got[3], 255);
+    }
+  }
+  EXPECT_LE(worst, kTolerance);
+  preview.Release();
+}
+
+TEST(PreviewGl, CopiesRgb) {
+  const Context context;
+  if (!context.ok()) {
+    GTEST_SKIP() << "no OpenGL ES 2.0 context without a window";
+  }
+  constexpr int kWidth = 63;
+  constexpr int kHeight = 21;
+  std::vector<uint8_t> rgb(static_cast<size_t>(kWidth) * kHeight * 3);
+  for (size_t i = 0; i < rgb.size(); ++i) {
+    rgb[i] = static_cast<uint8_t>((i * 37) % 256);
+  }
+  const Target target(kWidth, kHeight);
+  ASSERT_TRUE(target.complete());
+  PreviewGl preview(CameraFormat::kMjpeg, kWidth, kHeight);
+  ASSERT_TRUE(preview.Draw(rgb.data(), target.framebuffer()));
+  ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+  const auto rgba = target.Read();
+  for (size_t p = 0; p < static_cast<size_t>(kWidth) * kHeight; ++p) {
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_EQ(rgba[p * 4 + i], rgb[p * 3 + i]) << "pixel " << p;
+    }
+  }
+  preview.Release();
+}
+
+}  // namespace
