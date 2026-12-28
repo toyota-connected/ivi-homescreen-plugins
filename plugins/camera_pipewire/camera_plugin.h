@@ -90,7 +90,8 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
 
  private:
   flutter::TextureRegistrar* texture_registrar_{};
-  bool image_stream_active_ = false;
+  // Read on PipeWire's thread.
+  std::atomic<bool> image_stream_active_{false};
 
   struct preview {
     bool is_initialized{};
@@ -129,6 +130,11 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
 
   // Connects to PipeWire if there is no connection, or if its server has gone.
   bool Connect();
+
+  // What to ask the camera for, from what the app wants and what it offers.
+  // Empty if it offers nothing that can be shown.
+  std::optional<CameraMode> ChooseMode(const std::string& camera_id,
+                                       const PlatformMediaSettings& settings);
 
   // What a stream reported on PipeWire's thread.
   struct Change {

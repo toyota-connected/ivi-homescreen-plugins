@@ -16,7 +16,11 @@
 
 #include "camera_plugin.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -267,14 +271,91 @@ ErrorOr<flutter::EncodableList> CameraPlugin::GetAvailableCameras() {
   return ErrorOr<flutter::EncodableList>(std::move(list));
 }
 
+std::optional<CameraMode> CameraPlugin::ChooseMode(
+    const std::string& camera_id,
+    const PlatformMediaSettings& settings) {
+  CameraWish wish;
+  switch (settings.resolution_preset()) {
+    case PlatformResolutionPreset::low:
+      wish.size = CameraSize{320, 240};
+      break;
+    case PlatformResolutionPreset::medium:
+      wish.size = CameraSize{640, 480};
+      break;
+    case PlatformResolutionPreset::high:
+      wish.size = CameraSize{1280, 720};
+      break;
+    case PlatformResolutionPreset::veryHigh:
+      wish.size = CameraSize{1920, 1080};
+      break;
+    case PlatformResolutionPreset::ultraHigh:
+      wish.size = CameraSize{3840, 2160};
+      break;
+    case PlatformResolutionPreset::max:
+      break;
+  }
+  if (const int64_t* fps = settings.frames_per_second();
+      fps != nullptr && *fps > 0) {
+    wish.fps = static_cast<double>(std::min<int64_t>(*fps, 1000));
+  }
+  if (const char* format = std::getenv("CAMERA_OUTPUT_FORMAT");
+      format != nullptr && *format != '\0') {
+    if (std::strcmp(format, "YUY2") == 0) {
+      wish.format = CameraFormat::kYuy2;
+    } else if (std::strcmp(format, "MJPEG") == 0) {
+      wish.format = CameraFormat::kMjpeg;
+    } else {
+      ihs::log::error(
+          "[camera_plugin] CAMERA_OUTPUT_FORMAT is {}: not YUY2 or "
+          "MJPEG, so it is ignored",
+          format);
+    }
+  }
+  if (registrar_->texture_registrar()->TextureMakeCurrent()) {
+    GLint limit = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+    registrar_->texture_registrar()->TextureClearCurrent();
+    if (limit > 0) {
+      wish.limit = static_cast<uint32_t>(limit);
+    }
+  }
+
+  std::optional<std::vector<CameraOffer>> offers;
+  uint32_t id = 0;
+  const char* const end = camera_id.data() + camera_id.size();
+  auto& mgr = pipewire_graph::instance();
+  if (const auto parsed = std::from_chars(camera_id.data(), end, id);
+      parsed.ec == std::errc() && parsed.ptr == end && Connect() &&
+      mgr.waitForFirstList()) {
+    offers = mgr.getCameraOffers(id);
+  }
+  if (!offers) {
+    // Not there, or no answer: initialize() finds out which.
+    CameraMode mode;
+    mode.format = wish.format.value_or(CameraFormat::kYuy2);
+    return mode;
+  }
+  return ChooseCameraMode(*offers, wish);
+}
+
 void CameraPlugin::Create(
     const std::string& camera_id,
-    const PlatformMediaSettings& /*settings*/,
+    const PlatformMediaSettings& settings,
     const std::function<void(ErrorOr<int64_t> reply)> result) {
   ihs::log::debug("[camera_plugin] create camera_id: {}", camera_id);
   if (CameraId_CameraStream.find(camera_id) == CameraId_CameraStream.end()) {
+    const auto mode = ChooseMode(camera_id, settings);
+    if (!mode) {
+      result(ErrorOr<int64_t>(
+          FlutterError("unsupported_format",
+                       "The camera offers no format that can be shown.")));
+      return;
+    }
     auto new_camera =
-        std::make_shared<camera_stream>(registrar_, camera_id, 640, 480);
+        std::make_shared<camera_stream>(registrar_, camera_id, *mode);
+    new_camera->wants_image_frames = [this] {
+      return image_stream_active_.load();
+    };
 
     new_camera->on_image_frame =
         [this](const uint8_t* y, const int ys, const uint8_t* u_or_uv,

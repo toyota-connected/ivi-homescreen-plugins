@@ -16,6 +16,7 @@
 
 add_executable(camera_pipewire_find_cameras_test
         find_cameras_test.cc
+        ../../camera_modes.cc
         ../../pipewire_graph.cc
 )
 # The include path only: linking platform_homescreen takes the whole shell.

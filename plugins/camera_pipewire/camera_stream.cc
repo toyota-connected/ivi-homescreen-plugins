@@ -113,19 +113,23 @@ static int decode_mjpeg(const uint8_t* input,
 static int decode_yuy2(const uint8_t* input,
                        size_t input_size,
                        uint8_t* output,
+                       const int stride,
                        const int width,
                        const int height) {
-  if (const size_t expected_size = width * height * 2;
-      input_size < expected_size) {
-    ihs::log::error("[decode_yuy2] input size too small: {} < {}", input_size,
-                    expected_size);
+  const size_t row = static_cast<size_t>(width) * 2;
+  // The last row need not be padded.
+  if (const size_t expected_size =
+          static_cast<size_t>(stride) * (height - 1) + row;
+      stride < static_cast<int>(row) || input_size < expected_size) {
+    ihs::log::error("[decode_yuy2] {} bytes, {} a row, for {}x{}", input_size,
+                    stride, width, height);
     return -1;
   }
 
-  const uint8_t* in = input;
   uint8_t* out = output;
 
   for (int y = 0; y < height; ++y) {
+    const uint8_t* in = input + static_cast<size_t>(stride) * y;
     for (int x = 0; x < width; x += 2) {
       // Read 4 bytes: Y0 U Y1 V
       const uint8_t y0 = *in++;
@@ -164,15 +168,16 @@ static int decode_yuy2(const uint8_t* input,
 //------------------------------------------------------------------------------
 camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
                              std::string camera_id,
-                             const int width,
-                             const int height)
+                             const CameraMode& mode)
     : registrar_(plugin_registrar),
-      width_(width),
-      height_(height),
+      mode_(mode),
+      width_(static_cast<int>(mode.size.width)),
+      height_(static_cast<int>(mode.size.height)),
       camera_id_(std::move(camera_id)) {
   // Allocate RGB buffer for frames
-  decoded_buffer_.reset(new uint8_t[width_ * height_ * 3]);
-  std::memset(decoded_buffer_.get(), 0, width_ * height_ * 3);
+  const size_t bytes = static_cast<size_t>(width_) * height_ * 3;
+  decoded_buffer_ = std::make_unique<uint8_t[]>(bytes);
+  next_buffer_ = std::make_unique<uint8_t[]>(bytes);
 
   // Create the Flutter PixelBufferTexture
   auto pixel_buffer_texture = std::make_unique<flutter::PixelBufferTexture>(
@@ -205,7 +210,7 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, nullptr);
   glBindTexture(GL_TEXTURE_2D, 0);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
@@ -224,10 +229,10 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   descriptor = {
       .struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor),
       .handle = &gl_texture_,
-      .width = static_cast<size_t>(width),
-      .height = static_cast<size_t>(height),
-      .visible_width = static_cast<size_t>(width),
-      .visible_height = static_cast<size_t>(height),
+      .width = static_cast<size_t>(width_),
+      .height = static_cast<size_t>(height_),
+      .visible_width = static_cast<size_t>(width_),
+      .visible_height = static_cast<size_t>(height_),
       .format = kFlutterDesktopPixelFormatRGBA8888,
       .release_callback = [](void* /* release_context */) {},
       .release_context = this,
@@ -341,56 +346,37 @@ bool camera_stream::Start(const std::string& camera_id) {
 
     pw_stream_add_listener(pw_stream_, &stream_listener_, &streamEvents, this);
 
-    // For example, request an MJPEG format or any other video format
-    // building an SPA_POD with resolution, etc. This is just a stub:
-
-    // Build the SPA format param
-    std::vector<uint8_t> pod_buffer(1024);
-    auto builder = ((struct spa_pod_builder){
-        (pod_buffer.data()),
-        (static_cast<unsigned int>(pod_buffer.size())),
-        0,
-        {},
-        {}});
-    spa_rectangle rect = {static_cast<uint32_t>(width_),
-                          static_cast<uint32_t>(height_)};
-    spa_fraction fps = {30, 1};
-
-    const spa_pod* params[1];
-
-    const char* env_value = std::getenv("CAMERA_OUTPUT_FORMAT");
-    if (std::string format_env = env_value ? env_value : "";
-        format_env == "MJPEG") {
-      camera_output_format = "MJPEG";
-    } else if (format_env == "YUY2") {
-      camera_output_format = "YUY2";
+    // The one mode that was chosen from what the camera offers.
+    std::array<uint8_t, 1024> pod_buffer{};
+    spa_pod_builder builder{};
+    spa_pod_builder_init(&builder, pod_buffer.data(),
+                         static_cast<uint32_t>(pod_buffer.size()));
+    const spa_rectangle size = {mode_.size.width, mode_.size.height};
+    spa_pod_frame frame{};
+    spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_Format,
+                                SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(&builder, SPA_FORMAT_mediaType,
+                        SPA_POD_Id(SPA_MEDIA_TYPE_video), 0);
+    if (mode_.format == CameraFormat::kMjpeg) {
+      spa_pod_builder_add(&builder, SPA_FORMAT_mediaSubtype,
+                          SPA_POD_Id(SPA_MEDIA_SUBTYPE_mjpg), 0);
     } else {
-      ihs::log::error(
-          "CAMERA_OUTPUT_FORMAT is set to an unsupported value ('{}'). "
-          "Supported values: MJPEG, YUY2. Defaulting to YUY2.",
-          format_env);
-      camera_output_format = "YUY2";
+      spa_pod_builder_add(
+          &builder, SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+          SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_YUY2), 0);
     }
-
-    ihs::log::debug("[CameraStream] camera_output_format is set to {}",
-                    camera_output_format);
-
-    if (camera_output_format == "MJPEG") {
-      params[0] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
-          &builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-          SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-          SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_mjpg),
-          SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&rect),
-          SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps)));
-    } else if (camera_output_format == "YUY2") {
-      params[0] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
-          &builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-          SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-          SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-          SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_YUY2),
-          SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&rect),
-          SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps)));
+    spa_pod_builder_add(&builder, SPA_FORMAT_VIDEO_size,
+                        SPA_POD_Rectangle(&size), 0);
+    if (mode_.rate) {
+      const spa_fraction rate = {mode_.rate->num, mode_.rate->denom};
+      spa_pod_builder_add(&builder, SPA_FORMAT_VIDEO_framerate,
+                          SPA_POD_Fraction(&rate), 0);
     }
+    const spa_pod* params[1] = {
+        static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &frame))};
+    ihs::log::info("[CameraStream] camera {}: {} {}x{} at {:.2f}", camera_id,
+                   mode_.format == CameraFormat::kMjpeg ? "MJPEG" : "YUY2",
+                   width_, height_, mode_.rate ? mode_.rate->value() : 0.0);
 
     // Actually connect the stream
     ihs::log::debug("[CameraStream] connecting to camera_id: {}", camera_id);
@@ -566,39 +552,35 @@ void camera_stream::HandleProcess() {
           ? spa_buf->datas[0].chunk->stride
           : (width_ * 2);  // YUY2 is 2 bytes per pixel
 
-  if (!decoded_buffer_) {
-    decoded_buffer_.reset(new uint8_t[width_ * height_ * 3]);
-  }
-
   int ret = -1;
-  if (camera_output_format == "YUY2") {
-    ret = decode_yuy2(compressedData, compressedSize, decoded_buffer_.get(),
-                      width_, height_);
+  if (mode_.format == CameraFormat::kYuy2) {
+    ret = decode_yuy2(compressedData, compressedSize, next_buffer_.get(),
+                      in_stride, width_, height_);
 
-    const int y_stride = width_;
-    const int u_stride = width_ / 2;
-    const int v_stride = width_ / 2;
-    std::vector<uint8_t> y(static_cast<size_t>(y_stride) * height_);
-    std::vector<uint8_t> u(static_cast<size_t>(u_stride) * (height_ / 2));
-    std::vector<uint8_t> v(static_cast<size_t>(v_stride) * (height_ / 2));
-
-    YUY2ToI420Planes(in_ptr, in_stride, width_, height_, y.data(), y_stride,
-                     u.data(), u_stride, v.data(), v_stride);
-
-    if (on_image_frame) {
+    if (ret == 0 && on_image_frame && wants_image_frames &&
+        wants_image_frames()) {
+      const int y_stride = width_;
+      const int u_stride = (width_ + 1) / 2;
+      const int v_stride = u_stride;
+      // An odd last row is converted as a pair.
+      const size_t rows = (static_cast<size_t>(height_) + 1) / 2;
+      std::vector<uint8_t> y(y_stride * rows * 2);
+      std::vector<uint8_t> u(u_stride * rows);
+      std::vector<uint8_t> v(v_stride * rows);
+      YUY2ToI420Planes(in_ptr, in_stride, width_, height_, y.data(), y_stride,
+                       u.data(), u_stride, v.data(), v_stride);
       on_image_frame(y.data(), y_stride, u.data(), u_stride, v.data(), v_stride,
                      width_, height_, "I420");
     }
-  } else if (camera_output_format == "MJPEG") {
-    ret = decode_mjpeg(compressedData, compressedSize, decoded_buffer_.get(),
-                       width_, height_);
   } else {
-    ihs::log::debug("camera_output_format {}", camera_output_format);
+    ret = decode_mjpeg(compressedData, compressedSize, next_buffer_.get(),
+                       width_, height_);
   }
 
   if (ret == 0) {
     {
       std::lock_guard lock(frame_mutex_);
+      decoded_buffer_.swap(next_buffer_);
       new_frame_available_ = true;
       registrar_->texture_registrar()->TextureMakeCurrent();
       glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
@@ -626,7 +608,7 @@ void camera_stream::HandleProcess() {
     }
     ReportShown();
   } else {
-    ihs::log::error("[CameraStream] mjpeg decode failed.");
+    ihs::log::error("[CameraStream] a picture could not be decoded.");
   }
   pw_stream_queue_buffer(pw_stream_, buf);
 }
@@ -773,9 +755,16 @@ void camera_stream::ResumeStream() const {
   pw_thread_loop_unlock(loop);
 }
 std::optional<std::string> camera_stream::takePicture() const {
-  if (!decoded_buffer_) {
-    ihs::log::error("[camera_stream] takePicture: no frame yet");
-    return std::nullopt;
+  std::vector<uint8_t> picture;
+  {
+    const std::lock_guard lock(frame_mutex_);
+    if (!shown_) {
+      ihs::log::error("[camera_stream] takePicture: no picture yet");
+      return std::nullopt;
+    }
+    picture.assign(
+        decoded_buffer_.get(),
+        decoded_buffer_.get() + static_cast<size_t>(width_) * height_ * 3);
   }
 
   const auto directory =
@@ -801,7 +790,7 @@ std::optional<std::string> camera_stream::takePicture() const {
   }
   file->Release();  // |out| owns the descriptor now
 
-  bool saved = write_jpeg(out, decoded_buffer_.get(), width_, height_, 90);
+  bool saved = write_jpeg(out, picture.data(), width_, height_, 90);
   if (fclose(out) != 0) {
     saved = false;
   }

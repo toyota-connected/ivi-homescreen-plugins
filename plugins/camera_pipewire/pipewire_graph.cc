@@ -20,6 +20,11 @@
 #include <cerrno>
 
 #include <cstring>
+#include <utility>
+
+#include <pipewire/node.h>
+#include <spa/param/param.h>
+
 #include "logging/logging.h"
 
 pipewire_graph& pipewire_graph::instance() {
@@ -93,10 +98,14 @@ void pipewire_graph::on_core_done(void* data,
                                   const uint32_t id,
                                   const int seq) {
   auto* self = static_cast<pipewire_graph*>(data);
-  if (id == PW_ID_CORE && seq == self->first_list_seq_) {
-    self->first_list_done_ = true;
-    pw_thread_loop_signal(self->pw_thread_loop_, false);
+  if (id != PW_ID_CORE) {
+    return;
   }
+  self->done_seq_ = seq;
+  if (seq == self->first_list_seq_) {
+    self->first_list_done_ = true;
+  }
+  pw_thread_loop_signal(self->pw_thread_loop_, false);
 }
 
 void pipewire_graph::on_core_error(void* data,
@@ -116,18 +125,66 @@ void pipewire_graph::on_core_error(void* data,
   pw_thread_loop_signal(self->pw_thread_loop_, false);
 }
 
+template <typename Done>
+bool pipewire_graph::waitUntil(Done done) {
+  timespec deadline{};
+  pw_thread_loop_get_time(pw_thread_loop_, &deadline, kFirstListTimeoutNs);
+  while (!done() && !lost_ &&
+         pw_thread_loop_timed_wait_full(pw_thread_loop_, &deadline) >= 0) {
+  }
+  return done();
+}
+
+std::optional<std::vector<CameraOffer>> pipewire_graph::getCameraOffers(
+    const uint32_t id) {
+  const auto cameras = getCameraNodes();
+  if (std::none_of(cameras.begin(), cameras.end(),
+                   [id](const NodeInfo& node) { return node.id == id; })) {
+    return std::nullopt;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_ || lost_) {
+    return std::nullopt;
+  }
+
+  std::vector<CameraOffer> offers;
+  pw_node_events events{};
+  events.version = PW_VERSION_NODE_EVENTS;
+  events.param = [](void* data, int /* seq */, const uint32_t param_id,
+                    uint32_t /* index */, uint32_t /* next */,
+                    const spa_pod* param) {
+    if (param_id == SPA_PARAM_EnumFormat) {
+      AddCameraOffers(param, *static_cast<std::vector<CameraOffer>*>(data));
+    }
+  };
+
+  pw_thread_loop_lock(pw_thread_loop_);
+  bool done = false;
+  if (auto* node = static_cast<pw_node*>(pw_registry_bind(
+          pw_registry_, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0))) {
+    spa_hook listener{};
+    pw_node_add_listener(node, &listener, &events, &offers);
+    pw_node_enum_params(node, 0, SPA_PARAM_EnumFormat, 0, UINT32_MAX, nullptr);
+    // Answered after the formats.
+    const int seq = pw_core_sync(pw_core_, PW_ID_CORE, 0);
+    done = waitUntil([this, seq] { return done_seq_ == seq; });
+    spa_hook_remove(&listener);
+    pw_proxy_destroy(reinterpret_cast<pw_proxy*>(node));
+  }
+  pw_thread_loop_unlock(pw_thread_loop_);
+  if (!done) {
+    return std::nullopt;
+  }
+  return offers;
+}
+
 bool pipewire_graph::waitForFirstList() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_) {
     return false;
   }
   pw_thread_loop_lock(pw_thread_loop_);
-  timespec deadline{};
-  pw_thread_loop_get_time(pw_thread_loop_, &deadline, kFirstListTimeoutNs);
-  while (!first_list_done_ && !lost_ &&
-         pw_thread_loop_timed_wait_full(pw_thread_loop_, &deadline) >= 0) {
-  }
-  const bool done = first_list_done_;
+  const bool done = waitUntil([this] { return first_list_done_; });
   pw_thread_loop_unlock(pw_thread_loop_);
   return done;
 }
@@ -199,6 +256,7 @@ bool pipewire_graph::initialize() {
               .bound_props = nullptr,
           };
           first_list_done_ = false;
+          done_seq_.reset();
           lost_ = false;
           pw_core_add_listener(pw_core_, &core_listener_, &core_events, this);
           first_list_seq_ = pw_core_sync(pw_core_, PW_ID_CORE, 0);

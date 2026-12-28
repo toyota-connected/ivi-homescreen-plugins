@@ -96,7 +96,13 @@ TEST(FindCameras, AtOnceWithAServer) {
     pipewire_graph graph;
     ASSERT_TRUE(graph.initialize());
     ASSERT_TRUE(graph.waitForFirstList());
-    ASSERT_EQ(graph.getCameraNodes().size(), 1U);
+    const auto cameras = graph.getCameraNodes();
+    ASSERT_EQ(cameras.size(), 1U);
+    // It answers, but what it offers is sound.
+    const auto offers = graph.getCameraOffers(cameras[0].id);
+    ASSERT_TRUE(offers);
+    EXPECT_TRUE(offers->empty());
+    EXPECT_FALSE(graph.getCameraOffers(cameras[0].id + 1000));
   }
 }
 
