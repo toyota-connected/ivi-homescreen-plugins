@@ -18,6 +18,7 @@
 #define PLUGINS_CAMERA_PIPEWIRE_CAMERASTREAM_H
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -59,6 +60,18 @@ class camera_stream {
    * @return true if successful, false otherwise.
    */
   bool Start(const std::string& camera_id);
+
+  /**
+   * How a Start() went.  Called on PipeWire's thread: with null once the first
+   * picture is up, and with the reason if there is none in ten seconds or if
+   * the stream ends by itself, such as when the camera is unplugged.  Nothing
+   * more comes after a reason, or after Stop().
+   * @param run  run() as it was after that Start().
+   */
+  std::function<void(int run, const char* error)> on_change;
+  [[nodiscard]] int run() const { return run_; }
+  // Whether the preview is up: a picture has come and the stream has not ended.
+  [[nodiscard]] bool showing() const { return shown_ && !failed_; }
 
   /**
    * Stop capturing if the stream is running.
@@ -139,6 +152,15 @@ class camera_stream {
                                    uint32_t id,
                                    const spa_pod* param);
   static void OnStreamProcess(void* data);
+  static void OnStartTimeout(void* data, uint64_t expirations);
+
+  static constexpr int kStartTimeoutSeconds = 10;
+  void ReportShown();
+  void ReportFailed(const char* why);
+  spa_source* start_timer_ = nullptr;
+  std::atomic<int> run_{0};
+  std::atomic<bool> shown_{false};
+  std::atomic<bool> failed_{false};
 };
 
 #endif  // PLUGINS_CAMERA_PIPEWIRE_CAMERASTREAM_H

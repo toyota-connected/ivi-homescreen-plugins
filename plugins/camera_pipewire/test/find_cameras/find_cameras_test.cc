@@ -131,6 +131,31 @@ TEST(FindCameras, OnceAfterAStop) {
   }
 }
 
+TEST(FindCameras, AgainWhenTheServerRestarts) {
+  pipewire_graph graph;
+  {
+    const Server server;
+    if (!Server::listening()) {
+      GTEST_SKIP() << "no pipewire to run";
+    }
+    ASSERT_TRUE(graph.initialize());
+    ASSERT_TRUE(graph.waitForFirstList());
+    EXPECT_FALSE(graph.lost());
+  }
+  for (int i = 0; i < 100 && !graph.lost(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(graph.lost());
+  graph.shutdown();
+  EXPECT_FALSE(graph.initialize());
+
+  const Server server;
+  EXPECT_TRUE(graph.initialize());
+  EXPECT_FALSE(graph.lost());
+  EXPECT_TRUE(graph.waitForFirstList());
+  EXPECT_EQ(graph.getCameraNodes().size(), 1U);
+}
+
 TEST(FindCameras, DoesNotHangOnASilentServer) {
   const std::filesystem::path path = g_dir / "pipewire-0";
   sockaddr_un address{};

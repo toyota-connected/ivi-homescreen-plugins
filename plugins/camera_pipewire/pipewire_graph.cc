@@ -17,6 +17,7 @@
 #include "pipewire_graph.h"
 
 #include <algorithm>
+#include <cerrno>
 
 #include <cstring>
 #include "logging/logging.h"
@@ -98,6 +99,23 @@ void pipewire_graph::on_core_done(void* data,
   }
 }
 
+void pipewire_graph::on_core_error(void* data,
+                                   const uint32_t id,
+                                   const int /* seq */,
+                                   const int res,
+                                   const char* message) {
+  // The others are about one object, whose owner is told.
+  if (id != PW_ID_CORE || res != -EPIPE) {
+    return;
+  }
+  auto* self = static_cast<pipewire_graph*>(data);
+  ihs::log::error("[PipewireGraph] lost the PipeWire server: {}",
+                  message != nullptr ? message : "(no message)");
+  self->lost_ = true;
+  // No list will come.
+  pw_thread_loop_signal(self->pw_thread_loop_, false);
+}
+
 bool pipewire_graph::waitForFirstList() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_) {
@@ -106,7 +124,7 @@ bool pipewire_graph::waitForFirstList() {
   pw_thread_loop_lock(pw_thread_loop_);
   timespec deadline{};
   pw_thread_loop_get_time(pw_thread_loop_, &deadline, kFirstListTimeoutNs);
-  while (!first_list_done_ &&
+  while (!first_list_done_ && !lost_ &&
          pw_thread_loop_timed_wait_full(pw_thread_loop_, &deadline) >= 0) {
   }
   const bool done = first_list_done_;
@@ -173,7 +191,7 @@ bool pipewire_graph::initialize() {
               .info = nullptr,
               .done = on_core_done,
               .ping = nullptr,
-              .error = nullptr,
+              .error = on_core_error,
               .remove_id = nullptr,
               .bound_id = nullptr,
               .add_mem = nullptr,
@@ -181,6 +199,7 @@ bool pipewire_graph::initialize() {
               .bound_props = nullptr,
           };
           first_list_done_ = false;
+          lost_ = false;
           pw_core_add_listener(pw_core_, &core_listener_, &core_events, this);
           first_list_seq_ = pw_core_sync(pw_core_, PW_ID_CORE, 0);
         }
@@ -242,6 +261,7 @@ void pipewire_graph::shutdown() {
 
   // 4) De-init PipeWire
   pw_deinit();
+  lost_ = false;
   {
     // A new connection lists them again.
     std::lock_guard data_lock(data_mutex_);
