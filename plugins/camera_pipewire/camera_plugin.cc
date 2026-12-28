@@ -105,7 +105,7 @@ void CameraPlugin::RegisterWithRegistrar(
 
 CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
                            flutter::BinaryMessenger* /*messenger*/)
-    : mPreview(), registrar_(plugin_registrar) {
+    : registrar_(plugin_registrar) {
   {
     const std::lock_guard lock(g_plugins_mutex);
     token_ = g_next_token++;
@@ -425,32 +425,6 @@ void CameraPlugin::Initialize(
     return;
   }
   initializing_.emplace(texture_id, result);
-}
-
-void CameraPlugin::blit_fb(uint8_t const* pixels) const {
-  ihs::log::debug("[camera_plugin] blit_fb");
-  texture_registrar_->TextureClearCurrent();
-  glBindFramebuffer(GL_FRAMEBUFFER, mPreview.framebuffer);
-  glViewport(0, 0, mPreview.width, mPreview.height);
-
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, mPreview.textureId);
-  glUniform1i(0, 0);
-  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                  GL_LINEAR_MIPMAP_LINEAR);
-  // The following call requires a 32-bit aligned source buffer
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, mPreview.width, mPreview.height, 0,
-               GL_RGB, GL_UNSIGNED_BYTE, pixels);
-  glGenerateMipmap(GL_TEXTURE_2D);
-
-  glBindFramebuffer(GL_FRAMEBUFFER, GL_NONE);
-  texture_registrar_->TextureClearCurrent();
-  texture_registrar_->MarkTextureFrameAvailable(mPreview.textureId);
 }
 
 std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {

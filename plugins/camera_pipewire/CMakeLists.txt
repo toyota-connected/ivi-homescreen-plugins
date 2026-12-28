@@ -25,6 +25,8 @@ add_library(plugin_camera_pipewire STATIC
         messages.g.cc
         camera_stream.cc
         camera_stream.h
+        preview_gl.cc
+        preview_gl.h
         camera_modes.cc
         camera_modes.h
         pipewire_graph.cc
@@ -48,4 +50,5 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/camera_modes)
     add_subdirectory(test/find_cameras)
+    add_subdirectory(test/preview_gl)
 endif ()
