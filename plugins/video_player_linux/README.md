@@ -88,6 +88,11 @@ On a Raspberry Pi kernel older than September 2026 (6.18.33 for one), a decode
 that stalls, as after a seek, can lock up that decoder until a reboot
 (raspberrypi/linux#7609).
 
+A Raspberry Pi 4 decodes H.264 in the firmware's own memory, 76 MB by default.
+Several 1080p videos, or opening and closing them quickly, can run it out: the
+decoder then hangs until a reboot, and every video fails with `Discovery
+failed ...: timed out`.  Set `gpu_mem=256` in `config.txt` for such apps.
+
 The Vulkan path needs:
 
 * A Flutter engine of 3.50.0 or later.  Older engines have no Vulkan external

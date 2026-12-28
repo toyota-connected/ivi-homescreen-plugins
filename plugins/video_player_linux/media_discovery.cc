@@ -25,6 +25,24 @@ namespace video_player_linux {
 
 namespace {
 
+const char* ResultName(const GstDiscovererResult result) {
+  switch (result) {
+    case GST_DISCOVERER_OK:
+      return "ok";
+    case GST_DISCOVERER_URI_INVALID:
+      return "invalid URI";
+    case GST_DISCOVERER_ERROR:
+      return "error";
+    case GST_DISCOVERER_TIMEOUT:
+      return "timed out";
+    case GST_DISCOVERER_BUSY:
+      return "busy";
+    case GST_DISCOVERER_MISSING_PLUGINS:
+      return "missing plugins";
+  }
+  return "unknown";
+}
+
 // Fills |info| from a finished probe.  |disc_info| may be null, and |err| is
 // what the probe reported with it.  Returns false when there is nothing
 // playable.
@@ -32,10 +50,13 @@ bool ReadMediaInfo(GstDiscovererInfo* disc_info,
                    const GError* err,
                    const char* url,
                    MediaInfo& info) {
-  if (!disc_info ||
-      gst_discoverer_info_get_result(disc_info) != GST_DISCOVERER_OK) {
+  const GstDiscovererResult result =
+      disc_info ? gst_discoverer_info_get_result(disc_info)
+                : GST_DISCOVERER_ERROR;
+  if (result != GST_DISCOVERER_OK) {
+    // A probe that ran out of time, for one, comes without an error.
     ihs::log::error("[VideoPlayer] Discovery failed for {}: {}", url,
-                    err ? err->message : "unknown");
+                    err ? err->message : ResultName(result));
     return false;
   }
 
