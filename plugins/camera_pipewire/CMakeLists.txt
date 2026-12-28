@@ -18,6 +18,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GLIB IMPORTED_TARGET REQUIRED glib-2.0)
 pkg_check_modules(PIPEWIRE IMPORTED_TARGET REQUIRED libpipewire-0.3)
 pkg_check_modules(JPEG IMPORTED_TARGET REQUIRED libjpeg)
+pkg_check_modules(EGL IMPORTED_TARGET REQUIRED egl glesv2)
 
 add_library(plugin_camera_pipewire STATIC
         camera_plugin_c_api.cc
@@ -41,6 +42,7 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
         PkgConfig::GLIB
         PkgConfig::PIPEWIRE
         PkgConfig::JPEG
+        PkgConfig::EGL
         flutter
         platform_homescreen
         plugin_common

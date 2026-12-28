@@ -24,10 +24,11 @@
 #include "camera_modes.h"
 
 // Draws a camera's pictures into a framebuffer, converting YUY2 to RGB on the
-// GPU.  OpenGL ES 2.0, as the shell's contexts may be no more.
+// GPU.  OpenGL ES 2.0, as the shell's contexts may be no more.  A YUY2 picture
+// in a dma-buf can be drawn where it is, without a copy.
 //
 // Every call needs the same context current, and the GL objects are made on
-// the first Draw().
+// the first draw.
 class PreviewGl {
  public:
   PreviewGl(CameraFormat format, int width, int height);
@@ -41,11 +42,32 @@ class PreviewGl {
   // be made.
   bool Draw(const uint8_t* pixels, GLuint framebuffer);
 
+  // A YUY2 picture in a dma-buf: rows of |stride| bytes from |offset|.
+  struct DmaBuf {
+    int fd;
+    uint32_t offset;
+    int stride;
+  };
+
+  // With a context current: whether its display and it can draw pictures from
+  // dma-bufs (EGL_EXT_image_dma_buf_import and GL_OES_EGL_image).
+  static bool CanImport();
+
+  // Draws a YUY2 picture from a dma-buf, which the GPU reads where it is.
+  // Waits for the GPU: the buffer goes back to the camera after.  False if the
+  // buffer cannot be imported, or the GL objects cannot be made: Draw() can
+  // then copy it.
+  bool DrawDmaBuf(const DmaBuf& picture, GLuint framebuffer);
+
   // Deletes the GL objects.  Without a context current they go with it.
   void Release();
 
  private:
   bool Make();
+  // Makes the GL objects the first time.  False if they cannot be.
+  bool Ready();
+  // Draws |source| into |framebuffer|, converting it.
+  void DrawFrom(GLuint source, GLuint framebuffer) const;
 
   const CameraFormat format_;
   const int width_;
@@ -57,6 +79,8 @@ class PreviewGl {
   bool failed_{false};
   GLuint program_{};
   GLuint source_{};
+  // Bound to each imported dma-buf in turn.
+  GLuint imported_{};
   GLint source_size_location_{-1};
 };
 

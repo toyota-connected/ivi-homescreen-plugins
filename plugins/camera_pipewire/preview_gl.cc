@@ -17,10 +17,40 @@
 #include "preview_gl.h"
 
 #include <array>
+#include <cstring>
+#include <mutex>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2ext.h>
 
 #include "logging/logging.h"
 
 namespace {
+
+// DRM_FORMAT_ABGR8888, without libdrm: R G B A in memory, one texel for each
+// Y0 U Y1 V of YUY2.
+constexpr EGLint kDrmFormatAbgr8888 = 0x34324241;
+
+PFNEGLCREATEIMAGEKHRPROC create_image;
+PFNEGLDESTROYIMAGEKHRPROC destroy_image;
+PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target_texture;
+
+// Whether |name| is a whole word of |extensions|.
+bool HasExtension(const char* extensions, const char* name) {
+  if (extensions == nullptr) {
+    return false;
+  }
+  const size_t length = std::strlen(name);
+  for (const char* p = extensions; (p = std::strstr(p, name)) != nullptr;
+       p += length) {
+    if ((p == extensions || p[-1] == ' ') &&
+        (p[length] == ' ' || p[length] == '\0')) {
+      return true;
+    }
+  }
+  return false;
+}
 
 constexpr GLuint kPositionAttribute = 0;
 
@@ -158,7 +188,7 @@ bool PreviewGl::Make() {
   return true;
 }
 
-bool PreviewGl::Draw(const uint8_t* pixels, const GLuint framebuffer) {
+bool PreviewGl::Ready() {
   if (failed_) {
     return false;
   }
@@ -170,7 +200,13 @@ bool PreviewGl::Draw(const uint8_t* pixels, const GLuint framebuffer) {
       return false;
     }
   }
+  return true;
+}
 
+bool PreviewGl::Draw(const uint8_t* pixels, const GLuint framebuffer) {
+  if (!Ready()) {
+    return false;
+  }
   const GLenum source_format =
       format_ == CameraFormat::kYuy2 ? GL_RGBA : GL_RGB;
   glActiveTexture(GL_TEXTURE0);
@@ -178,8 +214,94 @@ bool PreviewGl::Draw(const uint8_t* pixels, const GLuint framebuffer) {
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width_, height_, source_format,
                   GL_UNSIGNED_BYTE, pixels);
+  DrawFrom(source_, framebuffer);
+  // Flutter's raster thread reads the texture from another context.
+  glFlush();
+  return true;
+}
 
+bool PreviewGl::CanImport() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    create_image = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+        eglGetProcAddress("eglCreateImageKHR"));
+    destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        eglGetProcAddress("eglDestroyImageKHR"));
+    target_texture = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+        eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+  });
+  EGLDisplay display = eglGetCurrentDisplay();
+  if (display == EGL_NO_DISPLAY || create_image == nullptr ||
+      destroy_image == nullptr || target_texture == nullptr) {
+    return false;
+  }
+  return HasExtension(eglQueryString(display, EGL_EXTENSIONS),
+                      "EGL_EXT_image_dma_buf_import") &&
+         HasExtension(reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS)),
+                      "GL_OES_EGL_image");
+}
+
+bool PreviewGl::DrawDmaBuf(const DmaBuf& picture, const GLuint framebuffer) {
+  if (format_ != CameraFormat::kYuy2 || !Ready()) {
+    return false;
+  }
+  EGLDisplay display = eglGetCurrentDisplay();
+  // Linear: no modifier is given, and V4L2's buffers have none.
+  const std::array<EGLint, 13> attributes = {
+      EGL_WIDTH,
+      source_width_,
+      EGL_HEIGHT,
+      height_,
+      EGL_LINUX_DRM_FOURCC_EXT,
+      kDrmFormatAbgr8888,
+      EGL_DMA_BUF_PLANE0_FD_EXT,
+      picture.fd,
+      EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+      static_cast<EGLint>(picture.offset),
+      EGL_DMA_BUF_PLANE0_PITCH_EXT,
+      picture.stride,
+      EGL_NONE};
+  // Made for each picture: a buffer's fd can be another buffer's once the
+  // stream's buffers are made again.
+  EGLImageKHR image =
+      create_image(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr,
+                   attributes.data());
+  if (image == EGL_NO_IMAGE_KHR) {
+    ihs::log::error("[PreviewGl] a dma-buf cannot be imported: 0x{:X}",
+                    eglGetError());
+    return false;
+  }
+  if (imported_ == 0) {
+    glGenTextures(1, &imported_);
+    glBindTexture(GL_TEXTURE_2D, imported_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, imported_);
+  // The context is shared: what is pending is someone else's.
+  while (glGetError() != GL_NO_ERROR) {
+  }
+  target_texture(GL_TEXTURE_2D, image);
+  const GLenum error = glGetError();
+  if (error == GL_NO_ERROR) {
+    DrawFrom(imported_, framebuffer);
+    // The camera writes the buffer again once it is back.
+    glFinish();
+  } else {
+    ihs::log::error("[PreviewGl] a dma-buf cannot be a texture: 0x{:X}", error);
+    glBindTexture(GL_TEXTURE_2D, 0);
+  }
+  destroy_image(display, image);
+  return error == GL_NO_ERROR;
+}
+
+void PreviewGl::DrawFrom(const GLuint source, const GLuint framebuffer) const {
   // The context is shared with other plugins: set what the draw depends on.
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, source);
   glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
   glViewport(0, 0, width_, height_);
   glDisable(GL_BLEND);
@@ -199,9 +321,6 @@ bool PreviewGl::Draw(const uint8_t* pixels, const GLuint framebuffer) {
   glUseProgram(0);
   glBindTexture(GL_TEXTURE_2D, 0);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  // Flutter's raster thread reads the texture from another context.
-  glFlush();
-  return true;
 }
 
 void PreviewGl::Release() {
@@ -212,5 +331,9 @@ void PreviewGl::Release() {
   if (source_ != 0) {
     glDeleteTextures(1, &source_);
     source_ = 0;
+  }
+  if (imported_ != 0) {
+    glDeleteTextures(1, &imported_);
+    imported_ = 0;
   }
 }

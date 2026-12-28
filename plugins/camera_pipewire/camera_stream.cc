@@ -236,6 +236,14 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
     glClear(GL_COLOR_BUFFER_BIT);
   }
 
+  // YUY2 can be drawn from the camera's buffers, where the shell's EGL can
+  // import them.  CAMERA_DMABUF=0 copies them instead.
+  if (mode_.format == CameraFormat::kYuy2 && PreviewGl::CanImport()) {
+    const char* dmabuf = std::getenv("CAMERA_DMABUF");
+    dmabuf_ = dmabuf == nullptr || std::strcmp(dmabuf, "0") != 0;
+  }
+  ihs::log::debug("[CameraStream] dma-buf import: {}", dmabuf_.load());
+
   glFinish();
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -562,6 +570,13 @@ void camera_stream::HandleProcess() {
     pw_stream_queue_buffer(pw_stream_, buf);
     return;
   }
+  if (spa_buf->datas[0].type != data_type_) {
+    data_type_ = spa_buf->datas[0].type;
+    ihs::log::debug("[CameraStream] frames come in {}",
+                    data_type_ == SPA_DATA_DmaBuf  ? "dma-bufs"
+                    : data_type_ == SPA_DATA_MemFd ? "memfds"
+                                                   : "memory");
+  }
   const auto* in_ptr = static_cast<const uint8_t*>(spa_buf->datas[0].data);
   const int in_stride =
       (spa_buf->datas[0].chunk && spa_buf->datas[0].chunk->stride)
@@ -608,7 +623,24 @@ void camera_stream::HandleProcess() {
       new_frame_available_ = true;
       auto* textures = registrar_->texture_registrar();
       if (textures->TextureMakeCurrent()) {
-        drawn = preview_gl_.Draw(decoded_buffer_.get(), framebuffer_);
+        const spa_data& data = spa_buf->datas[0];
+        if (data.type == SPA_DATA_DmaBuf && dmabuf_) {
+          // Where the picture is in the fd: the mapping's offset, and the
+          // chunk's in it.
+          const uint32_t offset =
+              data.mapoffset + (data.chunk != nullptr ? data.chunk->offset : 0);
+          drawn = preview_gl_.DrawDmaBuf(
+              {static_cast<int>(data.fd), offset, in_stride}, framebuffer_);
+          if (!drawn) {
+            // Copied from now on, and not asked for when the stream starts
+            // again.
+            ihs::log::warn("[CameraStream] dma-bufs cannot be drawn: copying.");
+            dmabuf_ = false;
+          }
+        }
+        if (!drawn) {
+          drawn = preview_gl_.Draw(decoded_buffer_.get(), framebuffer_);
+        }
         broken = !drawn;
         textures->TextureClearCurrent();
       } else {
@@ -698,7 +730,8 @@ void camera_stream::OnStreamStateChanged(void* data,
 // The format is settled: say which buffers the stream takes.  PipeWire waits
 // for this answer before it hands buffers over, and without one it fails the
 // stream ("error use input buffers").  The frames are read through a pointer
-// (PW_STREAM_FLAG_MAP_BUFFERS), so memory that can be mapped is asked for.
+// (PW_STREAM_FLAG_MAP_BUFFERS), so memory that can be mapped is asked for.  A
+// dma-buf is mapped as well: pictures and the image stream read it.
 void camera_stream::OnStreamParamChanged(void* data,
                                          const uint32_t id,
                                          const spa_pod* param) {
@@ -712,11 +745,13 @@ void camera_stream::OnStreamParamChanged(void* data,
   spa_pod_builder_init(&builder, pod_buffer.data(),
                        static_cast<uint32_t>(pod_buffer.size()));
   const spa_pod* params[1];
+  int types = (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
+  if (self->dmabuf_) {
+    types |= 1 << SPA_DATA_DmaBuf;
+  }
   params[0] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
       &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-      SPA_PARAM_BUFFERS_dataType,
-      SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) |
-                               (1 << SPA_DATA_MemPtr))));
+      SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(types)));
   if (const int res = pw_stream_update_params(self->pw_stream_, params, 1);
       res < 0) {
     ihs::log::error("[CameraStream] pw_stream_update_params() error: {}", res);
