@@ -53,7 +53,8 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   void Create(const std::string& camera_id,
               const PlatformMediaSettings& settings,
               std::function<void(ErrorOr<int64_t> reply)> result) override;
-  // Initializes a camera and returns the size of its preview.
+  // Initializes a camera and returns the size of its preview, once its first
+  // picture is up.  An error if there is none.
   void Initialize(
       int64_t texture_id,
       std::function<void(ErrorOr<PlatformSize> reply)> result) override;
@@ -125,6 +126,29 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   // The stream showing on |texture_id|, or null.
   [[nodiscard]] std::shared_ptr<camera_stream> FindStream(
       int64_t texture_id) const;
+
+  // Connects to PipeWire if there is no connection, or if its server has gone.
+  bool Connect();
+
+  // What a stream reported on PipeWire's thread.
+  struct Change {
+    int64_t texture_id;
+    int run;
+    std::optional<std::string> error;
+  };
+  void OnChange(Change change);
+  static void OnPlatformTask(void* user_data);
+  void HandleChanges();
+  // Tells the app that a preview has ended by itself.
+  void SendEnded(int64_t texture_id, const std::string& why) const;
+
+  // Finds this plugin in a posted task, which may outlive it.
+  uintptr_t token_{};
+  std::mutex changes_mutex_;
+  std::vector<Change> changes_;
+  // The initialize() calls without a reply yet, by texture id.
+  std::map<int64_t, std::function<void(ErrorOr<PlatformSize> reply)>>
+      initializing_;
 
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
       image_channel_;

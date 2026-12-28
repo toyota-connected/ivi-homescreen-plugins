@@ -17,14 +17,18 @@
 #include "camera_plugin.h"
 
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include <glib-2.0/glib.h>
+#include <ihs/platform_view.h>
 #include <jpeglib.h>
 
 #include <flutter/event_stream_handler_functions.h>
+#include <flutter/method_channel.h>
 #include <flutter/plugin_registrar_homescreen.h>
 #include <flutter/standard_method_codec.h>
 
@@ -64,6 +68,23 @@ using namespace plugin_common;
 
 namespace camera_plugin {
 
+namespace {
+
+// The plugins that can still take a task on the platform thread, by token.
+std::mutex g_plugins_mutex;
+std::map<uintptr_t, CameraPlugin*> g_plugins;
+uintptr_t g_next_token = 1;
+
+// Whether work can be handed back to this thread later.  It cannot with a
+// shell that predates the call.
+bool CanPostToPlatformThread() {
+  return ihs_pv_post_platform_task != nullptr &&
+         ihs_pv_is_platform_thread != nullptr &&
+         ihs_pv_is_platform_thread() == 1;
+}
+
+}  // namespace
+
 // Says so rather than let an app wait, or take it that a video was saved.
 static FlutterError RecordingNotImplemented() {
   return FlutterError("not_implemented",
@@ -81,6 +102,11 @@ void CameraPlugin::RegisterWithRegistrar(
 CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
                            flutter::BinaryMessenger* /*messenger*/)
     : mPreview(), registrar_(plugin_registrar) {
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    token_ = g_next_token++;
+    g_plugins.emplace(token_, this);
+  }
   if (!pipewire_graph::instance().initialize()) {
     ihs::log::error("failed to initialize PipeWire manager!");
   }
@@ -118,6 +144,10 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
 }
 
 CameraPlugin::~CameraPlugin() {
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    g_plugins.erase(token_);
+  }
   // The streams stop on the PipeWire loop, so they go before it does.
   TextureId_CameraStream.clear();
   CameraId_CameraStream.clear();
@@ -130,11 +160,100 @@ std::shared_ptr<camera_stream> CameraPlugin::FindStream(
   return it == TextureId_CameraStream.end() ? nullptr : it->second;
 }
 
+bool CameraPlugin::Connect() {
+  auto& mgr = pipewire_graph::instance();
+  if (mgr.lost()) {
+    // They are on the connection that is about to go.  What they reported is
+    // still passed on.
+    for (const auto& [id, stream] : TextureId_CameraStream) {
+      stream->Stop();
+    }
+    mgr.shutdown();
+  }
+  return mgr.initialize();
+}
+
+void CameraPlugin::OnChange(Change change) {
+  {
+    const std::lock_guard lock(changes_mutex_);
+    changes_.push_back(std::move(change));
+  }
+  if (ihs_pv_post_platform_task != nullptr) {
+    // The token is not a pointer, so a task the shell drops at shutdown, or
+    // runs after this plugin is gone, costs nothing.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    ihs_pv_post_platform_task(&OnPlatformTask, reinterpret_cast<void*>(token_));
+  }
+}
+
+// static
+void CameraPlugin::OnPlatformTask(void* user_data) {
+  CameraPlugin* plugin = nullptr;
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    const auto it = g_plugins.find(reinterpret_cast<uintptr_t>(user_data));
+    if (it != g_plugins.end()) {
+      plugin = it->second;
+    }
+  }
+  // The plugin is destroyed on this thread, so it cannot go in between.
+  if (plugin) {
+    plugin->HandleChanges();
+  }
+}
+
+void CameraPlugin::HandleChanges() {
+  std::vector<Change> changes;
+  {
+    const std::lock_guard lock(changes_mutex_);
+    changes.swap(changes_);
+  }
+  for (const auto& [texture_id, run, error] : changes) {
+    const auto stream = FindStream(texture_id);
+    if (!stream || stream->run() != run) {
+      continue;  // disposed of, or started again since
+    }
+    if (error) {
+      stream->Stop();
+    }
+    const auto it = initializing_.find(texture_id);
+    if (it == initializing_.end()) {
+      if (error) {
+        SendEnded(texture_id, *error);
+      }
+      continue;
+    }
+    const auto reply = std::move(it->second);
+    initializing_.erase(it);
+    if (error) {
+      reply(ErrorOr<PlatformSize>(FlutterError(
+          "initialize_failed", "The camera did not start: " + *error + ".")));
+    } else {
+      reply(ErrorOr(
+          PlatformSize(stream->camera_width(), stream->camera_height())));
+    }
+  }
+}
+
+void CameraPlugin::SendEnded(const int64_t texture_id,
+                             const std::string& why) const {
+  flutter::MethodChannel<> channel(
+      registrar_->messenger(),
+      "plugins.flutter.io/camera_linux/camera" + std::to_string(texture_id),
+      &flutter::StandardMethodCodec::GetInstance());
+  channel.InvokeMethod(
+      "error",
+      std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
+          {flutter::EncodableValue("description"),
+           flutter::EncodableValue("The camera stopped: " + why + ".")}}));
+  channel.InvokeMethod("camera_closing", nullptr);
+}
+
 ErrorOr<flutter::EncodableList> CameraPlugin::GetAvailableCameras() {
   flutter::EncodableList list;
   pipewire_graph& mgr = pipewire_graph::instance();
-  // The server may have started after the shell.
-  if (mgr.initialize() && !mgr.waitForFirstList()) {
+  // The server may have started, or started again, after the shell.
+  if (Connect() && !mgr.waitForFirstList()) {
     ihs::log::error("[camera_plugin] PipeWire does not answer.");
   }
 
@@ -208,6 +327,11 @@ void CameraPlugin::Create(
           "texture_failed", "Could not register the preview texture.")));
       return;
     }
+    new_camera->on_change = [this, texture_id = new_camera->texture_id()](
+                                const int run, const char* error) {
+      OnChange({texture_id, run,
+                error ? std::optional<std::string>(error) : std::nullopt});
+    };
     CameraId_CameraStream.insert({camera_id, new_camera});
     TextureId_CameraStream.insert({new_camera->texture_id(), new_camera});
   }
@@ -226,12 +350,33 @@ void CameraPlugin::Initialize(
     return;
   }
 
-  result(ErrorOr(PlatformSize(camera_stream->camera_width(),
-                              camera_stream->camera_height())));
+  if (initializing_.find(texture_id) != initializing_.end()) {
+    result(ErrorOr<PlatformSize>(FlutterError(
+        "already_initializing", "The camera is being initialized already.")));
+    return;
+  }
+  const PlatformSize size(camera_stream->camera_width(),
+                          camera_stream->camera_height());
+  if (camera_stream->showing()) {
+    result(ErrorOr(size));
+    return;
+  }
+
   ihs::log::debug("[camera_plugin] start the stream for camera_id: {}",
                   camera_stream->camera_id());
-  camera_stream->Start(camera_stream->camera_id());
+  if (!Connect() || !camera_stream->Start(camera_stream->camera_id())) {
+    result(ErrorOr<PlatformSize>(
+        FlutterError("initialize_failed", "Could not start the camera.")));
+    return;
+  }
+  if (!CanPostToPlatformThread()) {
+    // Nothing can bring the outcome back here, so it is only logged.
+    result(ErrorOr(size));
+    return;
+  }
+  initializing_.emplace(texture_id, result);
 }
+
 void CameraPlugin::blit_fb(uint8_t const* pixels) const {
   ihs::log::debug("[camera_plugin] blit_fb");
   texture_registrar_->TextureClearCurrent();
@@ -265,6 +410,13 @@ std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {
     return FlutterError("camera_not_found", "No camera for this texture id.");
   }
   stream->Stop();
+  if (const auto it = initializing_.find(texture_id);
+      it != initializing_.end()) {
+    const auto reply = std::move(it->second);
+    initializing_.erase(it);
+    reply(ErrorOr<PlatformSize>(
+        FlutterError("disposed", "The camera was disposed of.")));
+  }
   // Forget the stream, which gives its texture back.  A later create for the
   // same camera makes a new one.
   TextureId_CameraStream.erase(texture_id);

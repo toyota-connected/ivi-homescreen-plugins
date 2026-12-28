@@ -14,6 +14,13 @@ libcamera instead; build one of the two.
 - Saves a picture from the preview as a JPEG file in the user's pictures
   directory.
 
+`initialize` replies once the first picture is up, or with an error if the
+camera does not start or gives no picture in 10 seconds.  When a camera is
+unplugged or PipeWire stops, the app gets `error` and then `camera_closing`,
+and the preview does not go over to another camera.  Dispose of the camera
+then, and ask for the cameras again.  `CameraController` passes the error on
+since version 0.11.3+1 of the package `camera`.
+
 Recording a video is not implemented.  `startVideoRecording` and
 `stopVideoRecording` fail with the error `not_implemented`.
 

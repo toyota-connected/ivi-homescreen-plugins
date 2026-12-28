@@ -288,6 +288,8 @@ void camera_stream::ReleaseTexture() {
 // Start capturing from the given node ID
 //------------------------------------------------------------------------------
 bool camera_stream::Start(const std::string& camera_id) {
+  Stop();
+
   // 1) Ensure the manager is running
   auto& mgr = pipewire_graph::instance();
   if (!mgr.initialize()) {
@@ -314,7 +316,10 @@ bool camera_stream::Start(const std::string& camera_id) {
     // Create the pw_stream
     pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
-        PW_KEY_MEDIA_ROLE, "Camera", "node.target", camera_id.c_str(), nullptr);
+        PW_KEY_MEDIA_ROLE, "Camera", "node.target", camera_id.c_str(),
+        // This camera or none: without these the session manager shows another
+        // one when this one is unplugged or is not there.
+        "node.dont-reconnect", "true", "node.dont-fallback", "true", nullptr);
 
     pw_stream_ = pw_stream_new(core, "MyCameraStream", props);
     if (!pw_stream_) {
@@ -322,6 +327,10 @@ bool camera_stream::Start(const std::string& camera_id) {
       pw_thread_loop_unlock(loop);
       return false;
     }
+
+    ++run_;
+    shown_ = false;
+    failed_ = false;
 
     // Set up the stream events
     static pw_stream_events streamEvents{};
@@ -392,10 +401,18 @@ bool camera_stream::Start(const std::string& camera_id) {
             params, 1);
         res < 0) {
       ihs::log::error("[CameraStream] pw_stream_connect() error: {}", res);
+      spa_hook_remove(&stream_listener_);
       pw_stream_destroy(pw_stream_);
       pw_stream_ = nullptr;
       pw_thread_loop_unlock(loop);
       return false;
+    }
+
+    auto* timers = pw_thread_loop_get_loop(loop);
+    start_timer_ = pw_loop_add_timer(timers, OnStartTimeout, this);
+    if (start_timer_) {
+      timespec timeout{kStartTimeoutSeconds, 0};
+      pw_loop_update_timer(timers, start_timer_, &timeout, nullptr, false);
     }
   }
   pw_thread_loop_unlock(loop);
@@ -417,8 +434,15 @@ void camera_stream::Stop() {
   // Lock while destroying
   pw_thread_loop_lock(loop);
   {
+    if (start_timer_) {
+      pw_loop_destroy_source(pw_thread_loop_get_loop(loop), start_timer_);
+      start_timer_ = nullptr;
+    }
+    // First, or the end of the stream is reported as a failure.
+    spa_hook_remove(&stream_listener_);
     pw_stream_destroy(pw_stream_);
     pw_stream_ = nullptr;
+    shown_ = false;
   }
   pw_thread_loop_unlock(loop);
 }
@@ -600,6 +624,7 @@ void camera_stream::HandleProcess() {
       registrar_->texture_registrar()->TextureClearCurrent();
       registrar_->texture_registrar()->MarkTextureFrameAvailable(texture_id_);
     }
+    ReportShown();
   } else {
     ihs::log::error("[CameraStream] mjpeg decode failed.");
   }
@@ -626,7 +651,33 @@ const char* StreamStateToString(const pw_stream_state state) {
   }
 }
 
-void camera_stream::OnStreamStateChanged(void* /*data*/,
+void camera_stream::ReportShown() {
+  if (shown_ || failed_) {
+    return;
+  }
+  shown_ = true;
+  if (on_change) {
+    on_change(run_, nullptr);
+  }
+}
+
+void camera_stream::ReportFailed(const char* why) {
+  if (failed_) {
+    return;
+  }
+  failed_ = true;
+  if (on_change) {
+    on_change(run_, why);
+  }
+}
+
+void camera_stream::OnStartTimeout(void* data, uint64_t /* expirations */) {
+  if (auto* self = static_cast<camera_stream*>(data); !self->shown_) {
+    self->ReportFailed("no picture from the camera");
+  }
+}
+
+void camera_stream::OnStreamStateChanged(void* data,
                                          const pw_stream_state old_state,
                                          const pw_stream_state new_state,
                                          const char* error) {
@@ -638,6 +689,12 @@ void camera_stream::OnStreamStateChanged(void* /*data*/,
   ihs::log::debug("[CameraStream] stream state changed from {} to {}",
                   StreamStateToString(old_state),
                   StreamStateToString(new_state));
+  // Not from Stop(), which takes the listener away first.
+  if (new_state == PW_STREAM_STATE_ERROR ||
+      new_state == PW_STREAM_STATE_UNCONNECTED) {
+    static_cast<camera_stream*>(data)->ReportFailed(
+        error != nullptr ? error : "the stream ended");
+  }
 }
 
 // The format is settled: say which buffers the stream takes.  PipeWire waits

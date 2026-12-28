@@ -19,6 +19,7 @@
 
 #include <pipewire/core.h>
 #include <pipewire/pipewire.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -64,6 +65,9 @@ class pipewire_graph {
   // Waits until what the server had at initialize() is known.  That takes
   // milliseconds; a server that does not answer is given up on.
   bool waitForFirstList();
+  // Whether the server has gone since initialize().  To connect again, stop
+  // what uses the connection, then shutdown() and initialize().
+  [[nodiscard]] bool lost() const { return lost_; }
   void shutdown();
 
   // Query methods - optimized for fast access
@@ -92,6 +96,11 @@ class pipewire_graph {
 
   static void on_global_remove(void* data, uint32_t id);
   static void on_core_done(void* data, uint32_t id, int seq);
+  static void on_core_error(void* data,
+                            uint32_t id,
+                            int seq,
+                            int res,
+                            const char* message);
   // Object-specific handlers
   void handleNodeInfo(uint32_t id, uint32_t version, const spa_dict* props);
   void handlePortInfo(uint32_t id, uint32_t version, const spa_dict* props);
@@ -117,6 +126,7 @@ class pipewire_graph {
   spa_hook core_listener_{};
   int first_list_seq_ = 0;
   bool first_list_done_ = false;
+  std::atomic<bool> lost_{false};
 
   // Optimized storage - separate containers for fast filtered access
   mutable std::mutex data_mutex_;
