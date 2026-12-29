@@ -160,6 +160,40 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
       });
 
   image_channel_->SetStreamHandler(std::move(handler));
+
+  // camera_linux says "start" before its first call.  After a hot restart
+  // that is the new Dart code's: the cameras the old one made are not known
+  // to anything any more, so they are disposed of.
+  lifecycle_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          messenger, "camera_linux/lifecycle",
+          &flutter::StandardMethodCodec::GetInstance());
+  lifecycle_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() != "start") {
+          result->NotImplemented();
+          return;
+        }
+        DisposeAll();
+        result->Success();
+      });
+}
+
+void CameraPlugin::DisposeAll() {
+  std::vector<int64_t> texture_ids;
+  texture_ids.reserve(TextureId_CameraStream.size());
+  for (const auto& [texture_id, stream] : TextureId_CameraStream) {
+    texture_ids.push_back(texture_id);
+  }
+  if (!texture_ids.empty()) {
+    ihs::log::info("[camera_plugin] disposing of {} cameras left from before",
+                   texture_ids.size());
+  }
+  for (const int64_t texture_id : texture_ids) {
+    Dispose(texture_id);
+  }
 }
 
 CameraPlugin::~CameraPlugin() {
