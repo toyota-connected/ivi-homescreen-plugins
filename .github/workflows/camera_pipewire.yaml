@@ -53,6 +53,6 @@ jobs:
       apt-packages: "pipewire-bin libpipewire-0.3-modules libspa-0.2-modules libgl1-mesa-dri libegl-mesa0"
       unit-tests: true
       # Needs /dev/udmabuf, which the runners may not open.
-      skips-allowed: 'PreviewGl\.DrawsYuy2FromDmaBuf'
+      skips-allowed: 'PreviewGl\.Draws(Yuy2|Nv12)FromDmaBuf'
 
       
