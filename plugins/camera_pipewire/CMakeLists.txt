@@ -32,6 +32,8 @@ add_library(plugin_camera_pipewire STATIC
         texture_context.h
         camera_modes.cc
         camera_modes.h
+        i420.cc
+        i420.h
         pipewire_graph.cc
         pipewire_graph.h
 )
@@ -54,5 +56,6 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/camera_modes)
     add_subdirectory(test/find_cameras)
+    add_subdirectory(test/i420)
     add_subdirectory(test/preview_gl)
 endif ()

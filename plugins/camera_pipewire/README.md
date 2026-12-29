@@ -34,8 +34,8 @@ since version 0.11.3+1 of the package `camera`.
 A camera without that size gives the largest that fits in it, or else its
 smallest.  The size counts before the rate: a camera that has 1920x1080 at only 5
 frames a second gives that.  `fps` is 30 if the app does not say.  A picture has
-the size of the preview.  The image stream works only with YUY2, so for a size
-or rate the camera has only as MJPEG there is none.
+the size of the preview.  The image stream gives I420 in BT.601 video range,
+from YUY2 as the camera sends it, or from MJPEG through RGB.
 
 Recording a video is not implemented.  `startVideoRecording` and
 `stopVideoRecording` fail with the error `not_implemented`.
