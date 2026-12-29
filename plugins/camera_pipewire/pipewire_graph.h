@@ -20,6 +20,7 @@
 #include <pipewire/core.h>
 #include <pipewire/pipewire.h>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -32,6 +33,8 @@ struct NodeInfo {
   uint32_t id;
   std::string name;
   std::string description;
+  // The PipeWire device it comes from, if any.
+  std::optional<uint32_t> device_id;
   std::string media_class;
   std::string factory_name;
   uint32_t version;
@@ -73,6 +76,11 @@ class pipewire_graph {
   // it, and waits like waitForFirstList().  Empty without an answer, or if
   // there is no such camera.
   std::optional<std::vector<CameraOffer>> getCameraOffers(uint32_t id);
+  // All the properties of the device with this id, which the registry gives
+  // only some of.  Asks for and waits like getCameraOffers().  Empty without
+  // an answer.
+  std::optional<std::map<std::string, std::string>> getDeviceProperties(
+      uint32_t id);
   // Whether the server has gone since initialize().  To connect again, stop
   // what uses the connection, then shutdown() and initialize().
   [[nodiscard]] bool lost() const { return lost_; }

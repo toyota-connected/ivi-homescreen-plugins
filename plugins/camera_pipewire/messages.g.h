@@ -185,6 +185,13 @@ class CameraApi {
   virtual ~CameraApi() = default;
   // Returns the names of all of the available capture devices.
   virtual ErrorOr<flutter::EncodableList> GetAvailableCameras() = 0;
+  // Returns all of the available capture devices, each as a map of `name`,
+  // `lensDirection` (`front`, `back` or `external`) and `sensorOrientation`
+  // (degrees).  Maps rather than a class, which would change the codec's ids
+  // for the types there already, and so what older plugins can read; and
+  // `Object` rather than `Map`, which this Pigeon casts to a map type the
+  // codec does not give.
+  virtual ErrorOr<flutter::EncodableList> GetCameraDescriptions() = 0;
   // Creates a camera instance for the given device name and settings.
   virtual void Create(const std::string& camera_name,
                       const PlatformMediaSettings& settings,

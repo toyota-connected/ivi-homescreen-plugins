@@ -23,6 +23,7 @@
 #include <cstring>
 #include <utility>
 
+#include <pipewire/device.h>
 #include <pipewire/node.h>
 #include <spa/param/param.h>
 
@@ -188,6 +189,48 @@ std::optional<std::vector<CameraOffer>> pipewire_graph::getCameraOffers(
     return std::nullopt;
   }
   return offers;
+}
+
+std::optional<std::map<std::string, std::string>>
+pipewire_graph::getDeviceProperties(const uint32_t id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_ || lost_) {
+    return std::nullopt;
+  }
+
+  std::map<std::string, std::string> properties;
+  pw_device_events events{};
+  events.version = PW_VERSION_DEVICE_EVENTS;
+  events.info = [](void* data, const pw_device_info* info) {
+    if (info == nullptr || info->props == nullptr) {
+      return;
+    }
+    auto& out = *static_cast<std::map<std::string, std::string>*>(data);
+    const spa_dict_item* item = nullptr;
+    spa_dict_for_each(item, info->props) {
+      if (item->key != nullptr && item->value != nullptr) {
+        out[item->key] = item->value;
+      }
+    }
+  };
+
+  pw_thread_loop_lock(pw_thread_loop_);
+  bool done = false;
+  if (auto* device = static_cast<pw_device*>(pw_registry_bind(
+          pw_registry_, id, PW_TYPE_INTERFACE_Device, PW_VERSION_DEVICE, 0))) {
+    spa_hook listener{};
+    pw_device_add_listener(device, &listener, &events, &properties);
+    // The info comes when bound, before this is answered.
+    const int seq = pw_core_sync(pw_core_, PW_ID_CORE, 0);
+    done = waitUntil([this, seq] { return done_seq_ == seq; });
+    spa_hook_remove(&listener);
+    pw_proxy_destroy(reinterpret_cast<pw_proxy*>(device));
+  }
+  pw_thread_loop_unlock(pw_thread_loop_);
+  if (!done) {
+    return std::nullopt;
+  }
+  return properties;
 }
 
 bool pipewire_graph::waitForFirstList() {
@@ -357,6 +400,7 @@ void pipewire_graph::handleNodeInfo(const uint32_t id,
   node.version = version;
   node.name = getStringProperty(props, PW_KEY_NODE_NAME);
   node.description = getStringProperty(props, PW_KEY_NODE_DESCRIPTION);
+  node.device_id = getIdProperty(props, PW_KEY_DEVICE_ID);
   node.media_class = getStringProperty(props, PW_KEY_MEDIA_CLASS);
   node.factory_name = getStringProperty(props, PW_KEY_FACTORY_NAME);
   node.is_camera = isCamera(props);
