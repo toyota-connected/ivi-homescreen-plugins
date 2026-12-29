@@ -164,7 +164,6 @@ CameraPlugin::~CameraPlugin() {
   }
   // The streams stop on the PipeWire loop, so they go before it does.
   TextureId_CameraStream.clear();
-  CameraId_CameraStream.clear();
   pipewire_graph::instance().shutdown();
 }
 
@@ -353,43 +352,43 @@ void CameraPlugin::Create(
     const PlatformMediaSettings& settings,
     const std::function<void(ErrorOr<int64_t> reply)> result) {
   ihs::log::debug("[camera_plugin] create camera_id: {}", camera_id);
-  if (CameraId_CameraStream.find(camera_id) == CameraId_CameraStream.end()) {
-    const auto mode = ChooseMode(camera_id, settings);
-    if (!mode) {
-      result(ErrorOr<int64_t>(
-          FlutterError("unsupported_format",
-                       "The camera offers no format that can be shown.")));
-      return;
-    }
-    auto new_camera =
-        std::make_shared<camera_stream>(registrar_, camera_id, *mode);
-    new_camera->wants_image_frames = [this] {
-      return image_stream_active_.load();
-    };
-
-    new_camera->on_image_frame = [this, texture_id = new_camera->texture_id()](
-                                     camera_stream::I420Frame frame) {
-      OnImageFrame(texture_id, std::move(frame));
-    };
-
-    if (new_camera->texture_id() < 0) {
-      result(ErrorOr<int64_t>(FlutterError(
-          "texture_failed", "Could not register the preview texture.")));
-      return;
-    }
-    new_camera->on_change = [this, texture_id = new_camera->texture_id()](
-                                const int run, const char* error) {
-      OnChange({texture_id, run,
-                error ? std::optional<std::string>(error) : std::nullopt});
-    };
-    CameraId_CameraStream.insert({camera_id, new_camera});
-    TextureId_CameraStream.insert({new_camera->texture_id(), new_camera});
+  // Each create has a stream and texture of its own, even for a camera that
+  // is open already, so disposing of one leaves the others showing.
+  const auto mode = ChooseMode(camera_id, settings);
+  if (!mode) {
+    result(ErrorOr<int64_t>(
+        FlutterError("unsupported_format",
+                     "The camera offers no format that can be shown.")));
+    return;
   }
-  int64_t texture_id = CameraId_CameraStream[camera_id]->texture_id();
+  auto new_camera =
+      std::make_shared<camera_stream>(registrar_, camera_id, *mode);
+  new_camera->wants_image_frames = [this] {
+    return image_stream_active_.load();
+  };
+
+  new_camera->on_image_frame = [this, texture_id = new_camera->texture_id()](
+                                   camera_stream::I420Frame frame) {
+    OnImageFrame(texture_id, std::move(frame));
+  };
+
+  if (new_camera->texture_id() < 0) {
+    result(ErrorOr<int64_t>(FlutterError(
+        "texture_failed", "Could not register the preview texture.")));
+    return;
+  }
+  new_camera->on_change = [this, texture_id = new_camera->texture_id()](
+                              const int run, const char* error) {
+    OnChange({texture_id, run,
+              error ? std::optional<std::string>(error) : std::nullopt});
+  };
+  const int64_t texture_id = new_camera->texture_id();
+  TextureId_CameraStream.insert({texture_id, std::move(new_camera)});
   ihs::log::debug("[camera_plugin] camera_id {}'s texture_id: {}", camera_id,
                   texture_id);
   result(ErrorOr<int64_t>(texture_id));
 }
+
 void CameraPlugin::Initialize(
     const int64_t texture_id,
     const std::function<void(ErrorOr<PlatformSize> reply)> result) {
@@ -441,13 +440,8 @@ std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {
     reply(ErrorOr<PlatformSize>(
         FlutterError("disposed", "The camera was disposed of.")));
   }
-  // Forget the stream, which gives its texture back.  A later create for the
-  // same camera makes a new one.
+  // Forget the stream, which gives its texture back.
   TextureId_CameraStream.erase(texture_id);
-  for (auto it = CameraId_CameraStream.begin();
-       it != CameraId_CameraStream.end();) {
-    it = it->second == stream ? CameraId_CameraStream.erase(it) : std::next(it);
-  }
   return {};
 }
 

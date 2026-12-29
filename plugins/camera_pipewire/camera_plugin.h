@@ -89,7 +89,6 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   std::map<std::string, std::unique_ptr<flutter::StreamHandler<>>>
       stream_handlers_;
 
-  std::map<std::string, std::shared_ptr<camera_stream>> CameraId_CameraStream;
   std::map<int64_t, std::shared_ptr<camera_stream>> TextureId_CameraStream;
 
   // The stream showing on |texture_id|, or null.
