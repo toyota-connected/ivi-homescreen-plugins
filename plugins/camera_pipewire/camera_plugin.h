@@ -81,6 +81,10 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
  private:
   // Read on PipeWire's thread.
   std::atomic<bool> image_stream_active_{false};
+  // The camera whose frames the image stream sends, by texture id: the one
+  // its listen named, or any when it named none.
+  static constexpr int64_t kAnyCamera = -1;
+  std::atomic<int64_t> image_camera_{kAnyCamera};
 
   flutter::PluginRegistrarDesktop* registrar_{};
   std::map<std::string,
@@ -129,6 +133,12 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> image_sink_;
   void StartImageStream();
   void StopImageStream();
+  // The cameraId of the image stream's listen arguments, if there is one.
+  static std::optional<int64_t> ImageStreamCamera(
+      const flutter::EncodableValue* args);
+  // Whether the image stream wants frames from |texture_id|'s camera.  Called
+  // on PipeWire's thread too.
+  [[nodiscard]] bool WantsImageFrames(int64_t texture_id) const;
   // Called on PipeWire's thread: keeps the frame for the platform thread.
   void OnImageFrame(int64_t texture_id, camera_stream::I420Frame frame);
   static void OnImageTask(void* user_data);
