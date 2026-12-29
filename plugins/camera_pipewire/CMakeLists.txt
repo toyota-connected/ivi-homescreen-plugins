@@ -28,6 +28,8 @@ add_library(plugin_camera_pipewire STATIC
         camera_stream.h
         preview_gl.cc
         preview_gl.h
+        texture_context.cc
+        texture_context.h
         camera_modes.cc
         camera_modes.h
         pipewire_graph.cc

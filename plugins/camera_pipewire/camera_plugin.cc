@@ -38,6 +38,7 @@
 
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
+#include "texture_context.h"
 
 #include <pipewire/pipewire.h>
 
@@ -328,13 +329,13 @@ std::optional<CameraMode> CameraPlugin::ChooseMode(
           format);
     }
   }
-  if (registrar_->texture_registrar()->TextureMakeCurrent()) {
-    GLint limit = 0;
+  GLint limit = 0;
+  if (const TextureContext context(registrar_->texture_registrar());
+      context.current()) {
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
-    registrar_->texture_registrar()->TextureClearCurrent();
-    if (limit > 0) {
-      wish.limit = static_cast<uint32_t>(limit);
-    }
+  }
+  if (limit > 0) {
+    wish.limit = static_cast<uint32_t>(limit);
   }
 
   std::optional<std::vector<CameraOffer>> offers;

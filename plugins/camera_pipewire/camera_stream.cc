@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -40,6 +41,7 @@
 #include "glib/user_files.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
+#include "texture_context.h"
 
 static constexpr char kPictureCaptureExtension[] = "jpeg";
 
@@ -209,7 +211,8 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   decoded_buffer_ = std::make_unique<uint8_t[]>(bytes);
   next_buffer_ = std::make_unique<uint8_t[]>(bytes);
 
-  registrar_->texture_registrar()->TextureMakeCurrent();
+  std::optional<camera_plugin::TextureContext> context(
+      std::in_place, registrar_->texture_registrar());
 
   glGenFramebuffers(1, &framebuffer_);
   glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
@@ -247,7 +250,7 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   glFinish();
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-  registrar_->texture_registrar()->TextureClearCurrent();
+  context.reset();
 
   descriptor = {
       .struct_size = sizeof(FlutterDesktopGpuSurfaceDescriptor),
@@ -298,11 +301,11 @@ void camera_stream::ReleaseTexture() {
   auto* textures = registrar_->texture_registrar();
   if (gl_texture_ != 0 || framebuffer_ != 0) {
     // Without a context (the shell is shutting down) the objects go with it.
-    if (textures->TextureMakeCurrent()) {
+    if (const camera_plugin::TextureContext context(textures);
+        context.current()) {
       preview_gl_.Release();
       glDeleteFramebuffers(1, &framebuffer_);
       glDeleteTextures(1, &gl_texture_);
-      textures->TextureClearCurrent();
     }
     framebuffer_ = 0;
     gl_texture_ = 0;
@@ -622,7 +625,8 @@ void camera_stream::HandleProcess() {
       decoded_buffer_.swap(next_buffer_);
       new_frame_available_ = true;
       auto* textures = registrar_->texture_registrar();
-      if (textures->TextureMakeCurrent()) {
+      if (const camera_plugin::TextureContext context(textures);
+          context.current()) {
         const spa_data& data = spa_buf->datas[0];
         if (data.type == SPA_DATA_DmaBuf && dmabuf_) {
           // Where the picture is in the fd: the mapping's offset, and the
@@ -642,9 +646,9 @@ void camera_stream::HandleProcess() {
           drawn = preview_gl_.Draw(decoded_buffer_.get(), framebuffer_);
         }
         broken = !drawn;
-        textures->TextureClearCurrent();
       } else {
-        ihs::log::error("[CameraStream] no context to draw a picture with.");
+        // As the shell shuts down.
+        ihs::log::warn("[CameraStream] no context to draw a picture with.");
       }
       if (drawn) {
         textures->MarkTextureFrameAvailable(texture_id_);
