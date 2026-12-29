@@ -116,6 +116,8 @@ class camera_stream {
   std::function<bool()> wants_image_frames;
 
  private:
+  // The preview as RGB, read back from its framebuffer.
+  bool ReadPreview(std::vector<uint8_t>& rgb) const;
   // PipeWire objects
   flutter::PluginRegistrarDesktop* registrar_{};
 

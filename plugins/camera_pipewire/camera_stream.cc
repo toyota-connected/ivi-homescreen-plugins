@@ -112,6 +112,24 @@ static int decode_mjpeg(const uint8_t* input,
   return 0;
 }
 
+// Whether a YUY2 picture of |width|x|height| with rows |stride| apart fits in
+// |input_size| bytes.
+static bool yuy2_fits(const size_t input_size,
+                      const int stride,
+                      const int width,
+                      const int height) {
+  const size_t row = static_cast<size_t>(width) * 2;
+  // The last row need not be padded.
+  if (const size_t expected_size =
+          static_cast<size_t>(stride) * (height - 1) + row;
+      stride < static_cast<int>(row) || input_size < expected_size) {
+    ihs::log::error("[yuy2_fits] {} bytes, {} a row, for {}x{}", input_size,
+                    stride, width, height);
+    return false;
+  }
+  return true;
+}
+
 // Copies the rows of a YUY2 picture without the padding at their ends.
 static int copy_yuy2(const uint8_t* input,
                      size_t input_size,
@@ -119,15 +137,10 @@ static int copy_yuy2(const uint8_t* input,
                      const int stride,
                      const int width,
                      const int height) {
-  const size_t row = static_cast<size_t>(width) * 2;
-  // The last row need not be padded.
-  if (const size_t expected_size =
-          static_cast<size_t>(stride) * (height - 1) + row;
-      stride < static_cast<int>(row) || input_size < expected_size) {
-    ihs::log::error("[copy_yuy2] {} bytes, {} a row, for {}x{}", input_size,
-                    stride, width, height);
+  if (!yuy2_fits(input_size, stride, width, height)) {
     return -1;
   }
+  const size_t row = static_cast<size_t>(width) * 2;
   if (static_cast<size_t>(stride) == row) {
     std::memcpy(output, input, row * height);
     return 0;
@@ -138,59 +151,6 @@ static int copy_yuy2(const uint8_t* input,
   return 0;
 }
 
-static int decode_yuy2(const uint8_t* input,
-                       size_t input_size,
-                       uint8_t* output,
-                       const int stride,
-                       const int width,
-                       const int height) {
-  const size_t row = static_cast<size_t>(width) * 2;
-  // The last row need not be padded.
-  if (const size_t expected_size =
-          static_cast<size_t>(stride) * (height - 1) + row;
-      stride < static_cast<int>(row) || input_size < expected_size) {
-    ihs::log::error("[decode_yuy2] {} bytes, {} a row, for {}x{}", input_size,
-                    stride, width, height);
-    return -1;
-  }
-
-  uint8_t* out = output;
-
-  for (int y = 0; y < height; ++y) {
-    const uint8_t* in = input + static_cast<size_t>(stride) * y;
-    for (int x = 0; x < width; x += 2) {
-      // Read 4 bytes: Y0 U Y1 V
-      const uint8_t y0 = *in++;
-      const uint8_t u = *in++;
-      const uint8_t y1 = *in++;
-      const uint8_t v = *in++;
-
-      auto yuv_to_rgb = [](uint8_t y, uint8_t u, uint8_t v, uint8_t* rgb) {
-        const int c = y - 16;
-        const int d = u - 128;
-        const int e = v - 128;
-
-        const int r = (298 * c + 409 * e + 128) >> 8;
-        const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-        const int b = (298 * c + 516 * d + 128) >> 8;
-
-        rgb[0] = std::clamp(r, 0, 255);
-        rgb[1] = std::clamp(g, 0, 255);
-        rgb[2] = std::clamp(b, 0, 255);
-      };
-
-      // Write pixel 1 (Y0)
-      yuv_to_rgb(y0, u, v, out);
-      out += 3;
-
-      // Write pixel 2 (Y1)
-      yuv_to_rgb(y1, u, v, out);
-      out += 3;
-    }
-  }
-
-  return 0;
-}
 //------------------------------------------------------------------------------
 // Constructor
 //------------------------------------------------------------------------------
@@ -586,10 +546,16 @@ void camera_stream::HandleProcess() {
           ? spa_buf->datas[0].chunk->stride
           : (width_ * 2);  // YUY2 is 2 bytes per pixel
 
+  // Drawn from the camera's buffer, with no copy: a picture is read back from
+  // the preview.
+  const bool from_dmabuf = mode_.format == CameraFormat::kYuy2 &&
+                           spa_buf->datas[0].type == SPA_DATA_DmaBuf && dmabuf_;
   int ret = -1;
   if (mode_.format == CameraFormat::kYuy2) {
-    ret = copy_yuy2(compressedData, compressedSize, next_buffer_.get(),
-                    in_stride, width_, height_);
+    ret = from_dmabuf
+              ? (yuy2_fits(compressedSize, in_stride, width_, height_) ? 0 : -1)
+              : copy_yuy2(compressedData, compressedSize, next_buffer_.get(),
+                          in_stride, width_, height_);
 
     if (ret == 0 && on_image_frame && wants_image_frames &&
         wants_image_frames()) {
@@ -622,13 +588,15 @@ void camera_stream::HandleProcess() {
     bool broken = false;
     {
       std::lock_guard lock(frame_mutex_);
-      decoded_buffer_.swap(next_buffer_);
+      if (!from_dmabuf) {
+        decoded_buffer_.swap(next_buffer_);
+      }
       new_frame_available_ = true;
       auto* textures = registrar_->texture_registrar();
       if (const camera_plugin::TextureContext context(textures);
           context.current()) {
         const spa_data& data = spa_buf->datas[0];
-        if (data.type == SPA_DATA_DmaBuf && dmabuf_) {
+        if (from_dmabuf) {
           // Where the picture is in the fd: the mapping's offset, and the
           // chunk's in it.
           const uint32_t offset =
@@ -642,7 +610,10 @@ void camera_stream::HandleProcess() {
             dmabuf_ = false;
           }
         }
-        if (!drawn) {
+        if (!drawn &&
+            (!from_dmabuf ||
+             copy_yuy2(compressedData, compressedSize, decoded_buffer_.get(),
+                       in_stride, width_, height_) == 0)) {
           drawn = preview_gl_.Draw(decoded_buffer_.get(), framebuffer_);
         }
         broken = !drawn;
@@ -809,6 +780,32 @@ void camera_stream::ResumeStream() const {
   { pw_stream_set_active(pw_stream_, true); }
   pw_thread_loop_unlock(loop);
 }
+bool camera_stream::ReadPreview(std::vector<uint8_t>& rgb) const {
+  const camera_plugin::TextureContext context(registrar_->texture_registrar());
+  if (!context.current() || framebuffer_ == 0) {
+    ihs::log::error("[camera_stream] takePicture: no context to read with");
+    return false;
+  }
+  const size_t pixels = static_cast<size_t>(width_) * height_;
+  std::vector<uint8_t> rgba(pixels * 4);
+  glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+  const GLenum error = glGetError();
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (error != GL_NO_ERROR) {
+    ihs::log::error("[camera_stream] takePicture: glReadPixels: 0x{:X}", error);
+    return false;
+  }
+  rgb.resize(pixels * 3);
+  for (size_t i = 0; i < pixels; ++i) {
+    rgb[i * 3] = rgba[i * 4];
+    rgb[i * 3 + 1] = rgba[i * 4 + 1];
+    rgb[i * 3 + 2] = rgba[i * 4 + 2];
+  }
+  return true;
+}
+
 std::optional<std::string> camera_stream::takePicture() const {
   std::vector<uint8_t> picture;
   {
@@ -818,10 +815,9 @@ std::optional<std::string> camera_stream::takePicture() const {
       return std::nullopt;
     }
     if (mode_.format == CameraFormat::kYuy2) {
-      const size_t row = static_cast<size_t>(width_) * 2;
-      picture.resize(static_cast<size_t>(width_) * height_ * 3);
-      if (decode_yuy2(decoded_buffer_.get(), row * height_, picture.data(),
-                      static_cast<int>(row), width_, height_) != 0) {
+      // The preview has it in RGB already, converted on the GPU.  The lock
+      // keeps the next frame from being drawn meanwhile.
+      if (!ReadPreview(picture)) {
         return std::nullopt;
       }
     } else {
