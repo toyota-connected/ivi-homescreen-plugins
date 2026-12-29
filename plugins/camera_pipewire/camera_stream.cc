@@ -41,6 +41,7 @@
 #include "gl/shell_egl.h"
 #include "glib/user_files.h"
 #include "i420.h"
+#include "nv12.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
 
@@ -166,9 +167,11 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
                   static_cast<int>(mode.size.width),
                   static_cast<int>(mode.size.height)),
       camera_id_(std::move(camera_id)) {
-  // A picture as it is kept: YUY2, or RGB from MJPEG.
-  const size_t bytes = static_cast<size_t>(width_) * height_ *
-                       (mode_.format == CameraFormat::kYuy2 ? 2 : 3);
+  // A picture as it is kept: YUY2, NV12 without padding, or RGB from MJPEG.
+  const size_t bytes = mode_.format == CameraFormat::kNv12
+                           ? camera_plugin::Nv12Bytes(width_, height_)
+                           : static_cast<size_t>(width_) * height_ *
+                                 (mode_.format == CameraFormat::kYuy2 ? 2 : 3);
   decoded_buffer_ = std::make_unique<uint8_t[]>(bytes);
   next_buffer_ = std::make_unique<uint8_t[]>(bytes);
 
@@ -368,9 +371,13 @@ bool camera_stream::Start(const std::string& camera_id) {
       spa_pod_builder_add(&builder, SPA_FORMAT_mediaSubtype,
                           SPA_POD_Id(SPA_MEDIA_SUBTYPE_mjpg), 0);
     } else {
-      spa_pod_builder_add(
-          &builder, SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-          SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_YUY2), 0);
+      spa_pod_builder_add(&builder, SPA_FORMAT_mediaSubtype,
+                          SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                          SPA_FORMAT_VIDEO_format,
+                          SPA_POD_Id(mode_.format == CameraFormat::kNv12
+                                         ? SPA_VIDEO_FORMAT_NV12
+                                         : SPA_VIDEO_FORMAT_YUY2),
+                          0);
     }
     spa_pod_builder_add(&builder, SPA_FORMAT_VIDEO_size,
                         SPA_POD_Rectangle(&size), 0);
@@ -382,8 +389,8 @@ bool camera_stream::Start(const std::string& camera_id) {
     const spa_pod* params[1] = {
         static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &frame))};
     ihs::log::info("[CameraStream] camera {}: {} {}x{} at {:.2f}", camera_id,
-                   mode_.format == CameraFormat::kMjpeg ? "MJPEG" : "YUY2",
-                   width_, height_, mode_.rate ? mode_.rate->value() : 0.0);
+                   CameraFormatName(mode_.format), width_, height_,
+                   mode_.rate ? mode_.rate->value() : 0.0);
 
     // Actually connect the stream
     ihs::log::debug("[CameraStream] connecting to camera_id: {}", camera_id);
@@ -596,6 +603,47 @@ void camera_stream::HandleProcess() {
       // The pair's second row is not part of the picture.
       frame.y.resize(static_cast<size_t>(frame.y_stride) * height_);
       on_image_frame(std::move(frame));
+    }
+  } else if (mode_.format == CameraFormat::kNv12) {
+    // In one plane after the Y rows, as V4L2 gives it, or in a second.
+    const spa_data& first = spa_buf->datas[0];
+    std::optional<camera_plugin::Plane> second;
+    if (spa_buf->n_datas >= 2 && spa_buf->datas[1].data != nullptr &&
+        spa_buf->datas[1].chunk != nullptr) {
+      const spa_data& d = spa_buf->datas[1];
+      second = camera_plugin::Plane{
+          static_cast<const uint8_t*>(d.data) + d.chunk->offset, d.chunk->size,
+          d.chunk->stride};
+    }
+    const auto picture = camera_plugin::FindNv12Planes(
+        {compressedData + (first.chunk != nullptr ? first.chunk->offset : 0),
+         compressedSize, first.chunk != nullptr ? first.chunk->stride : 0},
+        second, width_, height_);
+    if (!picture) {
+      ihs::log::error(
+          "[CameraStream] an NV12 picture of {} bytes, {} a row, "
+          "is too small for {}x{}",
+          compressedSize, first.chunk != nullptr ? first.chunk->stride : 0,
+          width_, height_);
+    } else {
+      camera_plugin::CopyNv12(*picture, width_, height_, next_buffer_.get());
+      ret = 0;
+      if (on_image_frame && wants_image_frames && wants_image_frames()) {
+        I420Frame frame;
+        frame.width = width_;
+        frame.height = height_;
+        frame.y_stride = width_;
+        frame.u_stride = (width_ + 1) / 2;
+        frame.v_stride = frame.u_stride;
+        const size_t chroma_rows = (static_cast<size_t>(height_) + 1) / 2;
+        frame.y.resize(static_cast<size_t>(frame.y_stride) * height_);
+        frame.u.resize(static_cast<size_t>(frame.u_stride) * chroma_rows);
+        frame.v.resize(static_cast<size_t>(frame.v_stride) * chroma_rows);
+        camera_plugin::Nv12ToI420(
+            *picture, width_, height_, frame.y.data(), frame.y_stride,
+            frame.u.data(), frame.u_stride, frame.v.data(), frame.v_stride);
+        on_image_frame(std::move(frame));
+      }
     }
   } else {
     ret = decode_mjpeg(compressedData, compressedSize, next_buffer_.get(),
@@ -851,7 +899,7 @@ std::optional<std::string> camera_stream::takePicture() const {
       ihs::log::error("[camera_stream] takePicture: no picture yet");
       return std::nullopt;
     }
-    if (mode_.format == CameraFormat::kYuy2) {
+    if (mode_.format != CameraFormat::kMjpeg) {
       // The preview has it in RGB already, converted on the GPU.  The lock
       // keeps the next frame from being drawn meanwhile.
       if (!ReadPreview(picture)) {

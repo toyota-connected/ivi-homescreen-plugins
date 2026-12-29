@@ -409,11 +409,13 @@ std::optional<CameraMode> CameraPlugin::ChooseMode(
       format != nullptr && *format != '\0') {
     if (std::strcmp(format, "YUY2") == 0) {
       wish.format = CameraFormat::kYuy2;
+    } else if (std::strcmp(format, "NV12") == 0) {
+      wish.format = CameraFormat::kNv12;
     } else if (std::strcmp(format, "MJPEG") == 0) {
       wish.format = CameraFormat::kMjpeg;
     } else {
       ihs::log::error(
-          "[camera_plugin] CAMERA_OUTPUT_FORMAT is {}: not YUY2 or "
+          "[camera_plugin] CAMERA_OUTPUT_FORMAT is {}: not YUY2, NV12 or "
           "MJPEG, so it is ignored",
           format);
     }

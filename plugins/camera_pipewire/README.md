@@ -44,8 +44,11 @@ since version 0.11.3+1 of the package `camera`.
 A camera without that size gives the largest that fits in it, or else its
 smallest.  The size counts before the rate: a camera that has 1920x1080 at only 5
 frames a second gives that.  `fps` is 30 if the app does not say.  A picture has
-the size of the preview.  The image stream gives I420 in BT.601 video range,
-from YUY2 as the camera sends it, or from MJPEG through RGB.
+the size of the preview.  The camera's pictures are taken in YUY2, NV12 or
+MJPEG; at the same size and rate in that order, as MJPEG costs a decode.  YUY2
+can be drawn from the camera's dma-bufs; NV12 and MJPEG are copied.  The image
+stream gives I420 in BT.601 video range, from YUY2 or NV12 as the camera sends
+it, or from MJPEG through RGB.
 
 Recording a video is not implemented.  `startVideoRecording` and
 `stopVideoRecording` fail with the error `not_implemented`.
@@ -64,9 +67,9 @@ which (`GL context: ...`).
 
 ## Environment variables
 
-- `CAMERA_OUTPUT_FORMAT` takes only `YUY2` or only `MJPEG` from the camera.
-  Without it the plugin takes the one that suits the size and rate, and YUY2 if
-  both do.
+- `CAMERA_OUTPUT_FORMAT` takes only `YUY2`, only `NV12` or only `MJPEG` from
+  the camera.  Without it the plugin takes the one that suits the size and
+  rate, in that order if more than one does.
 - `CAMERA_SHARED_CONTEXT=1` takes the shell's texture context anyway.
 
 ## Functional Test Case

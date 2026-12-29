@@ -78,6 +78,27 @@ TEST(ChooseCameraMode, SizeThenRateThenYuy2) {
          CameraFormat::kYuy2, {1920, 1080}, k5);
 }
 
+TEST(ChooseCameraMode, Yuy2ThenNv12ThenMjpeg) {
+  const std::vector<CameraOffer> all{
+      Offer(CameraFormat::kMjpeg, {640, 480}, {k30}),
+      Offer(CameraFormat::kNv12, {640, 480}, {k30}),
+      Offer(CameraFormat::kYuy2, {640, 480}, {k30})};
+  Expect(ChooseCameraMode(all, Wish(CameraSize{640, 480})), CameraFormat::kYuy2,
+         {640, 480}, k30);
+  const std::vector<CameraOffer> no_yuy2(all.begin(), all.begin() + 2);
+  Expect(ChooseCameraMode(no_yuy2, Wish(CameraSize{640, 480})),
+         CameraFormat::kNv12, {640, 480}, k30);
+  // A rate before a format: NV12 at 60 over YUY2 at 30.
+  const std::vector<CameraOffer> faster{
+      Offer(CameraFormat::kYuy2, {640, 480}, {k30}),
+      Offer(CameraFormat::kNv12, {640, 480}, {k60, k30})};
+  Expect(ChooseCameraMode(faster, Wish(CameraSize{640, 480}, 60)),
+         CameraFormat::kNv12, {640, 480}, k60);
+  CameraWish nv12 = Wish(CameraSize{640, 480});
+  nv12.format = CameraFormat::kNv12;
+  Expect(ChooseCameraMode(all, nv12), CameraFormat::kNv12, {640, 480}, k30);
+}
+
 TEST(ChooseCameraMode, NearestSize) {
   const auto offers = Webcam();
   // The largest that fits.
@@ -165,19 +186,34 @@ TEST(AddCameraOffers, ReadsFormats) {
       SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&size, &low, &high),
       SPA_FORMAT_VIDEO_framerate,
       SPA_POD_CHOICE_RANGE_Fraction(&f30, &f1, &f60)));
-  ASSERT_EQ(offers.size(), 2U);
+  // An offer for each of the two, the same otherwise.
+  ASSERT_EQ(offers.size(), 3U);
   EXPECT_EQ(offers[1].format, CameraFormat::kYuy2);
-  EXPECT_EQ(offers[1].min_size.width, 32U);
-  EXPECT_EQ(offers[1].max_size.height, 1080U);
-  ASSERT_TRUE(offers[1].max_rate);
-  EXPECT_EQ(offers[1].max_rate->num, 60U);
+  EXPECT_EQ(offers[2].format, CameraFormat::kNv12);
+  for (size_t i = 1; i < 3; ++i) {
+    EXPECT_EQ(offers[i].min_size.width, 32U);
+    EXPECT_EQ(offers[i].max_size.height, 1080U);
+    ASSERT_TRUE(offers[i].max_rate);
+    EXPECT_EQ(offers[i].max_rate->num, 60U);
+  }
+
+  // NV12 alone.
+  add(spa_pod_builder_add_object(
+      &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
+      SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
+      SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
+      SPA_POD_Id(SPA_VIDEO_FORMAT_NV12), SPA_FORMAT_VIDEO_size,
+      SPA_POD_Rectangle(&size)));
+  ASSERT_EQ(offers.size(), 4U);
+  EXPECT_EQ(offers[3].format, CameraFormat::kNv12);
+  EXPECT_EQ(offers[3].min_size.width, 640U);
 
   // Not shown: another format, one for dma-buf, no size, no video, nothing.
   add(spa_pod_builder_add_object(
       &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
       SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
       SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
-      SPA_POD_Id(SPA_VIDEO_FORMAT_NV12), SPA_FORMAT_VIDEO_size,
+      SPA_POD_Id(SPA_VIDEO_FORMAT_I420), SPA_FORMAT_VIDEO_size,
       SPA_POD_Rectangle(&size)));
   add(spa_pod_builder_add_object(
       &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
@@ -194,7 +230,7 @@ TEST(AddCameraOffers, ReadsFormats) {
       SPA_POD_Id(SPA_MEDIA_TYPE_audio), SPA_FORMAT_mediaSubtype,
       SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw)));
   add(nullptr);
-  EXPECT_EQ(offers.size(), 2U);
+  EXPECT_EQ(offers.size(), 4U);
 }
 
 }  // namespace

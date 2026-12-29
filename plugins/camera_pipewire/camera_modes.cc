@@ -139,16 +139,41 @@ uint32_t FirstOf(const Values& values) {
   return values.choice == SPA_CHOICE_Enum && values.count > 1 ? 1 : 0;
 }
 
-bool OffersYuy2(const spa_pod* param) {
+bool OffersRaw(const spa_pod* param, const uint32_t format) {
   const Values values =
       GetValues(param, SPA_FORMAT_VIDEO_format, SPA_TYPE_Id, sizeof(uint32_t));
   const auto* ids = static_cast<const uint32_t*>(values.data);
   return ids != nullptr &&
-         std::find(ids, ids + values.count, SPA_VIDEO_FORMAT_YUY2) !=
-             ids + values.count;
+         std::find(ids, ids + values.count, format) != ids + values.count;
+}
+
+// The order a camera with more than one in the same size and rate is asked
+// for: YUY2, which can be drawn from dma-bufs, before NV12, before MJPEG.
+int Preference(const CameraFormat format) {
+  switch (format) {
+    case CameraFormat::kYuy2:
+      return 0;
+    case CameraFormat::kNv12:
+      return 1;
+    case CameraFormat::kMjpeg:
+      break;
+  }
+  return 2;
 }
 
 }  // namespace
+
+const char* CameraFormatName(const CameraFormat format) {
+  switch (format) {
+    case CameraFormat::kYuy2:
+      return "YUY2";
+    case CameraFormat::kNv12:
+      return "NV12";
+    case CameraFormat::kMjpeg:
+      break;
+  }
+  return "MJPEG";
+}
 
 void AddCameraOffers(const spa_pod* param, std::vector<CameraOffer>& offers) {
   uint32_t type = 0;
@@ -157,18 +182,27 @@ void AddCameraOffers(const spa_pod* param, std::vector<CameraOffer>& offers) {
       type != SPA_MEDIA_TYPE_video) {
     return;
   }
-  CameraOffer offer;
+  // One raw format can list several pixel formats: an offer for each that can
+  // be shown.
+  std::vector<CameraFormat> formats;
   if (subtype == SPA_MEDIA_SUBTYPE_mjpg) {
-    offer.format = CameraFormat::kMjpeg;
-  } else if (subtype == SPA_MEDIA_SUBTYPE_raw && OffersYuy2(param) &&
+    formats.push_back(CameraFormat::kMjpeg);
+  } else if (subtype == SPA_MEDIA_SUBTYPE_raw &&
              // For dma-buf, which the plugin does not take.  The same is
              // offered without.
              spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier) ==
                  nullptr) {
-    offer.format = CameraFormat::kYuy2;
-  } else {
+    if (OffersRaw(param, SPA_VIDEO_FORMAT_YUY2)) {
+      formats.push_back(CameraFormat::kYuy2);
+    }
+    if (OffersRaw(param, SPA_VIDEO_FORMAT_NV12)) {
+      formats.push_back(CameraFormat::kNv12);
+    }
+  }
+  if (formats.empty()) {
     return;
   }
+  CameraOffer offer;
 
   const Values rates = GetValues(param, SPA_FORMAT_VIDEO_framerate,
                                  SPA_TYPE_Fraction, sizeof(spa_fraction));
@@ -190,15 +224,18 @@ void AddCameraOffers(const spa_pod* param, std::vector<CameraOffer>& offers) {
   if (s == nullptr) {
     return;
   }
-  if (IsRange(sizes)) {
-    offer.min_size = {s[1].width, s[1].height};
-    offer.max_size = {s[2].width, s[2].height};
-    offers.push_back(std::move(offer));
-    return;
-  }
-  for (uint32_t i = FirstOf(sizes); i < sizes.count; ++i) {
-    offer.min_size = offer.max_size = {s[i].width, s[i].height};
-    offers.push_back(offer);
+  for (const CameraFormat format : formats) {
+    offer.format = format;
+    if (IsRange(sizes)) {
+      offer.min_size = {s[1].width, s[1].height};
+      offer.max_size = {s[2].width, s[2].height};
+      offers.push_back(offer);
+      continue;
+    }
+    for (uint32_t i = FirstOf(sizes); i < sizes.count; ++i) {
+      offer.min_size = offer.max_size = {s[i].width, s[i].height};
+      offers.push_back(offer);
+    }
   }
 }
 
@@ -229,8 +266,8 @@ std::optional<CameraMode> ChooseCameraMode(
     const bool faster = mode.rate && best->rate &&
                         BetterRate(*mode.rate, *best->rate, wish.fps);
     const bool same = mode.rate == best->rate;
-    if (faster || (same && mode.format == CameraFormat::kYuy2 &&
-                   best->format != CameraFormat::kYuy2)) {
+    if (faster ||
+        (same && Preference(mode.format) < Preference(best->format))) {
       best = mode;
     }
   }

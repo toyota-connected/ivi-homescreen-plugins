@@ -36,6 +36,8 @@ add_library(plugin_camera_pipewire STATIC
         camera_placement.h
         i420.cc
         i420.h
+        nv12.cc
+        nv12.h
         pipewire_graph.cc
         pipewire_graph.h
 )
@@ -62,5 +64,6 @@ if (BUILD_UNIT_TESTS)
     add_subdirectory(test/camera_placement)
     add_subdirectory(test/find_cameras)
     add_subdirectory(test/i420)
+    add_subdirectory(test/nv12)
     add_subdirectory(test/preview_gl)
 endif ()
