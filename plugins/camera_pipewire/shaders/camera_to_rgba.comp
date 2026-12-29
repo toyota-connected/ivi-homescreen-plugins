@@ -11,12 +11,15 @@
 // decoded from MJPEG.  The colors are BT.601 at limited range, as the GL
 // preview's (preview_gl.cc).
 //
-// One invocation a pixel: a camera picture is small next to a video's, and
-// the copy to the buffer takes longer than this.
+// On a small GPU the reads take nearly all the time.  So one invocation
+// converts 8 pixels of a row, from the fewest 4-byte reads that hold them:
+// 5 for YUY2 and NV12, where it was 3 a pixel.  A row may start at any byte,
+// as a dma-buf's may, and nothing past the picture's last byte is read.
 
-layout(local_size_x = 8, local_size_y = 8) in;
+// The preview sets the group size when it makes the pipeline (vk_preview.cc).
+layout(local_size_x = 8, local_size_y = 8, local_size_x_id = 0,
+       local_size_y_id = 1) in;
 
-// The picture, or for NV12 its Y plane: a copy of it, or the camera's dma-buf.
 layout(std430, set = 0, binding = 0) readonly buffer Source {
   uint data[];
 };
@@ -36,12 +39,38 @@ layout(push_constant) uniform Params {
   uint chroma_stride;
 };
 
-uint byte_at(uint i) {
-  return (data[i >> 2] >> ((i & 3u) * 8u)) & 0xffu;
+// The four bytes at byte |shift| / 8 of a and on into b, the lowest first.
+uint funnel(uint a, uint b, uint shift) {
+  return shift == 0u ? a : (a >> shift) | (b << (32u - shift));
 }
 
-uint chroma_at(uint i) {
-  return (chroma_data[i >> 2] >> ((i & 3u) * 8u)) & 0xffu;
+// Word |k| of BUF from word |first|, or 0 past word |last|: nothing past the
+// picture's last byte is read.
+#define WORD(BUF, k) (first + (k) <= last ? BUF[first + (k)] : 0u)
+
+// Reads |count| bytes, 28 at most, from byte |at| of BUF into q0 to q6: q0
+// holds the first four, the lowest first.  Constant indices only, as a small
+// GPU keeps an array indexed by a variable in memory.
+#define FETCH(BUF, at, count)                                        \
+  {                                                                  \
+    const uint first = (at) >> 2;                                    \
+    const uint last = ((at) + (count)-1u) >> 2;                      \
+    const uint shift = ((at)&3u) * 8u;                               \
+    const uint w0 = WORD(BUF, 0u), w1 = WORD(BUF, 1u);               \
+    const uint w2 = WORD(BUF, 2u), w3 = WORD(BUF, 3u);               \
+    const uint w4 = WORD(BUF, 4u), w5 = WORD(BUF, 5u);               \
+    const uint w6 = WORD(BUF, 6u), w7 = WORD(BUF, 7u);               \
+    q0 = funnel(w0, w1, shift);                                      \
+    q1 = funnel(w1, w2, shift);                                      \
+    q2 = funnel(w2, w3, shift);                                      \
+    q3 = funnel(w3, w4, shift);                                      \
+    q4 = funnel(w4, w5, shift);                                      \
+    q5 = funnel(w5, w6, shift);                                      \
+    q6 = funnel(w6, w7, shift);                                      \
+  }
+
+uint byte_of(uint word, uint i) {
+  return (word >> (i * 8u)) & 0xffu;
 }
 
 vec3 from_yuv(uint y, uint u, uint v) {
@@ -52,25 +81,58 @@ vec3 from_yuv(uint y, uint u, uint v) {
               1.164 * c + 2.017 * d);
 }
 
+void put(uint x, uint y, vec3 rgb) {
+  if (x < size.x) {
+    imageStore(target, ivec2(x, y), vec4(clamp(rgb, 0.0, 1.0), 1.0));
+  }
+}
+
 void main() {
-  uvec2 p = gl_GlobalInvocationID.xy;
-  if (p.x >= size.x || p.y >= size.y) {
+  const uint x0 = gl_GlobalInvocationID.x * 8u;
+  const uint y = gl_GlobalInvocationID.y;
+  if (x0 >= size.x || y >= size.y) {
     return;
   }
-  vec3 rgb;
+  const uint n = min(8u, size.x - x0);
+  uint q0, q1, q2, q3, q4, q5, q6;
 #if FORMAT == 0
-  // Y0 U Y1 V for each pair of pixels.
-  uint pair = start + p.y * stride + (p.x & ~1u) * 2u;
-  rgb = from_yuv(byte_at(pair + (p.x & 1u) * 2u), byte_at(pair + 1u),
-                 byte_at(pair + 3u));
+  // Y0 U Y1 V for each pair of pixels: a word a pair.
+  FETCH(data, start + y * stride + x0 * 2u, ((n + 1u) & ~1u) * 2u);
+#define PAIR(q, k)                                                         \
+  put(x0 + (k), y, from_yuv(byte_of(q, 0u), byte_of(q, 1u), byte_of(q, 3u))); \
+  put(x0 + (k) + 1u, y,                                                    \
+      from_yuv(byte_of(q, 2u), byte_of(q, 1u), byte_of(q, 3u)))
+  PAIR(q0, 0u);
+  PAIR(q1, 2u);
+  PAIR(q2, 4u);
+  PAIR(q3, 6u);
 #elif FORMAT == 1
-  // U and V for each 2x2 pixels.
-  uint uv = chroma + (p.y >> 1) * chroma_stride + (p.x & ~1u);
-  rgb = from_yuv(byte_at(start + p.y * stride + p.x), chroma_at(uv),
-                 chroma_at(uv + 1u));
+  // U and V for each 2x2 pixels: two pairs a word.
+  FETCH(chroma_data, chroma + (y >> 1) * chroma_stride + x0, (n + 1u) & ~1u);
+  const uint c0 = q0, c1 = q1;
+  FETCH(data, start + y * stride + x0, n);
+#define QUAD(q, c, k)                                                      \
+  put(x0 + (k), y, from_yuv(byte_of(q, 0u), byte_of(c, 0u), byte_of(c, 1u))); \
+  put(x0 + (k) + 1u, y,                                                    \
+      from_yuv(byte_of(q, 1u), byte_of(c, 0u), byte_of(c, 1u)));          \
+  put(x0 + (k) + 2u, y,                                                    \
+      from_yuv(byte_of(q, 2u), byte_of(c, 2u), byte_of(c, 3u)));          \
+  put(x0 + (k) + 3u, y,                                                    \
+      from_yuv(byte_of(q, 3u), byte_of(c, 2u), byte_of(c, 3u)))
+  QUAD(q0, c0, 0u);
+  QUAD(q1, c1, 4u);
 #else
-  uint at = start + p.y * stride + p.x * 3u;
-  rgb = vec3(byte_at(at), byte_at(at + 1u), byte_at(at + 2u)) / 255.0;
+  // R G B for each pixel: 8 pixels in 6 words.
+  FETCH(data, start + y * stride + x0 * 3u, n * 3u);
+#define RGB(a, i, b, j, c, k) \
+  vec3(byte_of(a, i), byte_of(b, j), byte_of(c, k)) / 255.0
+  put(x0, y, RGB(q0, 0u, q0, 1u, q0, 2u));
+  put(x0 + 1u, y, RGB(q0, 3u, q1, 0u, q1, 1u));
+  put(x0 + 2u, y, RGB(q1, 2u, q1, 3u, q2, 0u));
+  put(x0 + 3u, y, RGB(q2, 1u, q2, 2u, q2, 3u));
+  put(x0 + 4u, y, RGB(q3, 0u, q3, 1u, q3, 2u));
+  put(x0 + 5u, y, RGB(q3, 3u, q4, 0u, q4, 1u));
+  put(x0 + 6u, y, RGB(q4, 2u, q4, 3u, q5, 0u));
+  put(x0 + 7u, y, RGB(q5, 1u, q5, 2u, q5, 3u));
 #endif
-  imageStore(target, ivec2(p), vec4(clamp(rgb, 0.0, 1.0), 1.0));
 }
