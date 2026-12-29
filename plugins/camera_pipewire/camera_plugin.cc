@@ -125,7 +125,7 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
       flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
       /* on_listen */
       [this](
-          const flutter::EncodableValue* /*args*/,
+          const flutter::EncodableValue* args,
           std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& sink)
           -> std::unique_ptr<
               flutter::StreamHandlerError<flutter::EncodableValue>> {
@@ -138,8 +138,15 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
               "not_supported",
               "This shell cannot run tasks on the platform thread.", nullptr);
         }
+        const auto camera = ImageStreamCamera(args);
+        if (camera && !FindStream(*camera)) {
+          return std::make_unique<
+              flutter::StreamHandlerError<flutter::EncodableValue>>(
+              "camera_not_found", "No camera for this camera id.", nullptr);
+        }
+        image_camera_ = camera.value_or(kAnyCamera);
         image_sink_ = std::move(sink);
-        StartImageStream();  // start PipeWire or a test generator
+        StartImageStream();
         return nullptr;
       },
       /* on_cancel */
@@ -363,8 +370,9 @@ void CameraPlugin::Create(
   }
   auto new_camera =
       std::make_shared<camera_stream>(registrar_, camera_id, *mode);
-  new_camera->wants_image_frames = [this] {
-    return image_stream_active_.load();
+  new_camera->wants_image_frames = [this,
+                                    texture_id = new_camera->texture_id()] {
+    return WantsImageFrames(texture_id);
   };
 
   new_camera->on_image_frame = [this, texture_id = new_camera->texture_id()](
@@ -511,9 +519,38 @@ void CameraPlugin::StopImageStream() {
   image_stream_active_ = false;
 }
 
+// static
+std::optional<int64_t> CameraPlugin::ImageStreamCamera(
+    const flutter::EncodableValue* args) {
+  const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+  if (!map) {
+    return std::nullopt;
+  }
+  const auto it = map->find(flutter::EncodableValue("cameraId"));
+  if (it == map->end()) {
+    return std::nullopt;
+  }
+  // Dart sends an int as 32 bits when it fits.
+  if (const auto* id = std::get_if<int32_t>(&it->second)) {
+    return *id;
+  }
+  if (const auto* id = std::get_if<int64_t>(&it->second)) {
+    return *id;
+  }
+  return std::nullopt;
+}
+
+bool CameraPlugin::WantsImageFrames(const int64_t texture_id) const {
+  if (!image_stream_active_) {
+    return false;
+  }
+  const int64_t camera = image_camera_;
+  return camera == kAnyCamera || camera == texture_id;
+}
+
 void CameraPlugin::OnImageFrame(const int64_t texture_id,
                                 camera_stream::I420Frame frame) {
-  if (!image_stream_active_ || ihs_pv_post_platform_task == nullptr) {
+  if (!WantsImageFrames(texture_id) || ihs_pv_post_platform_task == nullptr) {
     return;
   }
   bool post = false;
@@ -551,8 +588,9 @@ void CameraPlugin::SendPendingImage() {
     const std::lock_guard lock(image_mutex_);
     pending.swap(pending_image_);
   }
-  // Not from a camera disposed of since.
-  if (pending && image_stream_active_ && image_sink_ &&
+  // Not from a camera disposed of since, or another than the one listened to
+  // now.
+  if (pending && WantsImageFrames(pending->texture_id) && image_sink_ &&
       FindStream(pending->texture_id)) {
     SendI420Frame(std::move(pending->frame));
   }
