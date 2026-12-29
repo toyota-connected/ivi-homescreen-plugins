@@ -16,7 +16,7 @@
 
 #include "video_player.h"
 #include "audio_sink.h"
-#include "gl_context.h"
+#include "gl/shell_egl.h"
 #include "seeking.h"
 #include "vk_frame_ring.h"
 
@@ -43,7 +43,6 @@
 
 #include <backend/backend.h>
 #include <ihs/ihs.h>
-#include <ihs/platform_view.h>
 #include <plugins/common/common.h>
 #include <utility>
 
@@ -183,23 +182,16 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
   } else if (has_video_) {
     /// Setup OpenGL
     {
-      std::optional<ShellEgl> shell;
-      IhsEglContext egl{};
-      egl.struct_size = sizeof(egl);
-      if (ihs_pv_egl_context(&egl) == IHS_PV_OK) {
-        shell = ShellEgl{static_cast<EGLDisplay>(egl.egl_display),
-                         static_cast<EGLConfig>(egl.egl_config),
-                         static_cast<EGLContext>(egl.egl_context)};
-      }
-      gl_ =
-          std::make_unique<GlContext>(m_registrar->texture_registrar(), shell);
+      gl_ = std::make_unique<plugin_common::GlContext>(
+          m_registrar->texture_registrar(), plugin_common::ShellEglFromShell(),
+          "VIDEO_PLAYER_SHARED_CONTEXT");
       if (gl_->own()) {
         ihs::log::info("[VideoPlayer] GL context: its own");
       } else {
         ihs::log::info("[VideoPlayer] GL context: the shell's ({})",
                        gl_->shared_reason());
       }
-      const GlContext::Scope scope(*gl_);
+      const plugin_common::GlContext::Scope scope(*gl_);
       // Without a current context the shader would be built against nothing
       // and the texture could not be registered.
       if (!scope.current()) {
@@ -664,7 +656,7 @@ void VideoPlayer::ReleaseOnPlatform() {
       // Before any texture goes, so the engine is not given a deleted one.
       const std::vector<uint32_t> published =
           gl_lease_ ? gl_lease_->Stop() : std::vector<uint32_t>{};
-      if (const GlContext::Scope scope(*gl_); scope.current()) {
+      if (const plugin_common::GlContext::Scope scope(*gl_); scope.current()) {
         if (dmabuf_import_) {
           dmabuf_import_->Clear();
           dmabuf_import_.reset();
@@ -2015,7 +2007,7 @@ void VideoPlayer::ReleaseFrames() {
   if (!m_valid || !dmabuf_import_) {
     return;
   }
-  if (const GlContext::Scope scope(*gl_); scope.current()) {
+  if (const plugin_common::GlContext::Scope scope(*gl_); scope.current()) {
     dmabuf_import_->Clear();
   }
 }
@@ -2289,7 +2281,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
   if (obj->dmabuf_import_) {
     bool drawn = false;
     {
-      const GlContext::Scope scope(*obj->gl_);
+      const plugin_common::GlContext::Scope scope(*obj->gl_);
       if (!scope.current()) {
         return;  // no context (the shell is shutting down): drop the frame
       }
@@ -2384,7 +2376,7 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
       uv_stride = static_cast<GLsizei>(cw * 2);
     }
     {
-      const GlContext::Scope scope(*obj->gl_);
+      const plugin_common::GlContext::Scope scope(*obj->gl_);
       if (!scope.current()) {
         // No context (the shell is shutting down): drop the frame.
         gst_video_frame_unmap(&frame);

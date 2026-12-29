@@ -145,7 +145,7 @@ Each player draws with a GL context of its own that shares textures with the
 shell's, so players and other plugins do not wait for one another.  Where the
 shell gives no EGL context, cannot wait for a player's work at shutdown (before
 ABI 1.24), or has no `EGL_KHR_surfaceless_context`, the player takes the shell's
-texture context instead, one player at a time.  The log says which
+texture context instead, one user at a time across the plugins.  The log says which
 (`GL context: ...`).
 
 Environment variables:

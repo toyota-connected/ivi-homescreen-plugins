@@ -9,12 +9,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace flutter {
 class TextureRegistrar;
 }
 
-namespace video_player_linux {
+namespace plugin_common {
 
 // What the shell gives a plugin to make a context of its own with
 // (FlutterDesktopPluginRegistrarGetEglContext).
@@ -24,20 +25,22 @@ struct ShellEgl {
   EGLContext share_context;
 };
 
-// The GL context a player draws with.  Where the shell allows it, a context of
-// the player's own that shares objects with the shell's texture context: then
-// players draw at once on their own threads, and none waits for another or for
-// other plugins.  Otherwise the shell's texture context, taken by one player at
-// a time.
+// The GL context a plugin draws with, one for each player, camera or the like.
+// Where the shell allows it, a context of its own that shares objects with the
+// shell's texture context: then each draws on its own thread, and none waits
+// for another or for other plugins.  Otherwise the shell's texture context,
+// taken by one at a time across every plugin that uses this class.
 //
-// Framebuffers and vertex arrays are not shared between contexts, so a player
+// Framebuffers and vertex arrays are not shared between contexts, so the owner
 // makes, uses and deletes them all in its own.  Textures are shared.
 class GlContext {
  public:
   // On the platform thread.  |shell| is empty when the shell gives no EGL
-  // handles.  VIDEO_PLAYER_SHARED_CONTEXT=1 takes the shell's context anyway.
+  // handles.  The environment variable |force_shared|, set to 1, takes the
+  // shell's context anyway.
   GlContext(flutter::TextureRegistrar* textures,
-            const std::optional<ShellEgl>& shell);
+            const std::optional<ShellEgl>& shell,
+            std::string_view force_shared);
 
   // Leaves a context of its own that Destroy did not delete: the registrar may
   // be gone by now.
@@ -46,7 +49,7 @@ class GlContext {
   GlContext(const GlContext&) = delete;
   GlContext& operator=(const GlContext&) = delete;
 
-  // Whether the context is the player's own.
+  // Whether the context is its own.
   [[nodiscard]] bool own() const { return own_; }
   // Why the shell's context is used; empty for one of its own.
   [[nodiscard]] const std::string& shared_reason() const {
@@ -90,9 +93,9 @@ class GlContext {
   EGLDisplay display_{EGL_NO_DISPLAY};
   // Under mutex_.
   EGLContext context_{EGL_NO_CONTEXT};
-  // The player's context is current on one thread at a time: its own lock.
+  // A context is current on one thread at a time: its own lock.
   std::mutex mutex_;
   std::atomic<bool> stopped_{false};
 };
 
-}  // namespace video_player_linux
+}  // namespace plugin_common

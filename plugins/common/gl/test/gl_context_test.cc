@@ -1,7 +1,7 @@
 // Copyright 2026 Toyota Connected North America
 // SPDX-License-Identifier: Apache-2.0
 
-#include "gl_context.h"
+#include "gl/gl_context.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -19,7 +19,7 @@
 #include <flutter/texture_registrar.h>
 #include <gtest/gtest.h>
 
-namespace video_player_linux {
+namespace plugin_common {
 namespace {
 
 // A display without windows and a context on it, as the shell's texture
@@ -122,10 +122,12 @@ class FakeRegistrar : public flutter::TextureRegistrar {
   const ShellContext& shell_;
 };
 
+constexpr char kForce[] = "GL_CONTEXT_TEST_SHARED";
+
 class GlContextTest : public testing::Test {
  protected:
   void SetUp() override {
-    unsetenv("VIDEO_PLAYER_SHARED_CONTEXT");
+    unsetenv("GL_CONTEXT_TEST_SHARED");
     if (!shell_.usable()) {
       GTEST_SKIP() << "no OpenGL ES 2.0 context without a window";
     }
@@ -157,7 +159,7 @@ GLubyte DrawAndRead(const GLubyte red, GLuint* texture) {
 }
 
 TEST_F(GlContextTest, OwnContextSharesTexturesWithTheShell) {
-  GlContext context(&registrar_, shell_.egl());
+  GlContext context(&registrar_, shell_.egl(), kForce);
   ASSERT_TRUE(context.own()) << context.shared_reason();
   GLuint texture = 0;
   {
@@ -182,7 +184,7 @@ TEST_F(GlContextTest, OwnContextSharesTexturesWithTheShell) {
 }
 
 TEST_F(GlContextTest, TakesTheShellsWithoutHandles) {
-  GlContext context(&registrar_, std::nullopt);
+  GlContext context(&registrar_, std::nullopt, kForce);
   EXPECT_FALSE(context.own());
   EXPECT_EQ(context.shared_reason(), "the shell gives no EGL context");
   {
@@ -196,22 +198,21 @@ TEST_F(GlContextTest, TakesTheShellsWithoutHandles) {
 
 TEST_F(GlContextTest, TakesTheShellsWhenWorkCannotBeWaitedFor) {
   registrar_.allow_work = false;
-  const GlContext context(&registrar_, shell_.egl());
+  const GlContext context(&registrar_, shell_.egl(), kForce);
   EXPECT_FALSE(context.own());
-  EXPECT_EQ(context.shared_reason(),
-            "the shell cannot wait for the player's work");
+  EXPECT_EQ(context.shared_reason(), "the shell cannot wait for the work");
 }
 
 TEST_F(GlContextTest, TakesTheShellsWhenAskedTo) {
-  setenv("VIDEO_PLAYER_SHARED_CONTEXT", "1", 1);
-  const GlContext context(&registrar_, shell_.egl());
-  unsetenv("VIDEO_PLAYER_SHARED_CONTEXT");
+  setenv("GL_CONTEXT_TEST_SHARED", "1", 1);
+  const GlContext context(&registrar_, shell_.egl(), kForce);
+  unsetenv("GL_CONTEXT_TEST_SHARED");
   EXPECT_FALSE(context.own());
-  EXPECT_EQ(context.shared_reason(), "VIDEO_PLAYER_SHARED_CONTEXT=1");
+  EXPECT_EQ(context.shared_reason(), "GL_CONTEXT_TEST_SHARED=1");
 }
 
 TEST_F(GlContextTest, StopsOnceTheShellShutsDown) {
-  GlContext context(&registrar_, shell_.egl());
+  GlContext context(&registrar_, shell_.egl(), kForce);
   ASSERT_TRUE(context.own());
   registrar_.allow_work = false;
   {
@@ -229,19 +230,20 @@ TEST_F(GlContextTest, StopsOnceTheShellShutsDown) {
   EXPECT_EQ(registrar_.made_current, 0);
 }
 
-TEST_F(GlContextTest, PlayersDrawAtOnce) {
-  constexpr int kPlayers = 4;
+TEST_F(GlContextTest, OwnersDrawAtOnce) {
+  constexpr int kOwners = 4;
   constexpr int kFrames = 200;
   std::vector<std::unique_ptr<GlContext>> contexts;
-  for (int i = 0; i < kPlayers; ++i) {
-    contexts.push_back(std::make_unique<GlContext>(&registrar_, shell_.egl()));
+  for (int i = 0; i < kOwners; ++i) {
+    contexts.push_back(
+        std::make_unique<GlContext>(&registrar_, shell_.egl(), kForce));
     ASSERT_TRUE(contexts.back()->own());
   }
   std::atomic<int> wrong{0};
   std::atomic<int> not_current{0};
   std::vector<std::thread> threads;
-  threads.reserve(kPlayers);
-  for (int i = 0; i < kPlayers; ++i) {
+  threads.reserve(kOwners);
+  for (int i = 0; i < kOwners; ++i) {
     threads.emplace_back([&, i] {
       const auto red = static_cast<GLubyte>(40 + i * 50);
       for (int frame = 0; frame < kFrames; ++frame) {
@@ -271,4 +273,4 @@ TEST_F(GlContextTest, PlayersDrawAtOnce) {
 }
 
 }  // namespace
-}  // namespace video_player_linux
+}  // namespace plugin_common
