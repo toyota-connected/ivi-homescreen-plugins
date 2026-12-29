@@ -42,6 +42,7 @@
 #include "glib/user_files.h"
 #include "i420.h"
 #include "nv12.h"
+#include "picture_rgb.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
 
@@ -175,6 +176,15 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   decoded_buffer_ = std::make_unique<uint8_t[]>(bytes);
   next_buffer_ = std::make_unique<uint8_t[]>(bytes);
 
+  // A Vulkan backend has no GL: the preview is VkImages there.
+  vk_preview_ = camera_plugin::VkPreview::Create(
+      mode_.format, static_cast<uint32_t>(width_),
+      static_cast<uint32_t>(height_));
+  if (vk_preview_) {
+    RegisterVulkanTexture();
+    return;
+  }
+
   gl_ = std::make_unique<plugin_common::GlContext>(
       registrar_->texture_registrar(), plugin_common::ShellEglFromShell(),
       "CAMERA_SHARED_CONTEXT");
@@ -263,6 +273,25 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   registrar_->texture_registrar()->MarkTextureFrameAvailable(texture_id_);
 }
 
+void camera_stream::RegisterVulkanTexture() {
+  // The callback runs on the raster thread, for each frame the engine draws.
+  texture_variant_ =
+      std::make_shared<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
+          kFlutterDesktopGpuSurfaceTypeVkImage,
+          [preview = vk_preview_.get()](size_t /* width */, size_t /* height */)
+              -> const FlutterDesktopGpuSurfaceDescriptor* {
+            return preview->Acquire();
+          }));
+  texture_id_ =
+      registrar_->texture_registrar()->RegisterTexture(texture_variant_.get());
+  if (texture_id_ < 0) {
+    ihs::log::error("[camera_plugin] Vulkan texture registration failed");
+    vk_preview_.reset();
+    texture_variant_.reset();
+  }
+  // Nothing to mark until the first picture: Acquire has no image before it.
+}
+
 //------------------------------------------------------------------------------
 // Destructor
 //------------------------------------------------------------------------------
@@ -293,7 +322,17 @@ void camera_stream::ReleaseTexture() {
     // After everything made in it.
     gl_->Destroy();
   }
-  if (texture_id_ >= 0) {
+  if (texture_id_ >= 0 && vk_preview_) {
+    // The engine may still be sampling an image.  The completion runs once it
+    // has released every one, and owns the images and the variant until then.
+    textures->UnregisterTexture(
+        texture_id_, [preview = std::move(vk_preview_),
+                      texture = std::move(texture_variant_)]() mutable {
+          preview.reset();
+          texture.reset();
+        });
+    texture_id_ = -1;
+  } else if (texture_id_ >= 0) {
     textures->UnregisterTexture(texture_id_);
     texture_id_ = -1;
   }
@@ -686,8 +725,15 @@ void camera_stream::HandleProcess() {
       }
       new_frame_available_ = true;
       auto* textures = registrar_->texture_registrar();
-      if (const plugin_common::GlContext::Scope context(*gl_);
-          context.current()) {
+      if (!gl_) {
+        // The Vulkan preview: no GL at all.
+        const auto result = vk_preview_
+                                ? vk_preview_->Draw(decoded_buffer_.get())
+                                : camera_plugin::VkPreview::Drawn::kFailed;
+        drawn = result == camera_plugin::VkPreview::Drawn::kYes;
+        broken = result == camera_plugin::VkPreview::Drawn::kFailed;
+      } else if (const plugin_common::GlContext::Scope context(*gl_);
+                 context.current()) {
         const spa_data& data = spa_buf->datas[0];
         if (from_dmabuf) {
           // Where the picture is in the fd: the mapping's offset, and the
@@ -932,7 +978,14 @@ std::optional<std::string> camera_stream::takePicture() const {
       ihs::log::error("[camera_stream] takePicture: no picture yet");
       return std::nullopt;
     }
-    if (mode_.format != CameraFormat::kMjpeg) {
+    if (!gl_) {
+      // No GL preview to read back on a Vulkan backend: converted here, from
+      // the picture last shown.
+      picture.resize(static_cast<size_t>(width_) *
+                     static_cast<size_t>(height_) * 3);
+      camera_plugin::PictureToRgb(mode_.format, decoded_buffer_.get(), width_,
+                                  height_, picture.data());
+    } else if (mode_.format != CameraFormat::kMjpeg) {
       // The preview has it in RGB already, converted on the GPU.  The lock
       // keeps the next frame from being drawn meanwhile.
       if (!ReadPreview(picture)) {

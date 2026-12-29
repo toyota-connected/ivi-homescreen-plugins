@@ -34,6 +34,7 @@
 #include "camera_modes.h"
 #include "gl/gl_context.h"
 #include "preview_gl.h"
+#include "vk_preview.h"
 
 /**
  * CameraStream manages a single PipeWire camera stream and its Flutter
@@ -132,7 +133,7 @@ class camera_stream {
   GLuint gl_texture_{};
   int64_t texture_id_{-1};
   // What the registrar was given; it keeps a pointer into it.
-  std::unique_ptr<flutter::TextureVariant> texture_variant_;
+  std::shared_ptr<flutter::TextureVariant> texture_variant_;
 
   void ReleaseTexture();
   GLuint framebuffer_{};
@@ -155,6 +156,12 @@ class camera_stream {
   // The GL context the preview is made, drawn and read back in: its own where
   // the shell allows it.  Made in the constructor, on the platform thread.
   std::unique_ptr<plugin_common::GlContext> gl_;
+  // On a Vulkan backend, in place of the GL objects: the preview as VkImage
+  // textures.  Shared with the unregistration's completion, which keeps it
+  // until the engine has let go of every image.
+  std::shared_ptr<camera_plugin::VkPreview> vk_preview_;
+  // Registers |vk_preview_|'s images as the preview texture.
+  void RegisterVulkanTexture();
   PreviewGl preview_gl_;
 
   // Private methods
