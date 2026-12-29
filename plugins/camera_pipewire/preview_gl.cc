@@ -31,6 +31,10 @@ namespace {
 // DRM_FORMAT_ABGR8888, without libdrm: R G B A in memory, one texel for each
 // Y0 U Y1 V of YUY2.
 constexpr EGLint kDrmFormatAbgr8888 = 0x34324241;
+// DRM_FORMAT_R8 and DRM_FORMAT_GR88: NV12's Y plane, and its UV plane with U
+// as red and V as green.
+constexpr EGLint kDrmFormatR8 = 0x20203852;
+constexpr EGLint kDrmFormatGr88 = 0x38385247;
 
 PFNEGLCREATEIMAGEKHRPROC create_image;
 PFNEGLDESTROYIMAGEKHRPROC destroy_image;
@@ -104,6 +108,8 @@ uniform sampler2D u_source;
 uniform sampler2D u_chroma;
 uniform vec2 u_source_size;
 uniform vec2 u_chroma_size;
+// 1 where V is in green, as imported; 0 where it is in alpha, as copied.
+uniform float u_chroma_green;
 void main() {
   vec2 pixel = floor(gl_FragCoord.xy);
   float y = texture2D(u_source, (pixel + 0.5) / u_source_size).r;
@@ -111,7 +117,7 @@ void main() {
                       (floor(pixel / 2.0) + 0.5) / u_chroma_size);
   float c = y - 16.0 / 255.0;
   float d = uv.r - 128.0 / 255.0;
-  float e = uv.a - 128.0 / 255.0;
+  float e = mix(uv.a, uv.g, u_chroma_green) - 128.0 / 255.0;
   vec3 rgb = vec3(1.164 * c + 1.596 * e,
                   1.164 * c - 0.392 * d - 0.813 * e,
                   1.164 * c + 2.017 * d);
@@ -230,6 +236,7 @@ bool PreviewGl::Make() {
   }
   source_size_location_ = glGetUniformLocation(program_, "u_source_size");
   chroma_size_location_ = glGetUniformLocation(program_, "u_chroma_size");
+  chroma_green_location_ = glGetUniformLocation(program_, "u_chroma_green");
   glUseProgram(program_);
   glUniform1i(glGetUniformLocation(program_, "u_source"), 0);
   if (format_ == CameraFormat::kNv12) {
@@ -283,7 +290,7 @@ bool PreviewGl::Draw(const uint8_t* pixels, const GLuint framebuffer) {
         pixels + static_cast<size_t>(width_) * static_cast<size_t>(height_));
     glBindTexture(GL_TEXTURE_2D, 0);
   }
-  DrawFrom(source_, framebuffer);
+  DrawFrom(source_, chroma_, false, framebuffer);
   // Flutter's raster thread reads the texture from another context.
   glFlush();
   return true;
@@ -311,27 +318,63 @@ bool PreviewGl::CanImport() {
 }
 
 bool PreviewGl::DrawDmaBuf(const DmaBuf& picture, const GLuint framebuffer) {
-  if (format_ != CameraFormat::kYuy2 || !Ready()) {
+  if (format_ == CameraFormat::kMjpeg || !Ready()) {
     return false;
   }
   EGLDisplay display = eglGetCurrentDisplay();
-  // Linear: no modifier is given, and V4L2's buffers have none.
-  const std::array<EGLint, 13> attributes = {
-      EGL_WIDTH,
-      source_width_,
-      EGL_HEIGHT,
-      height_,
-      EGL_LINUX_DRM_FOURCC_EXT,
-      kDrmFormatAbgr8888,
-      EGL_DMA_BUF_PLANE0_FD_EXT,
-      picture.fd,
-      EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-      static_cast<EGLint>(picture.offset),
-      EGL_DMA_BUF_PLANE0_PITCH_EXT,
-      picture.stride,
-      EGL_NONE};
   // Made for each picture: a buffer's fd can be another buffer's once the
   // stream's buffers are made again.
+  std::array<EGLImageKHR, 2> images{EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR};
+  bool ok = false;
+  if (format_ == CameraFormat::kYuy2) {
+    images[0] = Import(display, picture.fd, picture.offset, picture.stride,
+                       kDrmFormatAbgr8888, source_width_, height_);
+    ok = images[0] != EGL_NO_IMAGE_KHR && Bind(imported_, images[0]);
+  } else {
+    // Y as one channel, and U and V as two at half the size each way: the
+    // shader converts them, as it does what is copied.
+    images[0] = Import(display, picture.fd, picture.offset, picture.stride,
+                       kDrmFormatR8, width_, height_);
+    images[1] = Import(display, picture.chroma_fd, picture.chroma_offset,
+                       picture.chroma_stride, kDrmFormatGr88, (width_ + 1) / 2,
+                       (height_ + 1) / 2);
+    ok = images[0] != EGL_NO_IMAGE_KHR && images[1] != EGL_NO_IMAGE_KHR &&
+         Bind(imported_, images[0]) && Bind(imported_chroma_, images[1]);
+  }
+  if (ok) {
+    DrawFrom(imported_, imported_chroma_, true, framebuffer);
+    // The camera writes the buffer again once it is back.
+    glFinish();
+  }
+  for (EGLImageKHR image : images) {
+    if (image != EGL_NO_IMAGE_KHR) {
+      destroy_image(display, image);
+    }
+  }
+  return ok;
+}
+
+EGLImageKHR PreviewGl::Import(EGLDisplay display,
+                              const int fd,
+                              const uint32_t offset,
+                              const int stride,
+                              const EGLint fourcc,
+                              const int width,
+                              const int height) {
+  // Linear: no modifier is given, and V4L2's buffers have none.
+  const std::array<EGLint, 13> attributes = {EGL_WIDTH,
+                                             width,
+                                             EGL_HEIGHT,
+                                             height,
+                                             EGL_LINUX_DRM_FOURCC_EXT,
+                                             fourcc,
+                                             EGL_DMA_BUF_PLANE0_FD_EXT,
+                                             fd,
+                                             EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+                                             static_cast<EGLint>(offset),
+                                             EGL_DMA_BUF_PLANE0_PITCH_EXT,
+                                             stride,
+                                             EGL_NONE};
   EGLImageKHR image =
       create_image(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr,
                    attributes.data());
@@ -342,37 +385,39 @@ bool PreviewGl::DrawDmaBuf(const DmaBuf& picture, const GLuint framebuffer) {
     ihs::log::warn(
         "[PreviewGl] a dma-buf with rows {} bytes apart cannot be imported: "
         "0x{:X}",
-        picture.stride, eglGetError());
-    return false;
+        stride, eglGetError());
   }
-  if (imported_ == 0) {
-    glGenTextures(1, &imported_);
-    glBindTexture(GL_TEXTURE_2D, imported_);
+  return image;
+}
+
+bool PreviewGl::Bind(GLuint& texture, EGLImageKHR image) {
+  if (texture == 0) {
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   }
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, imported_);
+  glBindTexture(GL_TEXTURE_2D, texture);
   // The context is shared: what is pending is someone else's.
   while (glGetError() != GL_NO_ERROR) {
   }
   target_texture(GL_TEXTURE_2D, image);
   const GLenum error = glGetError();
-  if (error == GL_NO_ERROR) {
-    DrawFrom(imported_, framebuffer);
-    // The camera writes the buffer again once it is back.
-    glFinish();
-  } else {
+  glBindTexture(GL_TEXTURE_2D, 0);
+  if (error != GL_NO_ERROR) {
     ihs::log::error("[PreviewGl] a dma-buf cannot be a texture: 0x{:X}", error);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    return false;
   }
-  destroy_image(display, image);
-  return error == GL_NO_ERROR;
+  return true;
 }
 
-void PreviewGl::DrawFrom(const GLuint source, const GLuint framebuffer) const {
+void PreviewGl::DrawFrom(const GLuint source,
+                         const GLuint chroma,
+                         const bool chroma_green,
+                         const GLuint framebuffer) const {
   // The context is shared with other plugins: set what the draw depends on.
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, source);
@@ -385,7 +430,7 @@ void PreviewGl::DrawFrom(const GLuint source, const GLuint framebuffer) const {
   glDisable(GL_CULL_FACE);
   if (format_ == CameraFormat::kNv12) {
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, chroma_);
+    glBindTexture(GL_TEXTURE_2D, chroma);
     glActiveTexture(GL_TEXTURE0);
   }
   glUseProgram(program_);
@@ -397,6 +442,7 @@ void PreviewGl::DrawFrom(const GLuint source, const GLuint framebuffer) const {
     const int chroma_height = (height_ + 1) / 2;
     glUniform2f(chroma_size_location_, static_cast<GLfloat>(chroma_width),
                 static_cast<GLfloat>(chroma_height));
+    glUniform1f(chroma_green_location_, chroma_green ? 1.0F : 0.0F);
   }
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   glEnableVertexAttribArray(kPositionAttribute);
@@ -430,5 +476,9 @@ void PreviewGl::Release() {
   if (imported_ != 0) {
     glDeleteTextures(1, &imported_);
     imported_ = 0;
+  }
+  if (imported_chroma_ != 0) {
+    glDeleteTextures(1, &imported_chroma_);
+    imported_chroma_ = 0;
   }
 }

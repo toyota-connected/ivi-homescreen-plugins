@@ -180,8 +180,9 @@ class camera_stream {
   std::atomic<int> run_{0};
   std::atomic<bool> shown_{false};
   std::atomic<bool> failed_{false};
-  // YUY2 pictures are asked for in dma-bufs and drawn where they are.  Set
-  // once the texture is made; false from the first that cannot be imported.
+  // YUY2 and NV12 pictures are asked for in dma-bufs and drawn where they
+  // are.  Set once the texture is made; false from the first that cannot be
+  // imported.
   std::atomic<bool> dmabuf_{false};
   // The type of the last frame's memory, logged when it changes.  PipeWire's
   // thread only.

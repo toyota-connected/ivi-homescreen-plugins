@@ -389,6 +389,86 @@ TEST(PreviewGl, ConvertsNv12) {
   preview.Release();
 }
 
+TEST(PreviewGl, DrawsNv12FromDmaBuf) {
+  const Context context;
+  if (!context.ok()) {
+    GTEST_SKIP() << "no OpenGL ES 2.0 context without a window";
+  }
+  if (!PreviewGl::CanImport()) {
+    GTEST_SKIP() << "no dma-buf import";
+  }
+  constexpr int kWidth = 101;
+  constexpr int kHeight = 37;
+  constexpr int kChromaRows = (kHeight + 1) / 2;
+  constexpr int kChromaRow = (kWidth + 1) / 2 * 2;
+  // Rows padded to 256 bytes, which every GPU takes as a pitch.
+  constexpr int kStride = 256;
+  const auto nv12 = Nv12(kWidth, kHeight);
+  const uint8_t* uv = nv12.data() + static_cast<size_t>(kWidth) * kHeight;
+  // The UV rows after the Y rows, as V4L2 gives them.
+  const DmaBuf one(static_cast<size_t>(kStride) * (kHeight + kChromaRows));
+  // And in a buffer of their own.
+  const DmaBuf y_plane(static_cast<size_t>(kStride) * kHeight);
+  const DmaBuf uv_plane(static_cast<size_t>(kStride) * kChromaRows);
+  if (!one.ok() || !y_plane.ok() || !uv_plane.ok()) {
+    GTEST_SKIP() << "no /dev/udmabuf to make a dma-buf with";
+  }
+  for (int row = 0; row < kHeight; ++row) {
+    std::memcpy(one.data() + Offset(row, kStride, 0),
+                nv12.data() + Offset(row, kWidth, 0), kWidth);
+    std::memcpy(y_plane.data() + Offset(row, kStride, 0),
+                nv12.data() + Offset(row, kWidth, 0), kWidth);
+  }
+  for (int row = 0; row < kChromaRows; ++row) {
+    std::memcpy(one.data() + Offset(kHeight + row, kStride, 0),
+                uv + Offset(row, kChromaRow, 0), kChromaRow);
+    std::memcpy(uv_plane.data() + Offset(row, kStride, 0),
+                uv + Offset(row, kChromaRow, 0), kChromaRow);
+  }
+  const Target target(kWidth, kHeight);
+  ASSERT_TRUE(target.complete());
+  PreviewGl preview(CameraFormat::kNv12, kWidth, kHeight);
+  const auto check = [&](const char* what) {
+    const auto rgba = target.Read();
+    int worst = 0;
+    for (int row = 0; row < kHeight; ++row) {
+      for (int x = 0; x < kWidth; ++x) {
+        const uint8_t* c = &uv[Offset(row / 2, kChromaRow, (x / 2) * 2)];
+        int want[3];
+        Reference(nv12[Offset(row, kWidth, x)], c[0], c[1], want);
+        const uint8_t* got = &rgba[Offset(row, kWidth * 4, x * 4)];
+        for (int i = 0; i < 3; ++i) {
+          worst = std::max(worst, std::abs(got[i] - want[i]));
+        }
+      }
+    }
+    EXPECT_LE(worst, kTolerance) << what;
+  };
+
+  PreviewGl::DmaBuf in_one{one.fd(), 0, kStride};
+  in_one.chroma_fd = one.fd();
+  in_one.chroma_offset = static_cast<uint32_t>(kStride * kHeight);
+  in_one.chroma_stride = kStride;
+  ASSERT_TRUE(preview.DrawDmaBuf(in_one, target.framebuffer()));
+  ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+  check("in one buffer");
+
+  // Something else first, so that the second draw is seen to replace it.
+  ASSERT_TRUE(preview.Draw(std::vector<uint8_t>(nv12.size(), 16).data(),
+                           target.framebuffer()));
+  PreviewGl::DmaBuf in_two{y_plane.fd(), 0, kStride};
+  in_two.chroma_fd = uv_plane.fd();
+  in_two.chroma_offset = 0;
+  in_two.chroma_stride = kStride;
+  ASSERT_TRUE(preview.DrawDmaBuf(in_two, target.framebuffer()));
+  check("in two buffers");
+
+  // And copied again after: V back in alpha.
+  ASSERT_TRUE(preview.Draw(nv12.data(), target.framebuffer()));
+  check("copied after");
+  preview.Release();
+}
+
 TEST(PreviewGl, CopiesRgb) {
   const Context context;
   if (!context.ok()) {
