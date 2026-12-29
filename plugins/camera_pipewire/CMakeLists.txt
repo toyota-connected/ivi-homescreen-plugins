@@ -28,8 +28,6 @@ add_library(plugin_camera_pipewire STATIC
         camera_stream.h
         preview_gl.cc
         preview_gl.h
-        texture_context.cc
-        texture_context.h
         camera_modes.cc
         camera_modes.h
         i420.cc
@@ -50,6 +48,7 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
         flutter
         platform_homescreen
         plugin_common
+        plugin_common_gl
         plugin_common_glib
 )
 

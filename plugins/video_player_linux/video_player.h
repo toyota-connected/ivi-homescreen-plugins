@@ -34,7 +34,7 @@
 #include "convert_group.h"
 #include "dmabuf_import.h"
 #include "dmabuf_probe.h"
-#include "gl_context.h"
+#include "gl/gl_context.h"
 #include "gl_frame_lease.h"
 #include "media_discovery.h"
 #include "nv12.h"
@@ -295,7 +295,7 @@ class VideoPlayer {
   gint current_video_{};
   // The GL context the shader and the dma-buf import live in; made on the
   // platform thread with the shader.
-  std::unique_ptr<GlContext> gl_;
+  std::unique_ptr<plugin_common::GlContext> gl_;
   std::unique_ptr<nv12::Shader> shader_;
   std::atomic<bool> is_looping_{};
   std::atomic<bool> is_buffering_{};

@@ -26,7 +26,6 @@ add_library(${PLUGIN_NAME} STATIC
         audio_sink.cc
         dmabuf_import.cc
         dmabuf_probe.cc
-        gl_context.cc
         media_discovery.cc
         video_player.cc
         vk_frame_ring.cc
@@ -62,7 +61,7 @@ target_include_directories(${PLUGIN_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include
         ${CMAKE_SOURCE_DIR}/shared/include
         ${CMAKE_BINARY_DIR}/shared/include)
-target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfig::GST PkgConfig::UDEV PkgConfig::GLES plugin_common_glib)
+target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfig::GST PkgConfig::UDEV PkgConfig::GLES plugin_common_glib plugin_common_gl)
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/audio_sink)
@@ -187,6 +186,5 @@ endif()
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/color)
-    add_subdirectory(test/gl_context)
     add_subdirectory(test/vulkan)
 endif ()

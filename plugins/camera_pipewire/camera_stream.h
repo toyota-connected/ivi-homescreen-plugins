@@ -32,6 +32,7 @@
 #include <pipewire/pipewire.h>
 
 #include "camera_modes.h"
+#include "gl/gl_context.h"
 #include "preview_gl.h"
 
 /**
@@ -150,6 +151,9 @@ class camera_stream {
   const int width_;
   const int height_;
   // Draws the pictures into |gl_texture_|, with the texture context current.
+  // The GL context the preview is made, drawn and read back in: its own where
+  // the shell allows it.  Made in the constructor, on the platform thread.
+  std::unique_ptr<plugin_common::GlContext> gl_;
   PreviewGl preview_gl_;
 
   // Private methods

@@ -1,7 +1,7 @@
 // Copyright 2026 Toyota Connected North America
 // SPDX-License-Identifier: Apache-2.0
 
-#include "gl_context.h"
+#include "gl/gl_context.h"
 
 #include <cstdlib>
 #include <string_view>
@@ -11,12 +11,12 @@
 
 #include "logging/logging.h"
 
-namespace video_player_linux {
+namespace plugin_common {
 
 namespace {
 
 // The shell's texture context is current on one thread at a time, and every
-// player that falls back to it takes it.
+// owner that falls back to it, in any plugin, takes it.
 std::mutex& SharedMutex() {
   static std::mutex mutex;
   return mutex;
@@ -42,11 +42,13 @@ bool HasExtension(const char* extensions, const std::string_view name) {
 }  // namespace
 
 GlContext::GlContext(flutter::TextureRegistrar* textures,
-                     const std::optional<ShellEgl>& shell)
+                     const std::optional<ShellEgl>& shell,
+                     const std::string_view force_shared)
     : textures_(textures) {
-  const char* env = std::getenv("VIDEO_PLAYER_SHARED_CONTEXT");
+  const std::string name(force_shared);
+  const char* env = name.empty() ? nullptr : std::getenv(name.c_str());
   if (env != nullptr && std::string_view(env) == "1") {
-    shared_reason_ = "VIDEO_PLAYER_SHARED_CONTEXT=1";
+    shared_reason_ = name + "=1";
     return;
   }
   if (!shell || shell->display == EGL_NO_DISPLAY ||
@@ -54,10 +56,10 @@ GlContext::GlContext(flutter::TextureRegistrar* textures,
     shared_reason_ = "the shell gives no EGL context";
     return;
   }
-  // Without it shutdown would not wait for the player's work before it
-  // destroys the display.
+  // Without it shutdown would not wait for the work before it destroys the
+  // display.
   if (!textures_->TextureBeginWork()) {
-    shared_reason_ = "the shell cannot wait for the player's work";
+    shared_reason_ = "the shell cannot wait for the work";
     return;
   }
   if (!HasExtension(eglQueryString(shell->display, EGL_EXTENSIONS),
@@ -129,7 +131,7 @@ GlContext::Scope::Scope(GlContext& context) : context_(context) {
   current_ = eglMakeCurrent(context_.display_, EGL_NO_SURFACE, EGL_NO_SURFACE,
                             context_.context_) == EGL_TRUE;
   if (!current_) {
-    ihs::log::error("[VideoPlayer] cannot make the GL context current: 0x{:X}",
+    ihs::log::error("[GlContext] cannot make the context current: 0x{:X}",
                     eglGetError());
   }
 }
@@ -150,4 +152,4 @@ GlContext::Scope::~Scope() {
   }
 }
 
-}  // namespace video_player_linux
+}  // namespace plugin_common

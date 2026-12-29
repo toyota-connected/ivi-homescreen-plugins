@@ -47,4 +47,7 @@ jobs:
     uses: ./.github/workflows/_plugin_cpp-ci.yaml
     with:
       name: "common"
+      # gl/gl_context's test draws with Mesa's OpenGL on the CPU.
+      apt-packages: "libgl1-mesa-dri libegl-mesa0"
+      unit-tests: true
       

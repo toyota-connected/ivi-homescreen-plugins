@@ -45,11 +45,19 @@ Recording a video is not implemented.  `startVideoRecording` and
 It is off by default.  Turn it on with `-DBUILD_PLUGIN_CAMERA_PIPEWIRE=ON`.  It
 needs the development files of `libpipewire-0.3`, `glib-2.0` and `libjpeg`.
 
+Each camera draws its preview with a GL context of its own that shares textures
+with the shell's, so cameras and other plugins do not wait for one another.
+Where the shell gives no EGL context, cannot wait for the plugin's work at
+shutdown (before ABI 1.24), or has no `EGL_KHR_surfaceless_context`, the camera
+takes the shell's texture context instead, one user at a time across the plugins.  The log says
+which (`GL context: ...`).
+
 ## Environment variables
 
 - `CAMERA_OUTPUT_FORMAT` takes only `YUY2` or only `MJPEG` from the camera.
   Without it the plugin takes the one that suits the size and rate, and YUY2 if
   both do.
+- `CAMERA_SHARED_CONTEXT=1` takes the shell's texture context anyway.
 
 ## Functional Test Case
 
