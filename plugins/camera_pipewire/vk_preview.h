@@ -153,6 +153,10 @@ class VkPreview {
   const CameraFormat format_;
   const uint32_t width_;
   const uint32_t height_;
+  void ChooseGroup(const VkPhysicalDeviceLimits& limits);
+  // The conversion shader's workgroup size, in invocations.
+  uint32_t group_x_{8};
+  uint32_t group_y_{8};
   std::unique_ptr<Fn> fn_;
   VkPhysicalDevice physical_device_{VK_NULL_HANDLE};
   VkDevice device_{VK_NULL_HANDLE};

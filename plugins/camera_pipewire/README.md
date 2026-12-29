@@ -77,9 +77,11 @@ and NV12 are read by the shader from the camera's dma-bufs where the device
 imports them (`dma-buf import on` in the log); otherwise, and for MJPEG, each
 picture is copied to the GPU.  A picture is converted on the CPU there: from
 the frame last shown, or, when the frames are not copied, from the next one,
-which takePicture waits for.  The log says `Vulkan textures: ...`, and `the engine took its
-first image` once it draws one; an engine from before Flutter 3.50 takes the
-texture and never does.
+which takePicture waits for.  Each invocation converts 8 pixels of a row, in
+groups of 16x16 where the device allows that many, else 8x8.  The log says
+`Vulkan textures: ...`, with the group size, and `the engine took its first
+image` once it draws one; an engine from before Flutter 3.50 takes the texture
+and never does.
 
 ## Environment variables
 
@@ -87,6 +89,10 @@ texture and never does.
   the camera.  Without it the plugin takes the one that suits the size and
   rate, in that order if more than one does.
 - `CAMERA_SHARED_CONTEXT=1` takes the shell's texture context anyway.
+- `CAMERA_DMABUF=0` copies each picture instead of drawing from the camera's
+  dma-bufs.
+- `CAMERA_VK_GROUP=32x8` and the like sets the Vulkan shader's group size, to
+  measure others.
 
 ## Functional Test Case
 

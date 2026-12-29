@@ -21,9 +21,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <vector>
 
@@ -65,8 +67,8 @@ struct Params {
   uint32_t chroma_stride;
 };
 
-// Each invocation converts a pixel, in groups of 8x8.
-constexpr uint32_t kGroup = 8;
+// Each invocation converts 8 pixels of a row.
+constexpr uint32_t kPixelsPerInvocation = 8;
 
 // A non-dispatchable handle as the 64-bit value FlutterDesktopVulkanImage
 // carries: a pointer on 64-bit targets, already an integer on 32-bit ones.
@@ -179,6 +181,45 @@ size_t VkPreview::PictureBytes() const {
   return 0;
 }
 
+// 16x16 where the device allows it, else 8x8; CAMERA_VK_GROUP=32x8 and the
+// like to measure others.  At 1280x720 on a Raspberry Pi 4 (V3D 4.2, Mesa
+// 26.2), the share of its compute engine for YUY2: 16x16 18%, 32x8 18%, 8x32
+// 18%, 16x8 21%, 8x16 21%, 32x4 21%, 8x8 34%, 16x4 33%.  NV12 the same within
+// 1%.  On a desktop GPU any of them takes well under a millisecond.
+void VkPreview::ChooseGroup(const VkPhysicalDeviceLimits& limits) {
+  const auto fits = [&](const uint32_t x, const uint32_t y) {
+    return x <= limits.maxComputeWorkGroupSize[0] &&
+           y <= limits.maxComputeWorkGroupSize[1] &&
+           x * y <= limits.maxComputeWorkGroupInvocations;
+  };
+  if (fits(16, 16)) {
+    group_x_ = 16;
+    group_y_ = 16;
+  }
+  if (const char* env = std::getenv("CAMERA_VK_GROUP")) {
+    // Two decimal numbers with an 'x' between them and nothing else.
+    const auto number = [](const std::string_view digits) -> uint32_t {
+      uint32_t value = 0;
+      const char* const end = digits.data() + digits.size();
+      const auto [stop, error] = std::from_chars(digits.data(), end, value);
+      return error == std::errc() && stop == end && value <= 1024 ? value : 0;
+    };
+    const std::string_view text(env);
+    const auto split = text.find('x');
+    const uint32_t x =
+        split == std::string_view::npos ? 0 : number(text.substr(0, split));
+    const uint32_t y =
+        split == std::string_view::npos ? 0 : number(text.substr(split + 1));
+    if (x > 0 && y > 0 && fits(x, y)) {
+      group_x_ = x;
+      group_y_ = y;
+    } else {
+      ihs::log::warn("[VkPreview] CAMERA_VK_GROUP={} does not fit; {}x{}", env,
+                     group_x_, group_y_);
+    }
+  }
+}
+
 bool VkPreview::Init() {
   IhsVulkanContext ctx{};
   ctx.struct_size = sizeof(ctx);
@@ -212,6 +253,13 @@ bool VkPreview::Init() {
       reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
           gipa(instance, "vkGetPhysicalDeviceMemoryProperties"));
   ok = f.GetPhysicalDeviceMemoryProperties != nullptr;
+  if (const auto properties =
+          reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+              gipa(instance, "vkGetPhysicalDeviceProperties"))) {
+    VkPhysicalDeviceProperties props{};
+    properties(physical_device_, &props);
+    ChooseGroup(props.limits);
+  }
 #define CAMERA_VK_DEVICE_FN(name) \
   f.name = reinterpret_cast<PFN_vk##name>(device_fn("vk" #name))
   CAMERA_VK_DEVICE_FN(CreateImage);
@@ -298,8 +346,8 @@ bool VkPreview::Init() {
   can_import_ = format_ != CameraFormat::kMjpeg && InitImport(ctx);
   ihs::log::info(
       "[VkPreview] Vulkan textures: {}x{} RGBA from {}, {} images, converted "
-      "on the GPU; dma-buf import {}",
-      width_, height_, CameraFormatName(format_), kSlots,
+      "on the GPU in {}x{} groups; dma-buf import {}",
+      width_, height_, CameraFormatName(format_), kSlots, group_x_, group_y_,
       can_import_ ? "on" : "off");
   return true;
 }
@@ -421,12 +469,24 @@ bool VkPreview::InitPipeline() {
     ihs::log::error("[VkPreview] vkCreateShaderModule failed");
     return false;
   }
+  // The shader's local_size_x_id and local_size_y_id.
+  const std::array<VkSpecializationMapEntry, 2> entries{{
+      {0, 0, sizeof(uint32_t)},
+      {1, sizeof(uint32_t), sizeof(uint32_t)},
+  }};
+  const std::array<uint32_t, 2> group{group_x_, group_y_};
+  VkSpecializationInfo specialization{};
+  specialization.mapEntryCount = static_cast<uint32_t>(entries.size());
+  specialization.pMapEntries = entries.data();
+  specialization.dataSize = sizeof(group);
+  specialization.pData = group.data();
   VkComputePipelineCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
   info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   info.stage.module = shader;
   info.stage.pName = "main";
+  info.stage.pSpecializationInfo = &specialization;
   info.layout = pipeline_layout_;
   const VkResult result = f.CreateComputePipelines(device_, VK_NULL_HANDLE, 1,
                                                    &info, nullptr, &pipeline_);
@@ -935,8 +995,10 @@ bool VkPreview::Convert(Slot& slot,
                           pipeline_layout_, 0, 1, &slot.set, 0, nullptr);
   f.CmdPushConstants(slot.cmd, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                      sizeof(params), &params);
-  f.CmdDispatch(slot.cmd, (width_ + kGroup - 1) / kGroup,
-                (height_ + kGroup - 1) / kGroup, 1);
+  const uint32_t columns =
+      (width_ + kPixelsPerInvocation - 1) / kPixelsPerInvocation;
+  f.CmdDispatch(slot.cmd, (columns + group_x_ - 1) / group_x_,
+                (height_ + group_y_ - 1) / group_y_, 1);
   VkImageMemoryBarrier to_read = to_write;
   to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
   to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
