@@ -16,6 +16,7 @@
 
 #include "video_player.h"
 #include "audio_sink.h"
+#include "gl_context.h"
 #include "seeking.h"
 #include "vk_frame_ring.h"
 
@@ -42,16 +43,13 @@
 
 #include <backend/backend.h>
 #include <ihs/ihs.h>
+#include <ihs/platform_view.h>
 #include <plugins/common/common.h>
 #include <utility>
 
 #define GSTREAMER_DEBUG 0
 
 namespace video_player_linux {
-
-// Serialize access to the shared EGL texture context across all players.
-// EGL contexts can only be current on one thread at a time.
-static std::mutex g_texture_context_mutex;
 
 // The players that share this GPU's conversion budget, or null when it has
 // none.  Made by the first player with a GL context, which must be current.
@@ -185,11 +183,27 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
   } else if (has_video_) {
     /// Setup OpenGL
     {
-      std::lock_guard ctx_lock(g_texture_context_mutex);
+      std::optional<ShellEgl> shell;
+      IhsEglContext egl{};
+      egl.struct_size = sizeof(egl);
+      if (ihs_pv_egl_context(&egl) == IHS_PV_OK) {
+        shell = ShellEgl{static_cast<EGLDisplay>(egl.egl_display),
+                         static_cast<EGLConfig>(egl.egl_config),
+                         static_cast<EGLContext>(egl.egl_context)};
+      }
+      gl_ =
+          std::make_unique<GlContext>(m_registrar->texture_registrar(), shell);
+      if (gl_->own()) {
+        ihs::log::info("[VideoPlayer] GL context: its own");
+      } else {
+        ihs::log::info("[VideoPlayer] GL context: the shell's ({})",
+                       gl_->shared_reason());
+      }
+      const GlContext::Scope scope(*gl_);
       // Without a current context the shader would be built against nothing
       // and the texture could not be registered.
-      if (!m_registrar->texture_registrar()->TextureMakeCurrent()) {
-        ihs::log::error("[VideoPlayer] No texture context; cannot set up GL");
+      if (!scope.current()) {
+        ihs::log::error("[VideoPlayer] No GL context; cannot set up GL");
         m_valid = false;
         return;
       }
@@ -200,7 +214,6 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
       if (!shader_->valid()) {
         // Neither the GLSL ES 3.00 nor the 1.00 program built (logged).
         shader_.reset();
-        m_registrar->texture_registrar()->TextureClearCurrent();
         m_valid = false;
         return;
       }
@@ -251,7 +264,6 @@ VideoPlayer::VideoPlayer(flutter::PluginRegistrarDesktop* registrar,
               {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)});
         }
       }
-      m_registrar->texture_registrar()->TextureClearCurrent();
     }
 
     /// Setup GL Texture 2D
@@ -649,11 +661,10 @@ void VideoPlayer::ReleaseOnPlatform() {
       convert_id_ = 0;
     }
     if (shader_) {
-      std::lock_guard ctx_lock(g_texture_context_mutex);
       // Before any texture goes, so the engine is not given a deleted one.
       const std::vector<uint32_t> published =
           gl_lease_ ? gl_lease_->Stop() : std::vector<uint32_t>{};
-      if (m_registrar->texture_registrar()->TextureMakeCurrent()) {
+      if (const GlContext::Scope scope(*gl_); scope.current()) {
         if (dmabuf_import_) {
           dmabuf_import_->Clear();
           dmabuf_import_.reset();
@@ -664,7 +675,6 @@ void VideoPlayer::ReleaseOnPlatform() {
           }
         }
         shader_.reset();
-        m_registrar->texture_registrar()->TextureClearCurrent();
       } else {
         // As for the shader: the images go with the context.
         if (dmabuf_import_) {
@@ -678,6 +688,10 @@ void VideoPlayer::ReleaseOnPlatform() {
         // once, at shutdown.
         [[maybe_unused]] const nv12::Shader* abandoned = shader_.release();
       }
+    }
+    if (gl_) {
+      // After everything made in it.
+      gl_->Destroy();
     }
   }
 
@@ -2001,10 +2015,8 @@ void VideoPlayer::ReleaseFrames() {
   if (!m_valid || !dmabuf_import_) {
     return;
   }
-  std::lock_guard ctx_lock(g_texture_context_mutex);
-  if (m_registrar->texture_registrar()->TextureMakeCurrent()) {
+  if (const GlContext::Scope scope(*gl_); scope.current()) {
     dmabuf_import_->Clear();
-    m_registrar->texture_registrar()->TextureClearCurrent();
   }
 }
 
@@ -2277,8 +2289,8 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
   if (obj->dmabuf_import_) {
     bool drawn = false;
     {
-      std::lock_guard ctx_lock(g_texture_context_mutex);
-      if (!obj->m_registrar->texture_registrar()->TextureMakeCurrent()) {
+      const GlContext::Scope scope(*obj->gl_);
+      if (!scope.current()) {
         return;  // no context (the shell is shutting down): drop the frame
       }
       obj->FitTarget();
@@ -2324,7 +2336,6 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
         obj->dmabuf_import_->Clear();
         obj->dmabuf_import_.reset();
       }
-      obj->m_registrar->texture_registrar()->TextureClearCurrent();
     }
     if (drawn) {
       obj->m_registrar->texture_registrar()->MarkTextureFrameAvailable(
@@ -2373,8 +2384,8 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
       uv_stride = static_cast<GLsizei>(cw * 2);
     }
     {
-      std::lock_guard ctx_lock(g_texture_context_mutex);
-      if (!obj->m_registrar->texture_registrar()->TextureMakeCurrent()) {
+      const GlContext::Scope scope(*obj->gl_);
+      if (!scope.current()) {
         // No context (the shell is shutting down): drop the frame.
         gst_video_frame_unmap(&frame);
         return;
@@ -2417,8 +2428,6 @@ void VideoPlayer::DrawFrame(VideoPlayer* obj, GstBuffer* buffer) {
         obj->shader_->blit_to_front();
       }
       obj->PublishTarget();
-
-      obj->m_registrar->texture_registrar()->TextureClearCurrent();
     }
 
     obj->m_registrar->texture_registrar()->MarkTextureFrameAvailable(

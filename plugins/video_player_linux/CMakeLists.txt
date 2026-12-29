@@ -26,6 +26,7 @@ add_library(${PLUGIN_NAME} STATIC
         audio_sink.cc
         dmabuf_import.cc
         dmabuf_probe.cc
+        gl_context.cc
         media_discovery.cc
         video_player.cc
         vk_frame_ring.cc
@@ -186,5 +187,6 @@ endif()
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/color)
+    add_subdirectory(test/gl_context)
     add_subdirectory(test/vulkan)
 endif ()
