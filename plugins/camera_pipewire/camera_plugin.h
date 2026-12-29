@@ -129,6 +129,10 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
 
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
       image_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      lifecycle_channel_;
+  // Disposes of every camera, as for a Dart side that started again.
+  void DisposeAll();
   // Used on the platform thread only.
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> image_sink_;
   void StartImageStream();
