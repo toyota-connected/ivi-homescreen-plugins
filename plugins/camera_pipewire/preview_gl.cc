@@ -92,6 +92,33 @@ void main() {
 }
 )";
 
+// Y from its own texture, and U and V from the texel of the pixel's two by two,
+// each read from the middle of its texel as for YUY2.  The same BT.601.
+constexpr char kNv12Shader[] = R"(
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D u_source;
+uniform sampler2D u_chroma;
+uniform vec2 u_source_size;
+uniform vec2 u_chroma_size;
+void main() {
+  vec2 pixel = floor(gl_FragCoord.xy);
+  float y = texture2D(u_source, (pixel + 0.5) / u_source_size).r;
+  vec4 uv = texture2D(u_chroma,
+                      (floor(pixel / 2.0) + 0.5) / u_chroma_size);
+  float c = y - 16.0 / 255.0;
+  float d = uv.r - 128.0 / 255.0;
+  float e = uv.a - 128.0 / 255.0;
+  vec3 rgb = vec3(1.164 * c + 1.596 * e,
+                  1.164 * c - 0.392 * d - 0.813 * e,
+                  1.164 * c + 2.017 * d);
+  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+)";
+
 constexpr char kRgbShader[] = R"(
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -106,6 +133,47 @@ void main() {
                       1.0);
 }
 )";
+
+// The source texture's format: two pixels to a texel for YUY2, one byte of Y
+// for NV12.
+GLenum SourceFormat(const CameraFormat format) {
+  switch (format) {
+    case CameraFormat::kYuy2:
+      return GL_RGBA;
+    case CameraFormat::kNv12:
+      return GL_LUMINANCE;
+    case CameraFormat::kMjpeg:
+      break;
+  }
+  return GL_RGB;
+}
+
+const char* FragmentShader(const CameraFormat format) {
+  switch (format) {
+    case CameraFormat::kYuy2:
+      return kYuy2Shader;
+    case CameraFormat::kNv12:
+      return kNv12Shader;
+    case CameraFormat::kMjpeg:
+      break;
+  }
+  return kRgbShader;
+}
+
+// A texture of |width| by |height| whose contents each picture replaces.
+GLuint MakeTexture(const GLenum format, const int width, const int height) {
+  GLuint texture = 0;
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(format), width, height, 0,
+               format, GL_UNSIGNED_BYTE, nullptr);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  return texture;
+}
 
 GLuint Compile(const GLenum type, const char* source) {
   const GLuint shader = glCreateShader(type);
@@ -138,9 +206,7 @@ bool PreviewGl::Make() {
   while (glGetError() != GL_NO_ERROR) {
   }
   const GLuint vertex = Compile(GL_VERTEX_SHADER, kVertexShader);
-  const GLuint fragment =
-      Compile(GL_FRAGMENT_SHADER,
-              format_ == CameraFormat::kYuy2 ? kYuy2Shader : kRgbShader);
+  const GLuint fragment = Compile(GL_FRAGMENT_SHADER, FragmentShader(format_));
   if (vertex == 0 || fragment == 0) {
     glDeleteShader(vertex);
     glDeleteShader(fragment);
@@ -163,23 +229,20 @@ bool PreviewGl::Make() {
     return false;
   }
   source_size_location_ = glGetUniformLocation(program_, "u_source_size");
+  chroma_size_location_ = glGetUniformLocation(program_, "u_chroma_size");
   glUseProgram(program_);
   glUniform1i(glGetUniformLocation(program_, "u_source"), 0);
+  if (format_ == CameraFormat::kNv12) {
+    glUniform1i(glGetUniformLocation(program_, "u_chroma"), 1);
+  }
   glUseProgram(0);
 
-  // Its storage is made once; each picture replaces its contents.
-  const GLenum source_format =
-      format_ == CameraFormat::kYuy2 ? GL_RGBA : GL_RGB;
-  glGenTextures(1, &source_);
-  glBindTexture(GL_TEXTURE_2D, source_);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(source_format),
-               source_width_, height_, 0, source_format, GL_UNSIGNED_BYTE,
-               nullptr);
-  glBindTexture(GL_TEXTURE_2D, 0);
+  // Their storage is made once; each picture replaces their contents.
+  source_ = MakeTexture(SourceFormat(format_), source_width_, height_);
+  if (format_ == CameraFormat::kNv12) {
+    chroma_ =
+        MakeTexture(GL_LUMINANCE_ALPHA, (width_ + 1) / 2, (height_ + 1) / 2);
+  }
   if (const GLenum error = glGetError(); error != GL_NO_ERROR) {
     ihs::log::error("[PreviewGl] the source texture cannot be made: 0x{:X}",
                     error);
@@ -207,13 +270,19 @@ bool PreviewGl::Draw(const uint8_t* pixels, const GLuint framebuffer) {
   if (!Ready()) {
     return false;
   }
-  const GLenum source_format =
-      format_ == CameraFormat::kYuy2 ? GL_RGBA : GL_RGB;
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, source_);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width_, height_, source_format,
-                  GL_UNSIGNED_BYTE, pixels);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width_, height_,
+                  SourceFormat(format_), GL_UNSIGNED_BYTE, pixels);
+  if (format_ == CameraFormat::kNv12) {
+    glBindTexture(GL_TEXTURE_2D, chroma_);
+    glTexSubImage2D(
+        GL_TEXTURE_2D, 0, 0, 0, (width_ + 1) / 2, (height_ + 1) / 2,
+        GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE,
+        pixels + static_cast<size_t>(width_) * static_cast<size_t>(height_));
+    glBindTexture(GL_TEXTURE_2D, 0);
+  }
   DrawFrom(source_, framebuffer);
   // Flutter's raster thread reads the texture from another context.
   glFlush();
@@ -314,9 +383,21 @@ void PreviewGl::DrawFrom(const GLuint source, const GLuint framebuffer) const {
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_STENCIL_TEST);
   glDisable(GL_CULL_FACE);
+  if (format_ == CameraFormat::kNv12) {
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, chroma_);
+    glActiveTexture(GL_TEXTURE0);
+  }
   glUseProgram(program_);
   glUniform2f(source_size_location_, static_cast<GLfloat>(source_width_),
               static_cast<GLfloat>(height_));
+  if (format_ == CameraFormat::kNv12) {
+    // A texel for each two pixels, and one for an odd last pixel.
+    const int chroma_width = (width_ + 1) / 2;
+    const int chroma_height = (height_ + 1) / 2;
+    glUniform2f(chroma_size_location_, static_cast<GLfloat>(chroma_width),
+                static_cast<GLfloat>(chroma_height));
+  }
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   glEnableVertexAttribArray(kPositionAttribute);
   glVertexAttribPointer(kPositionAttribute, 2, GL_FLOAT, GL_FALSE, 0,
@@ -324,6 +405,11 @@ void PreviewGl::DrawFrom(const GLuint source, const GLuint framebuffer) const {
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   glDisableVertexAttribArray(kPositionAttribute);
   glUseProgram(0);
+  if (format_ == CameraFormat::kNv12) {
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+  }
   glBindTexture(GL_TEXTURE_2D, 0);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -336,6 +422,10 @@ void PreviewGl::Release() {
   if (source_ != 0) {
     glDeleteTextures(1, &source_);
     source_ = 0;
+  }
+  if (chroma_ != 0) {
+    glDeleteTextures(1, &chroma_);
+    chroma_ = 0;
   }
   if (imported_ != 0) {
     glDeleteTextures(1, &imported_);

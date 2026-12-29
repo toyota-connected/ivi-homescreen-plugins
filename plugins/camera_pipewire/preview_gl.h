@@ -23,9 +23,9 @@
 
 #include "camera_modes.h"
 
-// Draws a camera's pictures into a framebuffer, converting YUY2 to RGB on the
-// GPU.  OpenGL ES 2.0, as the shell's contexts may be no more.  A YUY2 picture
-// in a dma-buf can be drawn where it is, without a copy.
+// Draws a camera's pictures into a framebuffer, converting YUY2 or NV12 to RGB
+// on the GPU.  OpenGL ES 2.0, as the shell's contexts may be no more.  A YUY2
+// picture in a dma-buf can be drawn where it is, without a copy.
 //
 // Every call needs the same context current, and the GL objects are made on
 // the first draw.
@@ -37,8 +37,10 @@ class PreviewGl {
   PreviewGl& operator=(const PreviewGl&) = delete;
 
   // Draws a picture into |framebuffer|, which is |width| by |height|.  For
-  // YUY2, |pixels| holds |height| rows of width * 2 bytes; for MJPEG, already
-  // decoded, rows of width * 3 bytes of RGB.  False if the GL objects could not
+  // YUY2, |pixels| holds |height| rows of width * 2 bytes; for NV12, |height|
+  // rows of |width| bytes of Y, then (height + 1) / 2 rows of (width + 1) / 2
+  // pairs of U and V; for MJPEG, already decoded, rows of width * 3 bytes of
+  // RGB.  False if the GL objects could not
   // be made.
   bool Draw(const uint8_t* pixels, GLuint framebuffer);
 
@@ -79,9 +81,12 @@ class PreviewGl {
   bool failed_{false};
   GLuint program_{};
   GLuint source_{};
+  // NV12's U and V, a texel of two for each two by two pixels.
+  GLuint chroma_{};
   // Bound to each imported dma-buf in turn.
   GLuint imported_{};
   GLint source_size_location_{-1};
+  GLint chroma_size_location_{-1};
 };
 
 #endif  // PLUGINS_CAMERA_PIPEWIRE_PREVIEW_GL_H

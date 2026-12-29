@@ -24,7 +24,10 @@
 struct spa_pod;
 
 // The picture formats the plugin can show.
-enum class CameraFormat { kYuy2, kMjpeg };
+enum class CameraFormat { kYuy2, kNv12, kMjpeg };
+
+// "YUY2", "NV12" or "MJPEG".
+const char* CameraFormatName(CameraFormat format);
 
 struct CameraSize {
   uint32_t width{};
@@ -82,8 +85,8 @@ void AddCameraOffers(const spa_pod* param, std::vector<CameraOffer>& offers);
 
 // The size asked for, or else the largest that fits in it, or else the
 // smallest.  In that size the lowest rate that is at least the one asked for,
-// or else the highest; at the same rate YUY2 before MJPEG, which costs a decode
-// and has no image stream.  Empty if nothing offered can be shown.
+// or else the highest; at the same rate YUY2, then NV12, then MJPEG, which
+// costs a decode.  Empty if nothing offered can be shown.
 std::optional<CameraMode> ChooseCameraMode(
     const std::vector<CameraOffer>& offers,
     const CameraWish& wish);

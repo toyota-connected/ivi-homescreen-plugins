@@ -327,6 +327,68 @@ TEST(PreviewGl, RefusesDmaBufItCannotImport) {
   preview.Release();
 }
 
+// An NV12 picture as the stream keeps it, without padding: |width| by
+// |height| bytes of Y, then rows of (width + 1) / 2 pairs of U and V.
+std::vector<uint8_t> Nv12(const int width, const int height) {
+  const int pairs = (width + 1) / 2;
+  const int chroma_rows = (height + 1) / 2;
+  const size_t y_bytes =
+      static_cast<size_t>(width) * static_cast<size_t>(height);
+  std::vector<uint8_t> nv12(y_bytes + static_cast<size_t>(pairs) * 2 *
+                                          static_cast<size_t>(chroma_rows));
+  for (int row = 0; row < height; ++row) {
+    for (int x = 0; x < width; ++x) {
+      nv12[Offset(row, width, x)] =
+          static_cast<uint8_t>(16 + (x * 7 + row * 3) % 220);
+    }
+  }
+  uint8_t* uv = nv12.data() + y_bytes;
+  for (int row = 0; row < chroma_rows; ++row) {
+    for (int i = 0; i < pairs; ++i) {
+      uv[Offset(row, pairs * 2, i * 2)] =
+          static_cast<uint8_t>((i * 5 + row * 11) % 256);
+      uv[Offset(row, pairs * 2, i * 2 + 1)] =
+          static_cast<uint8_t>((i * 13 + row * 2) % 256);
+    }
+  }
+  return nv12;
+}
+
+TEST(PreviewGl, ConvertsNv12) {
+  const Context context;
+  if (!context.ok()) {
+    GTEST_SKIP() << "no OpenGL ES 2.0 context without a window";
+  }
+  // Odd both ways: the last column and row have a U and V of their own.
+  constexpr int kWidth = 101;
+  constexpr int kHeight = 37;
+  const auto nv12 = Nv12(kWidth, kHeight);
+  const Target target(kWidth, kHeight);
+  ASSERT_TRUE(target.complete());
+  PreviewGl preview(CameraFormat::kNv12, kWidth, kHeight);
+  ASSERT_TRUE(preview.Draw(nv12.data(), target.framebuffer()));
+  ASSERT_TRUE(preview.Draw(nv12.data(), target.framebuffer()));
+  ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+  const auto rgba = target.Read();
+  const uint8_t* uv = nv12.data() + static_cast<size_t>(kWidth) * kHeight;
+  const int pairs = (kWidth + 1) / 2;
+  int worst = 0;
+  for (int row = 0; row < kHeight; ++row) {
+    for (int x = 0; x < kWidth; ++x) {
+      const uint8_t* c = &uv[Offset(row / 2, pairs * 2, (x / 2) * 2)];
+      int want[3];
+      Reference(nv12[Offset(row, kWidth, x)], c[0], c[1], want);
+      const uint8_t* got = &rgba[Offset(row, kWidth * 4, x * 4)];
+      for (int i = 0; i < 3; ++i) {
+        worst = std::max(worst, std::abs(got[i] - want[i]));
+      }
+      ASSERT_EQ(got[3], 255) << "row " << row << ", column " << x;
+    }
+  }
+  EXPECT_LE(worst, kTolerance);
+  preview.Release();
+}
+
 TEST(PreviewGl, CopiesRgb) {
   const Context context;
   if (!context.ok()) {

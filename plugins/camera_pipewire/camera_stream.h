@@ -141,7 +141,8 @@ class camera_stream {
   FlutterDesktopGpuSurfaceDescriptor descriptor{};
 
   // The picture on show, under |frame_mutex_|, and the one PipeWire's thread
-  // is reading: YUY2 rows of width * 2 bytes, or for MJPEG, RGB.
+  // is reading: YUY2 rows of width * 2 bytes, NV12 without padding, or for
+  // MJPEG, RGB.
   std::unique_ptr<uint8_t[]> decoded_buffer_;
   std::unique_ptr<uint8_t[]> next_buffer_;
   mutable std::mutex frame_mutex_;
