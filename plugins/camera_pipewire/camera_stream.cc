@@ -38,11 +38,11 @@
 #include <spa/param/video/raw.h>
 #include <spa/pod/builder.h>
 
+#include "gl/shell_egl.h"
 #include "glib/user_files.h"
 #include "i420.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
-#include "texture_context.h"
 
 static constexpr char kPictureCaptureExtension[] = "jpeg";
 
@@ -172,8 +172,23 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
   decoded_buffer_ = std::make_unique<uint8_t[]>(bytes);
   next_buffer_ = std::make_unique<uint8_t[]>(bytes);
 
-  std::optional<camera_plugin::TextureContext> context(
-      std::in_place, registrar_->texture_registrar());
+  gl_ = std::make_unique<plugin_common::GlContext>(
+      registrar_->texture_registrar(), plugin_common::ShellEglFromShell(),
+      "CAMERA_SHARED_CONTEXT");
+  if (gl_->own()) {
+    ihs::log::info("[CameraStream] GL context: its own");
+  } else {
+    ihs::log::info("[CameraStream] GL context: the shell's ({})",
+                   gl_->shared_reason());
+  }
+  std::optional<plugin_common::GlContext::Scope> context(std::in_place, *gl_);
+  if (!context->current()) {
+    // The texture would be registered with nothing to show.
+    ihs::log::error("[CameraStream] no GL context to make the preview in");
+    context.reset();
+    gl_->Destroy();
+    return;
+  }
 
   glGenFramebuffers(1, &framebuffer_);
   glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
@@ -262,7 +277,7 @@ void camera_stream::ReleaseTexture() {
   auto* textures = registrar_->texture_registrar();
   if (gl_texture_ != 0 || framebuffer_ != 0) {
     // Without a context (the shell is shutting down) the objects go with it.
-    if (const camera_plugin::TextureContext context(textures);
+    if (const plugin_common::GlContext::Scope context(*gl_);
         context.current()) {
       preview_gl_.Release();
       glDeleteFramebuffers(1, &framebuffer_);
@@ -270,6 +285,10 @@ void camera_stream::ReleaseTexture() {
     }
     framebuffer_ = 0;
     gl_texture_ = 0;
+  }
+  if (gl_) {
+    // After everything made in it.
+    gl_->Destroy();
   }
   if (texture_id_ >= 0) {
     textures->UnregisterTexture(texture_id_);
@@ -611,7 +630,7 @@ void camera_stream::HandleProcess() {
       }
       new_frame_available_ = true;
       auto* textures = registrar_->texture_registrar();
-      if (const camera_plugin::TextureContext context(textures);
+      if (const plugin_common::GlContext::Scope context(*gl_);
           context.current()) {
         const spa_data& data = spa_buf->datas[0];
         if (from_dmabuf) {
@@ -799,7 +818,7 @@ void camera_stream::ResumeStream() const {
   pw_thread_loop_unlock(loop);
 }
 bool camera_stream::ReadPreview(std::vector<uint8_t>& rgb) const {
-  const camera_plugin::TextureContext context(registrar_->texture_registrar());
+  const plugin_common::GlContext::Scope context(*gl_);
   if (!context.current() || framebuffer_ == 0) {
     ihs::log::error("[camera_stream] takePicture: no context to read with");
     return false;

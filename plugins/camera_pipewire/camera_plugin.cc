@@ -36,9 +36,9 @@
 #include <flutter/plugin_registrar_homescreen.h>
 #include <flutter/standard_method_codec.h>
 
+#include "gl/shell_egl.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
-#include "texture_context.h"
 
 #include <pipewire/pipewire.h>
 
@@ -363,10 +363,16 @@ std::optional<CameraMode> CameraPlugin::ChooseMode(
           format);
     }
   }
+  // The same in every context that shares the shell's, so a short-lived one.
   GLint limit = 0;
-  if (const TextureContext context(registrar_->texture_registrar());
-      context.current()) {
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+  {
+    plugin_common::GlContext gl(registrar_->texture_registrar(),
+                                plugin_common::ShellEglFromShell(),
+                                "CAMERA_SHARED_CONTEXT");
+    if (const plugin_common::GlContext::Scope context(gl); context.current()) {
+      glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+    }
+    gl.Destroy();
   }
   if (limit > 0) {
     wish.limit = static_cast<uint32_t>(limit);
