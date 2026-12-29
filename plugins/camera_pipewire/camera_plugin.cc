@@ -37,6 +37,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include "camera_names.h"
+#include "camera_placement.h"
 #include "gl/shell_egl.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
@@ -313,6 +314,52 @@ void CameraPlugin::SendEnded(const int64_t texture_id,
           {flutter::EncodableValue("description"),
            flutter::EncodableValue("The camera stopped: " + why + ".")}}));
   channel.InvokeMethod("camera_closing", nullptr);
+}
+
+ErrorOr<flutter::EncodableList> CameraPlugin::GetCameraDescriptions() {
+  flutter::EncodableList list;
+  pipewire_graph& mgr = pipewire_graph::instance();
+  if (Connect() && !mgr.waitForFirstList()) {
+    ihs::log::error("[camera_plugin] PipeWire does not answer.");
+  }
+
+  const std::vector<NodeInfo> nodes = mgr.getCameraNodes();
+  std::vector<CameraNode> cameras;
+  cameras.reserve(nodes.size());
+  for (const NodeInfo& node : nodes) {
+    cameras.push_back({node.id, node.name, node.description});
+  }
+  const std::vector<NamedCamera> named = NameCameras(cameras);
+  for (size_t i = 0; i < named.size(); ++i) {
+    CameraPlacement placement;
+    std::string api = "no device";
+    if (nodes[i].device_id) {
+      if (const auto props = mgr.getDeviceProperties(*nodes[i].device_id)) {
+        const auto value = [&props](const char* key) -> std::string_view {
+          const auto it = props->find(key);
+          return it != props->end() ? std::string_view(it->second)
+                                    : std::string_view();
+        };
+        placement = PlaceCamera(value("api.libcamera.location"),
+                                value("api.libcamera.rotation"));
+        api = value("device.api");
+      }
+    }
+    ihs::log::debug("[camera_plugin] detected camera: {} (node {}, {}), {}, {}",
+                    named[i].name, named[i].id, api,
+                    LensDirectionName(placement.lens_direction),
+                    placement.sensor_orientation);
+    list.emplace_back(flutter::EncodableMap{
+        {flutter::EncodableValue("name"),
+         flutter::EncodableValue(named[i].name)},
+        {flutter::EncodableValue("lensDirection"),
+         flutter::EncodableValue(
+             std::string(LensDirectionName(placement.lens_direction)))},
+        {flutter::EncodableValue("sensorOrientation"),
+         flutter::EncodableValue(placement.sensor_orientation)},
+    });
+  }
+  return ErrorOr<flutter::EncodableList>(std::move(list));
 }
 
 ErrorOr<flutter::EncodableList> CameraPlugin::GetAvailableCameras() {

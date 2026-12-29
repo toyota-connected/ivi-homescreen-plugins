@@ -1,0 +1,59 @@
+/*
+ * Copyright 2026 Toyota Connected North America
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "camera_placement.h"
+
+#include <gtest/gtest.h>
+
+namespace camera_plugin {
+namespace {
+
+TEST(PlaceCamera, TakesLibcamerasLocation) {
+  EXPECT_EQ(PlaceCamera("front", "").lens_direction, LensDirection::kFront);
+  EXPECT_EQ(PlaceCamera("back", "").lens_direction, LensDirection::kBack);
+  EXPECT_EQ(PlaceCamera("external", "").lens_direction,
+            LensDirection::kExternal);
+}
+
+TEST(PlaceCamera, IsExternalWithoutALocation) {
+  // A USB camera through V4L2, or anything else libcamera does not place.
+  const CameraPlacement placement = PlaceCamera("", "");
+  EXPECT_EQ(placement.lens_direction, LensDirection::kExternal);
+  EXPECT_EQ(placement.sensor_orientation, 0);
+  EXPECT_EQ(PlaceCamera("Front", "").lens_direction, LensDirection::kExternal);
+}
+
+TEST(PlaceCamera, TakesLibcamerasRotation) {
+  EXPECT_EQ(PlaceCamera("back", "0").sensor_orientation, 0);
+  EXPECT_EQ(PlaceCamera("back", "90").sensor_orientation, 90);
+  EXPECT_EQ(PlaceCamera("back", "180").sensor_orientation, 180);
+  EXPECT_EQ(PlaceCamera("back", "270").sensor_orientation, 270);
+}
+
+TEST(PlaceCamera, TakesAnyOtherRotationAsNone) {
+  EXPECT_EQ(PlaceCamera("back", "45").sensor_orientation, 0);
+  EXPECT_EQ(PlaceCamera("back", "-90").sensor_orientation, 0);
+  EXPECT_EQ(PlaceCamera("back", "90x").sensor_orientation, 0);
+}
+
+TEST(LensDirectionName, NamesThemAsCameraLinuxReadsThem) {
+  EXPECT_STREQ(LensDirectionName(LensDirection::kFront), "front");
+  EXPECT_STREQ(LensDirectionName(LensDirection::kBack), "back");
+  EXPECT_STREQ(LensDirectionName(LensDirection::kExternal), "external");
+}
+
+}  // namespace
+}  // namespace camera_plugin

@@ -14,6 +14,11 @@ libcamera instead; build one of the two.
   plugged in again in the same port.  A camera whose firmware gives no name
   is shown by its USB product number, as `0825 (V4L2)`.  `create` also takes
   a PipeWire node number, as camera names were before.
+- Says which way each camera faces: front or back where libcamera knows it
+  from the firmware, with its rotation as the sensor orientation, and
+  external for every other camera, USB ones among them.  `camera_linux` reads
+  it with `getCameraDescriptions`, and from older plugins takes every camera
+  as a front one.
 - Shows a live preview, in the size and at the rate the app asks for, or the
   nearest the camera offers.
 - Pauses and resumes the preview.

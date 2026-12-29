@@ -40,6 +40,7 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
 
   // Returns the names of all the available capture devices.
   ErrorOr<flutter::EncodableList> GetAvailableCameras() override;
+  ErrorOr<flutter::EncodableList> GetCameraDescriptions() override;
   // Creates a camera instance for the given device name and settings.
   void Create(const std::string& camera_id,
               const PlatformMediaSettings& settings,
