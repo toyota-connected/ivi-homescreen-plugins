@@ -32,6 +32,10 @@ add_library(plugin_camera_pipewire STATIC
         camera_controls.h
         camera_modes.cc
         camera_modes.h
+        picture_rgb.cc
+        picture_rgb.h
+        vk_preview.cc
+        vk_preview.h
         camera_names.cc
         camera_names.h
         camera_placement.cc
@@ -46,6 +50,16 @@ add_library(plugin_camera_pipewire STATIC
 
 target_include_directories(plugin_camera_pipewire PUBLIC
         include
+)
+# The Vulkan preview (vk_preview.cc): ivi-homescreen's vendored Vulkan-Headers
+# and the ihs ABI (ihs/platform_view.h, ihs_pv_vulkan_context) with its
+# generated ihs_export.h.  No libvulkan link: entry points come from the
+# shell's vkGetInstanceProcAddr.
+target_include_directories(plugin_camera_pipewire PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include
+        ${CMAKE_SOURCE_DIR}/shared/include
+        ${CMAKE_BINARY_DIR}/shared/include
 )
 
 target_link_libraries(plugin_camera_pipewire PUBLIC
@@ -68,5 +82,7 @@ if (BUILD_UNIT_TESTS)
     add_subdirectory(test/find_cameras)
     add_subdirectory(test/i420)
     add_subdirectory(test/nv12)
+    add_subdirectory(test/picture_rgb)
     add_subdirectory(test/preview_gl)
+    add_subdirectory(test/vk_preview)
 endif ()

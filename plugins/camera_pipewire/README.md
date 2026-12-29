@@ -70,6 +70,14 @@ shutdown (before ABI 1.24), or has no `EGL_KHR_surfaceless_context`, the camera
 takes the shell's texture context instead, one user at a time across the plugins.  The log says
 which (`GL context: ...`).
 
+On the Vulkan backends there is no GL: the preview is a ring of `VkImage`s on
+the shell's Vulkan device, each picture copied to the GPU and converted there
+by a compute shader (`shaders/camera_to_rgba.comp`, built into the `.inc`
+files beside it).  A picture is converted on the CPU there, from the frame
+last shown.  The log says `Vulkan textures: ...`, and `the engine took its
+first image` once it draws one; an engine from before Flutter 3.50 takes the
+texture and never does.
+
 ## Environment variables
 
 - `CAMERA_OUTPUT_FORMAT` takes only `YUY2`, only `NV12` or only `MJPEG` from
