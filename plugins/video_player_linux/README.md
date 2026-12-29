@@ -141,8 +141,16 @@ when the player starts and logged as `NV12 renderer: ...`:
 * GLES 2: on GLES 2.0-only GPUs, or when the GLSL ES 3.00 program does not
   build.
 
+Each player draws with a GL context of its own that shares textures with the
+shell's, so players and other plugins do not wait for one another.  Where the
+shell gives no EGL context, cannot wait for a player's work at shutdown (before
+ABI 1.24), or has no `EGL_KHR_surfaceless_context`, the player takes the shell's
+texture context instead, one player at a time.  The log says which
+(`GL context: ...`).
+
 Environment variables:
 
+* `VIDEO_PLAYER_SHARED_CONTEXT=1` takes the shell's texture context anyway.
 * `VIDEO_PLAYER_UPLOAD=pbo` or `direct` overrides the GLES 3 upload method.
 * `VIDEO_PLAYER_FORCE_GLES2=1` takes the GLES 2 path on a GLES 3 GPU, to test
   it.
