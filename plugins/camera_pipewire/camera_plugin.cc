@@ -156,8 +156,6 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
         ihs::log::info("[camera_plugin] image_stream on_cancel");
         StopImageStream();
         image_sink_.reset();
-        const std::lock_guard lock(image_mutex_);
-        pending_image_.reset();
         return nullptr;
       });
 
@@ -168,6 +166,9 @@ CameraPlugin::~CameraPlugin() {
   {
     const std::lock_guard lock(g_plugins_mutex);
     g_plugins.erase(token_);
+  }
+  while (!image_streams_.empty()) {
+    RemoveImageStream(image_streams_.begin()->first);
   }
   // The streams stop on the PipeWire loop, so they go before it does.
   TextureId_CameraStream.clear();
@@ -370,9 +371,10 @@ void CameraPlugin::Create(
   }
   auto new_camera =
       std::make_shared<camera_stream>(registrar_, camera_id, *mode);
-  new_camera->wants_image_frames = [this,
-                                    texture_id = new_camera->texture_id()] {
-    return WantsImageFrames(texture_id);
+  auto listened = std::make_shared<std::atomic<bool>>(false);
+  new_camera->wants_image_frames = [this, texture_id = new_camera->texture_id(),
+                                    listened] {
+    return listened->load() || SharedStreamWants(texture_id);
   };
 
   new_camera->on_image_frame = [this, texture_id = new_camera->texture_id()](
@@ -392,6 +394,7 @@ void CameraPlugin::Create(
   };
   const int64_t texture_id = new_camera->texture_id();
   TextureId_CameraStream.insert({texture_id, std::move(new_camera)});
+  AddImageStream(texture_id, std::move(listened));
   ihs::log::debug("[camera_plugin] camera_id {}'s texture_id: {}", camera_id,
                   texture_id);
   result(ErrorOr<int64_t>(texture_id));
@@ -448,6 +451,7 @@ std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {
     reply(ErrorOr<PlatformSize>(
         FlutterError("disposed", "The camera was disposed of.")));
   }
+  RemoveImageStream(texture_id);
   // Forget the stream, which gives its texture back.
   TextureId_CameraStream.erase(texture_id);
   return {};
@@ -511,6 +515,69 @@ void CameraPlugin::ResumePreview(
   result({});
 }
 
+void CameraPlugin::AddImageStream(const int64_t texture_id,
+                                  std::shared_ptr<std::atomic<bool>> listened) {
+  auto& stream = image_streams_[texture_id];
+  stream.listened = std::move(listened);
+  stream.channel =
+      std::make_unique<flutter::EventChannel<flutter::EncodableValue>>(
+          registrar_->messenger(),
+          "camera_linux/image_stream/" + std::to_string(texture_id),
+          &flutter::StandardMethodCodec::GetInstance());
+  stream.channel->SetStreamHandler(
+      std::make_unique<
+          flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
+          /* on_listen */
+          [this, texture_id](
+              const flutter::EncodableValue* /*args*/,
+              std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&&
+                  sink)
+              -> std::unique_ptr<
+                  flutter::StreamHandlerError<flutter::EncodableValue>> {
+            if (!CanPostToPlatformThread()) {
+              return std::make_unique<
+                  flutter::StreamHandlerError<flutter::EncodableValue>>(
+                  "not_supported",
+                  "This shell cannot run tasks on the platform thread.",
+                  nullptr);
+            }
+            const auto it = image_streams_.find(texture_id);
+            if (it == image_streams_.end()) {
+              return std::make_unique<
+                  flutter::StreamHandlerError<flutter::EncodableValue>>(
+                  "camera_not_found", "No camera for this camera id.", nullptr);
+            }
+            it->second.sink = std::move(sink);
+            *it->second.listened = true;
+            return nullptr;
+          },
+          /* on_cancel */
+          [this, texture_id](const flutter::EncodableValue* /*args*/)
+              -> std::unique_ptr<
+                  flutter::StreamHandlerError<flutter::EncodableValue>> {
+            if (const auto it = image_streams_.find(texture_id);
+                it != image_streams_.end()) {
+              *it->second.listened = false;
+              it->second.sink.reset();
+            }
+            return nullptr;
+          }));
+}
+
+void CameraPlugin::RemoveImageStream(const int64_t texture_id) {
+  const auto it = image_streams_.find(texture_id);
+  if (it == image_streams_.end()) {
+    return;
+  }
+  *it->second.listened = false;
+  if (it->second.sink) {
+    it->second.sink->EndOfStream();
+  }
+  // Takes the handler off the messenger.
+  it->second.channel->SetStreamHandler(nullptr);
+  image_streams_.erase(it);
+}
+
 void CameraPlugin::StartImageStream() {
   image_stream_active_ = true;
 }
@@ -540,7 +607,7 @@ std::optional<int64_t> CameraPlugin::ImageStreamCamera(
   return std::nullopt;
 }
 
-bool CameraPlugin::WantsImageFrames(const int64_t texture_id) const {
+bool CameraPlugin::SharedStreamWants(const int64_t texture_id) const {
   if (!image_stream_active_) {
     return false;
   }
@@ -550,14 +617,14 @@ bool CameraPlugin::WantsImageFrames(const int64_t texture_id) const {
 
 void CameraPlugin::OnImageFrame(const int64_t texture_id,
                                 camera_stream::I420Frame frame) {
-  if (!WantsImageFrames(texture_id) || ihs_pv_post_platform_task == nullptr) {
+  if (ihs_pv_post_platform_task == nullptr) {
     return;
   }
   bool post = false;
   {
     const std::lock_guard lock(image_mutex_);
-    post = !pending_image_.has_value();
-    pending_image_ = PendingImage{texture_id, std::move(frame)};
+    post = pending_images_.empty();
+    pending_images_.insert_or_assign(texture_id, std::move(frame));
   }
   if (post) {
     // As in OnChange: the token is not a pointer.
@@ -578,29 +645,46 @@ void CameraPlugin::OnImageTask(void* user_data) {
   }
   // The plugin is destroyed on this thread, so it cannot go in between.
   if (plugin) {
-    plugin->SendPendingImage();
+    plugin->SendPendingImages();
   }
 }
 
-void CameraPlugin::SendPendingImage() {
-  std::optional<PendingImage> pending;
+void CameraPlugin::SendPendingImages() {
+  std::map<int64_t, camera_stream::I420Frame> pending;
   {
     const std::lock_guard lock(image_mutex_);
-    pending.swap(pending_image_);
+    pending.swap(pending_images_);
   }
-  // Not from a camera disposed of since, or another than the one listened to
-  // now.
-  if (pending && WantsImageFrames(pending->texture_id) && image_sink_ &&
-      FindStream(pending->texture_id)) {
-    SendI420Frame(std::move(pending->frame));
+  for (auto& [texture_id, frame] : pending) {
+    // Not from a camera disposed of since.
+    if (!FindStream(texture_id)) {
+      continue;
+    }
+    // Its own stream, and the shared one if that is listened to for it.  The
+    // listens may have ended since the frame was kept.
+    flutter::EventSink<flutter::EncodableValue>* own = nullptr;
+    if (const auto it = image_streams_.find(texture_id);
+        it != image_streams_.end() && it->second.listened->load()) {
+      own = it->second.sink.get();
+    }
+    flutter::EventSink<flutter::EncodableValue>* shared =
+        SharedStreamWants(texture_id) ? image_sink_.get() : nullptr;
+    if (!own && !shared) {
+      continue;
+    }
+    const auto event = EncodeI420Frame(std::move(frame));
+    if (own) {
+      own->Success(event);
+    }
+    if (shared) {
+      shared->Success(event);
+    }
   }
 }
 
-void CameraPlugin::SendI420Frame(camera_stream::I420Frame frame) const {
-  if (!image_sink_) {
-    return;
-  }
-
+// static
+flutter::EncodableValue CameraPlugin::EncodeI420Frame(
+    camera_stream::I420Frame frame) {
   using flutter::EncodableList;
   using flutter::EncodableMap;
   using flutter::EncodableValue;
@@ -676,8 +760,8 @@ void CameraPlugin::SendI420Frame(camera_stream::I420Frame frame) const {
       EncodableValue(std::in_place_type<std::string>, "planes"),
       EncodableValue(std::in_place_type<EncodableList>, std::move(planes)));
 
-  image_sink_->Success(
-      EncodableValue(std::in_place_type<EncodableMap>, std::move(event)));
+  EncodableValue encoded(std::in_place_type<EncodableMap>, std::move(event));
+  return encoded;
 }
 
 }  // namespace camera_plugin

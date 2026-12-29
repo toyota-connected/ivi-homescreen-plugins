@@ -136,23 +136,33 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   // The cameraId of the image stream's listen arguments, if there is one.
   static std::optional<int64_t> ImageStreamCamera(
       const flutter::EncodableValue* args);
-  // Whether the image stream wants frames from |texture_id|'s camera.  Called
-  // on PipeWire's thread too.
-  [[nodiscard]] bool WantsImageFrames(int64_t texture_id) const;
+  // Whether the shared image stream wants frames from |texture_id|'s camera.
+  // Called on PipeWire's thread too.
+  [[nodiscard]] bool SharedStreamWants(int64_t texture_id) const;
+  // A camera's own image stream, on camera_linux/image_stream/<texture id>,
+  // so that cameras can stream at once.  The shared channel is kept for
+  // callers that do not know of these.  Used on the platform thread only, but
+  // for |listened|, which PipeWire's thread reads.
+  struct ImageStream {
+    std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>> channel;
+    std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> sink;
+    std::shared_ptr<std::atomic<bool>> listened;
+  };
+  std::map<int64_t, ImageStream> image_streams_;
+  void AddImageStream(int64_t texture_id,
+                      std::shared_ptr<std::atomic<bool>> listened);
+  void RemoveImageStream(int64_t texture_id);
   // Called on PipeWire's thread: keeps the frame for the platform thread.
   void OnImageFrame(int64_t texture_id, camera_stream::I420Frame frame);
   static void OnImageTask(void* user_data);
-  void SendPendingImage();
-  void SendI420Frame(camera_stream::I420Frame frame) const;
-  // The newest frame not yet sent, and the texture of the camera it is from.
-  // A task to send it is posted when there is none, so a frame that comes
-  // before it runs takes the place of this one.
-  struct PendingImage {
-    int64_t texture_id;
-    camera_stream::I420Frame frame;
-  };
+  void SendPendingImages();
+  static flutter::EncodableValue EncodeI420Frame(
+      camera_stream::I420Frame frame);
+  // The newest frame not yet sent from each camera, by texture id.  A task to
+  // send them is posted when there are none, so a frame that comes before it
+  // runs takes the place of its camera's last one.
   std::mutex image_mutex_;
-  std::optional<PendingImage> pending_image_;
+  std::map<int64_t, camera_stream::I420Frame> pending_images_;
 };
 }  // namespace camera_plugin
 
