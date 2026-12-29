@@ -267,8 +267,13 @@ bool PreviewGl::DrawDmaBuf(const DmaBuf& picture, const GLuint framebuffer) {
       create_image(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr,
                    attributes.data());
   if (image == EGL_NO_IMAGE_KHR) {
-    ihs::log::error("[PreviewGl] a dma-buf cannot be imported: 0x{:X}",
-                    eglGetError());
+    // Not an error: the caller copies instead.  A GPU can want rows further
+    // apart than a camera can give: radeonsi takes no pitch that is not a
+    // multiple of 256 bytes, so 320x240 YUY2, 640 bytes a row, is refused.
+    ihs::log::warn(
+        "[PreviewGl] a dma-buf with rows {} bytes apart cannot be imported: "
+        "0x{:X}",
+        picture.stride, eglGetError());
     return false;
   }
   if (imported_ == 0) {
