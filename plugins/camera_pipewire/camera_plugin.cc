@@ -36,6 +36,7 @@
 #include <flutter/plugin_registrar_homescreen.h>
 #include <flutter/standard_method_codec.h>
 
+#include "camera_names.h"
 #include "gl/shell_egl.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
@@ -89,6 +90,15 @@ bool CanPostToPlatformThread() {
 }
 
 }  // namespace
+
+// The cameras PipeWire lists now, for naming them.
+static std::vector<CameraNode> ListCameraNodes() {
+  std::vector<CameraNode> nodes;
+  for (const NodeInfo& node : pipewire_graph::instance().getCameraNodes()) {
+    nodes.push_back({node.id, node.name, node.description});
+  }
+  return nodes;
+}
 
 // Says so rather than let an app wait, or take it that a video was saved.
 static FlutterError RecordingNotImplemented() {
@@ -313,12 +323,10 @@ ErrorOr<flutter::EncodableList> CameraPlugin::GetAvailableCameras() {
     ihs::log::error("[camera_plugin] PipeWire does not answer.");
   }
 
-  const auto cameras = mgr.getCameraNodes();
-  for (auto camera : cameras) {
-    ihs::log::debug("[camera_plugin] detected camera:  (camera_id: {})",
-                    camera.id);
-    list.emplace_back(std::in_place_type<std::string>,
-                      std::to_string(camera.id));
+  for (const NamedCamera& camera : NameCameras(ListCameraNodes())) {
+    ihs::log::debug("[camera_plugin] detected camera: {} (node {})",
+                    camera.name, camera.id);
+    list.emplace_back(std::in_place_type<std::string>, camera.name);
   }
   return ErrorOr<flutter::EncodableList>(std::move(list));
 }
@@ -400,18 +408,25 @@ void CameraPlugin::Create(
     const std::string& camera_id,
     const PlatformMediaSettings& settings,
     const std::function<void(ErrorOr<int64_t> reply)> result) {
-  ihs::log::debug("[camera_plugin] create camera_id: {}", camera_id);
+  // The name availableCameras gave, or a node number.  One that is not there
+  // goes on as it is: initialize() reports it.
+  std::string node = camera_id;
+  if (Connect() && pipewire_graph::instance().waitForFirstList()) {
+    if (const auto id = FindCamera(ListCameraNodes(), camera_id)) {
+      node = std::to_string(*id);
+    }
+  }
+  ihs::log::debug("[camera_plugin] create {}: node {}", camera_id, node);
   // Each create has a stream and texture of its own, even for a camera that
   // is open already, so disposing of one leaves the others showing.
-  const auto mode = ChooseMode(camera_id, settings);
+  const auto mode = ChooseMode(node, settings);
   if (!mode) {
     result(ErrorOr<int64_t>(
         FlutterError("unsupported_format",
                      "The camera offers no format that can be shown.")));
     return;
   }
-  auto new_camera =
-      std::make_shared<camera_stream>(registrar_, camera_id, *mode);
+  auto new_camera = std::make_shared<camera_stream>(registrar_, node, *mode);
   auto listened = std::make_shared<std::atomic<bool>>(false);
   new_camera->wants_image_frames = [this, texture_id = new_camera->texture_id(),
                                     listened] {

@@ -8,7 +8,12 @@ libcamera instead; build one of the two.
 
 ## What it does
 
-- Lists the cameras PipeWire has.
+- Lists the cameras PipeWire has, each by its description, such as
+  `MX Brio (V4L2)`.  Cameras that share one are numbered by the USB port they
+  are in, as `C270 HD WEBCAM (V4L2) (2)`, so each keeps its name when it is
+  plugged in again in the same port.  A camera whose firmware gives no name
+  is shown by its USB product number, as `0825 (V4L2)`.  `create` also takes
+  a PipeWire node number, as camera names were before.
 - Shows a live preview, in the size and at the rate the app asks for, or the
   nearest the camera offers.
 - Pauses and resumes the preview.
