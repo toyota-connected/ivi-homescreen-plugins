@@ -46,7 +46,8 @@ smallest.  The size counts before the rate: a camera that has 1920x1080 at only 
 frames a second gives that.  `fps` is 30 if the app does not say.  A picture has
 the size of the preview.  The camera's pictures are taken in YUY2, NV12 or
 MJPEG; at the same size and rate in that order, as MJPEG costs a decode.  YUY2
-can be drawn from the camera's dma-bufs; NV12 and MJPEG are copied.  The image
+and NV12 can be drawn from the camera's dma-bufs where the GPU takes their
+rows' length; otherwise they are copied, as MJPEG is.  The image
 stream gives I420 in BT.601 video range, from YUY2 or NV12 as the camera sends
 it, or from MJPEG through RGB.
 

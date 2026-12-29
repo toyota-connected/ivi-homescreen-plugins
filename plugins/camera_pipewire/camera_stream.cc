@@ -218,9 +218,9 @@ camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
     glClear(GL_COLOR_BUFFER_BIT);
   }
 
-  // YUY2 can be drawn from the camera's buffers, where the shell's EGL can
-  // import them.  CAMERA_DMABUF=0 copies them instead.
-  if (mode_.format == CameraFormat::kYuy2 && PreviewGl::CanImport()) {
+  // YUY2 and NV12 can be drawn from the camera's buffers, where the shell's
+  // EGL can import them.  CAMERA_DMABUF=0 copies them instead.
+  if (mode_.format != CameraFormat::kMjpeg && PreviewGl::CanImport()) {
     const char* dmabuf = std::getenv("CAMERA_DMABUF");
     dmabuf_ = dmabuf == nullptr || std::strcmp(dmabuf, "0") != 0;
   }
@@ -575,8 +575,14 @@ void camera_stream::HandleProcess() {
 
   // Drawn from the camera's buffer, with no copy: a picture is read back from
   // the preview.
-  const bool from_dmabuf = mode_.format == CameraFormat::kYuy2 &&
-                           spa_buf->datas[0].type == SPA_DATA_DmaBuf && dmabuf_;
+  // NV12's second plane, if it has one, is a dma-buf as well.
+  const bool from_dmabuf =
+      mode_.format != CameraFormat::kMjpeg &&
+      spa_buf->datas[0].type == SPA_DATA_DmaBuf && dmabuf_ &&
+      (mode_.format == CameraFormat::kYuy2 || spa_buf->n_datas < 2 ||
+       spa_buf->datas[1].type == SPA_DATA_DmaBuf);
+  // NV12's planes, as mapped.
+  std::optional<camera_plugin::Nv12Picture> nv12;
   int ret = -1;
   if (mode_.format == CameraFormat::kYuy2) {
     ret = from_dmabuf
@@ -615,18 +621,20 @@ void camera_stream::HandleProcess() {
           static_cast<const uint8_t*>(d.data) + d.chunk->offset, d.chunk->size,
           d.chunk->stride};
     }
-    const auto picture = camera_plugin::FindNv12Planes(
+    nv12 = camera_plugin::FindNv12Planes(
         {compressedData + (first.chunk != nullptr ? first.chunk->offset : 0),
          compressedSize, first.chunk != nullptr ? first.chunk->stride : 0},
         second, width_, height_);
-    if (!picture) {
+    if (!nv12) {
       ihs::log::error(
           "[CameraStream] an NV12 picture of {} bytes, {} a row, "
           "is too small for {}x{}",
           compressedSize, first.chunk != nullptr ? first.chunk->stride : 0,
           width_, height_);
     } else {
-      camera_plugin::CopyNv12(*picture, width_, height_, next_buffer_.get());
+      if (!from_dmabuf) {
+        camera_plugin::CopyNv12(*nv12, width_, height_, next_buffer_.get());
+      }
       ret = 0;
       if (on_image_frame && wants_image_frames && wants_image_frames()) {
         I420Frame frame;
@@ -640,7 +648,7 @@ void camera_stream::HandleProcess() {
         frame.u.resize(static_cast<size_t>(frame.u_stride) * chroma_rows);
         frame.v.resize(static_cast<size_t>(frame.v_stride) * chroma_rows);
         camera_plugin::Nv12ToI420(
-            *picture, width_, height_, frame.y.data(), frame.y_stride,
+            *nv12, width_, height_, frame.y.data(), frame.y_stride,
             frame.u.data(), frame.u_stride, frame.v.data(), frame.v_stride);
         on_image_frame(std::move(frame));
       }
@@ -686,8 +694,23 @@ void camera_stream::HandleProcess() {
           // chunk's in it.
           const uint32_t offset =
               data.mapoffset + (data.chunk != nullptr ? data.chunk->offset : 0);
-          drawn = preview_gl_.DrawDmaBuf(
-              {static_cast<int>(data.fd), offset, in_stride}, framebuffer_);
+          PreviewGl::DmaBuf picture{static_cast<int>(data.fd), offset,
+                                    in_stride};
+          if (nv12) {
+            picture.stride = nv12->y.stride;
+            if (spa_buf->n_datas >= 2 && spa_buf->datas[1].chunk != nullptr) {
+              const spa_data& uv = spa_buf->datas[1];
+              picture.chroma_fd = static_cast<int>(uv.fd);
+              picture.chroma_offset = uv.mapoffset + uv.chunk->offset;
+            } else {
+              // After the Y rows, in the same buffer.
+              picture.chroma_fd = picture.fd;
+              picture.chroma_offset =
+                  offset + static_cast<uint32_t>(nv12->uv.data - nv12->y.data);
+            }
+            picture.chroma_stride = nv12->uv.stride;
+          }
+          drawn = preview_gl_.DrawDmaBuf(picture, framebuffer_);
           if (!drawn) {
             // Copied from now on, and not asked for when the stream starts
             // again.
@@ -695,10 +718,20 @@ void camera_stream::HandleProcess() {
             dmabuf_ = false;
           }
         }
-        if (!drawn &&
-            (!from_dmabuf ||
-             copy_yuy2(compressedData, compressedSize, decoded_buffer_.get(),
-                       in_stride, width_, height_) == 0)) {
+        // What could not be drawn from the dma-buf is copied from it.
+        bool copied = !from_dmabuf;
+        if (!drawn && from_dmabuf) {
+          if (nv12) {
+            camera_plugin::CopyNv12(*nv12, width_, height_,
+                                    decoded_buffer_.get());
+            copied = true;
+          } else {
+            copied =
+                copy_yuy2(compressedData, compressedSize, decoded_buffer_.get(),
+                          in_stride, width_, height_) == 0;
+          }
+        }
+        if (!drawn && copied) {
           drawn = preview_gl_.Draw(decoded_buffer_.get(), framebuffer_);
         }
         broken = !drawn;
