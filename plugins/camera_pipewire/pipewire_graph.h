@@ -31,6 +31,7 @@
 struct NodeInfo {
   uint32_t id;
   std::string name;
+  std::string description;
   std::string media_class;
   std::string factory_name;
   uint32_t version;

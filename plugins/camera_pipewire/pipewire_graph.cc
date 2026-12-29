@@ -356,6 +356,7 @@ void pipewire_graph::handleNodeInfo(const uint32_t id,
   node.id = id;
   node.version = version;
   node.name = getStringProperty(props, PW_KEY_NODE_NAME);
+  node.description = getStringProperty(props, PW_KEY_NODE_DESCRIPTION);
   node.media_class = getStringProperty(props, PW_KEY_MEDIA_CLASS);
   node.factory_name = getStringProperty(props, PW_KEY_FACTORY_NAME);
   node.is_camera = isCamera(props);

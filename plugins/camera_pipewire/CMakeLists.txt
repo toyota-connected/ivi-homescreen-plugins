@@ -30,6 +30,8 @@ add_library(plugin_camera_pipewire STATIC
         preview_gl.h
         camera_modes.cc
         camera_modes.h
+        camera_names.cc
+        camera_names.h
         i420.cc
         i420.h
         pipewire_graph.cc
@@ -54,6 +56,7 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/camera_modes)
+    add_subdirectory(test/camera_names)
     add_subdirectory(test/find_cameras)
     add_subdirectory(test/i420)
     add_subdirectory(test/preview_gl)
