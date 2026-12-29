@@ -39,6 +39,7 @@
 #include <spa/pod/builder.h>
 
 #include "glib/user_files.h"
+#include "i420.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
 #include "texture_context.h"
@@ -580,6 +581,23 @@ void camera_stream::HandleProcess() {
   } else {
     ret = decode_mjpeg(compressedData, compressedSize, next_buffer_.get(),
                        width_, height_);
+    if (ret == 0 && on_image_frame && wants_image_frames &&
+        wants_image_frames()) {
+      I420Frame frame;
+      frame.width = width_;
+      frame.height = height_;
+      frame.y_stride = width_;
+      frame.u_stride = (width_ + 1) / 2;
+      frame.v_stride = frame.u_stride;
+      const size_t chroma_rows = (static_cast<size_t>(height_) + 1) / 2;
+      frame.y.resize(static_cast<size_t>(frame.y_stride) * height_);
+      frame.u.resize(static_cast<size_t>(frame.u_stride) * chroma_rows);
+      frame.v.resize(static_cast<size_t>(frame.v_stride) * chroma_rows);
+      camera_plugin::RgbToI420(next_buffer_.get(), width_ * 3, width_, height_,
+                               frame.y.data(), frame.y_stride, frame.u.data(),
+                               frame.u_stride, frame.v.data(), frame.v_stride);
+      on_image_frame(std::move(frame));
+    }
   }
 
   if (ret == 0) {
