@@ -14,6 +14,8 @@ on:
       - "plugins/*.cc.in"
       # plugin path
       - "plugins/camera_pipewire/**"
+      # the Vulkan helpers it shares (plugins/common/vulkan)
+      - "plugins/common/vulkan/**"
       # patches
       - "patches/**/*.patch"
       # workflow definition itself
@@ -35,6 +37,8 @@ on:
       - "plugins/*.cc.in"
       # plugin path
       - "plugins/camera_pipewire/**"
+      # the Vulkan helpers it shares (plugins/common/vulkan)
+      - "plugins/common/vulkan/**"
       # patches
       - "patches/**/*.patch"
       # workflow definition itself

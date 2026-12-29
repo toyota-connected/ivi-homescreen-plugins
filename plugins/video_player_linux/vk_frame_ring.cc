@@ -32,8 +32,14 @@
 #include "dmabuf_import.h"
 #include "group_size.h"
 #include "logging/logging.h"
+#include "vulkan/dmabuf_import.h"
+#include "vulkan/handle_bits.h"
 
 namespace video_player_linux {
+
+using plugin_common::vulkan::DmaBufImport;
+using plugin_common::vulkan::FindMemoryType;
+using plugin_common::vulkan::HandleBits;
 
 namespace {
 
@@ -160,7 +166,6 @@ struct VkFrameRing::Fn {
   PFN_vkGetFenceStatus GetFenceStatus;
   PFN_vkQueueSubmit QueueSubmit;
   // Only for importing dma-bufs; may be null.
-  PFN_vkGetMemoryFdPropertiesKHR GetMemoryFdPropertiesKHR;
 };
 
 std::shared_ptr<VkFrameRing> VkFrameRing::Create(const uint32_t width,
@@ -309,7 +314,11 @@ bool VkFrameRing::Init() {
       return false;
     }
   }
-  can_import_ = InitImport(ctx);
+  importer_ = DmaBufImport::Create(ctx, "VIDEO_PLAYER_DMABUF", "[VideoPlayer]");
+  can_import_ = importer_ != nullptr;
+  if (importer_) {
+    foreign_family_ = importer_->foreign_family();
+  }
   ihs::log::info(
       "[VideoPlayer] Vulkan textures: {}x{} RGBA, {} images, converted on the "
       "GPU in groups of {}x{} ({}); dma-buf import {}",
@@ -471,80 +480,11 @@ VkPipeline VkFrameRing::BuildPipeline(const Kind kind, const bool hue) const {
   return pipeline;
 }
 
-bool VkFrameRing::InitImport(const IhsVulkanContext& ctx) {
-  const char* env = std::getenv("VIDEO_PLAYER_DMABUF");
-  if (env != nullptr && std::string_view(env) == "0") {
-    return false;
-  }
-  const auto enabled = [&ctx](const std::string_view name) {
-    for (size_t i = 0; i < ctx.device_extension_count; ++i) {
-      if (name == ctx.device_extensions[i]) {
-        return true;
-      }
-    }
-    return false;
-  };
-  if (ctx.api_version < VK_API_VERSION_1_1 ||
-      !enabled(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
-      !enabled(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
-    return false;
-  }
-  if (enabled(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
-    foreign_family_ = VK_QUEUE_FAMILY_FOREIGN_EXT;
-  }
-  const auto gipa =
-      reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx.get_instance_proc_addr);
-  const auto instance = static_cast<VkInstance>(ctx.instance);
-  const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
-      gipa(instance, "vkGetDeviceProcAddr"));
-  const auto properties =
-      reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
-          gipa(instance, "vkGetPhysicalDeviceExternalBufferProperties"));
-  fn_->GetMemoryFdPropertiesKHR =
-      reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
-          gdpa(device_, "vkGetMemoryFdPropertiesKHR"));
-  if (properties == nullptr || fn_->GetMemoryFdPropertiesKHR == nullptr) {
-    return false;
-  }
-  VkPhysicalDeviceExternalBufferInfo want{};
-  want.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
-  want.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-  want.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-  VkExternalBufferProperties got{};
-  got.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-  properties(physical_device_, &want, &got);
-  return (got.externalMemoryProperties.externalMemoryFeatures &
-          VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
-}
-
 namespace {
-
-// A non-dispatchable handle as the 64-bit value FlutterDesktopVulkanImage
-// carries: a pointer on 64-bit targets, already an integer on 32-bit ones.
-template <typename Handle>
-uint64_t HandleBits(Handle handle) {
-  if constexpr (std::is_pointer_v<Handle>) {
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
-  } else {
-    return static_cast<uint64_t>(handle);
-  }
-}
 
 // |bytes| rounded up to what the shader reads at once.
 constexpr uint32_t Aligned(const uint32_t bytes) {
   return (bytes + kReadSize - 1) & ~(kReadSize - 1);
-}
-
-int32_t FindMemoryType(const VkPhysicalDeviceMemoryProperties& props,
-                       const uint32_t type_bits,
-                       const VkMemoryPropertyFlags want) {
-  for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
-    if ((type_bits & (1u << i)) != 0 &&
-        (props.memoryTypes[i].propertyFlags & want) == want) {
-      return static_cast<int32_t>(i);
-    }
-  }
-  return -1;
 }
 
 }  // namespace
@@ -1043,9 +983,8 @@ VkBuffer VkFrameRing::ImportMemory(GstMemory* memory, const uint64_t end) {
     imports_.erase(oldest);
   }
 
-  Import import;
-  if (!CreateImport(fd, size, end, import)) {
-    DestroyImport(import);
+  DmaBufImport::Buffer buffer;
+  if (!importer_->Import(fd, size, end, kReadSize, buffer)) {
     if (++import_failures_ >= kMaxImportFailures) {
       ihs::log::warn("[VideoPlayer] dma-buf import disabled for this player");
       can_import_ = false;
@@ -1053,6 +992,9 @@ VkBuffer VkFrameRing::ImportMemory(GstMemory* memory, const uint64_t end) {
     return VK_NULL_HANDLE;
   }
   import_failures_ = 0;
+  Import import;
+  import.buffer = buffer.buffer;
+  import.memory = buffer.memory;
   import.dev = static_cast<uint64_t>(st.st_dev);
   import.ino = static_cast<uint64_t>(st.st_ino);
   import.size = size;
@@ -1066,97 +1008,8 @@ VkBuffer VkFrameRing::ImportMemory(GstMemory* memory, const uint64_t end) {
   return imports_.back().buffer;
 }
 
-bool VkFrameRing::CreateImport(const int fd,
-                               const VkDeviceSize size,
-                               const VkDeviceSize end,
-                               Import& import) {
-  auto& f = *fn_;
-  VkExternalMemoryBufferCreateInfo external{};
-  external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-  external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-  VkBufferCreateInfo buffer_info{};
-  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  buffer_info.pNext = &external;
-  buffer_info.size = size;
-  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  VkMemoryFdPropertiesKHR fd_props{};
-  fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
-  VkResult rc = f.CreateBuffer(device_, &buffer_info, nullptr, &import.buffer);
-  if (rc == VK_SUCCESS) {
-    rc = f.GetMemoryFdPropertiesKHR(
-        device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
-  }
-  if (rc != VK_SUCCESS) {
-    ihs::log::warn("[VideoPlayer] dma-buf import failed ({}); copying instead",
-                   static_cast<int>(rc));
-    return false;
-  }
-  VkMemoryRequirements req{};
-  f.GetBufferMemoryRequirements(device_, import.buffer, &req);
-  // Some devices want more memory than the buffer's size (V3D 256 bytes), and
-  // the dma-buf has no more.  Then only what is read.
-  const VkDeviceSize needed =
-      (end + kReadSize - 1) & ~VkDeviceSize{kReadSize - 1};
-  if (req.size > size && needed < size) {
-    f.DestroyBuffer(device_, import.buffer, nullptr);
-    import.buffer = VK_NULL_HANDLE;
-    buffer_info.size = needed;
-    rc = f.CreateBuffer(device_, &buffer_info, nullptr, &import.buffer);
-    if (rc != VK_SUCCESS) {
-      return false;
-    }
-    f.GetBufferMemoryRequirements(device_, import.buffer, &req);
-  }
-  VkPhysicalDeviceMemoryProperties props{};
-  f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
-  const int32_t type =
-      FindMemoryType(props, req.memoryTypeBits & fd_props.memoryTypeBits, 0);
-  // On success the device owns the descriptor it is given.
-  const int own = type < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
-  if (own < 0) {
-    ihs::log::warn("[VideoPlayer] dma-buf import: no memory type; copying");
-    return false;
-  }
-  // The dedicated allocation comes first in the chain: VeriSilicon sees it
-  // only there, and otherwise imports, without an error, memory that is not
-  // the dma-buf's.
-  VkImportMemoryFdInfoKHR import_info{};
-  import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-  import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-  import_info.fd = own;
-  VkMemoryDedicatedAllocateInfo dedicated{};
-  dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-  dedicated.pNext = &import_info;
-  dedicated.buffer = import.buffer;
-  VkMemoryAllocateInfo alloc{};
-  alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-  alloc.pNext = &dedicated;
-  alloc.allocationSize = req.size;
-  alloc.memoryTypeIndex = static_cast<uint32_t>(type);
-  rc = f.AllocateMemory(device_, &alloc, nullptr, &import.memory);
-  if (rc != VK_SUCCESS) {
-    close(own);
-  } else {
-    rc = f.BindBufferMemory(device_, import.buffer, import.memory, 0);
-  }
-  if (rc != VK_SUCCESS) {
-    ihs::log::warn(
-        "[VideoPlayer] dma-buf import failed ({}): {} bytes, the device wants "
-        "{}; copying instead",
-        static_cast<int>(rc), size, req.size);
-    return false;
-  }
-  return true;
-}
-
 void VkFrameRing::DestroyImport(const Import& import) {
-  if (import.buffer != VK_NULL_HANDLE) {
-    fn_->DestroyBuffer(device_, import.buffer, nullptr);
-  }
-  if (import.memory != VK_NULL_HANDLE) {
-    fn_->FreeMemory(device_, import.memory, nullptr);  // closes its descriptor
-  }
+  importer_->Destroy({import.buffer, import.memory});
 }
 
 bool VkFrameRing::CopyFrame(GstBuffer* buffer,

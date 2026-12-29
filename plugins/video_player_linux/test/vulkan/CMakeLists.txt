@@ -30,6 +30,7 @@ target_include_directories(video_player_linux_vulkan_test PRIVATE
         $<TARGET_PROPERTY:platform_homescreen,INTERFACE_INCLUDE_DIRECTORIES>)
 target_link_libraries(video_player_linux_vulkan_test PRIVATE
         PkgConfig::GST
+        plugin_common_vulkan
         PkgConfig::GLES
         toolchain::toolchain
         ${CMAKE_DL_LIBS}

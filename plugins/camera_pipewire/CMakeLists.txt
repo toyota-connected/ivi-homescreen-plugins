@@ -71,6 +71,7 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
         platform_homescreen
         plugin_common
         plugin_common_gl
+        plugin_common_vulkan
         plugin_common_glib
 )
 

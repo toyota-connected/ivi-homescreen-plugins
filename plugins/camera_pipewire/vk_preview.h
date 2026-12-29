@@ -27,6 +27,7 @@
 #include <vulkan/vulkan.h>
 
 #include "camera_modes.h"
+#include "vulkan/dmabuf_import.h"
 
 struct IhsVulkanContext;
 
@@ -132,10 +133,8 @@ class VkPreview {
     VkDeviceMemory memory{VK_NULL_HANDLE};
     uint64_t last_used{0};
   };
-  bool InitImport(const IhsVulkanContext& ctx);
   // |fd| as a buffer, which the shader reads to |end| bytes in, or null.
   VkBuffer ImportFd(int fd, VkDeviceSize end);
-  bool CreateImport(int fd, VkDeviceSize size, Import& import);
   void DestroyImport(const Import& import) const;
   // Converts from |source|, with NV12's UV plane in |chroma|.  |imported|:
   // they are the camera's dma-bufs, taken from the queue family outside
@@ -173,6 +172,7 @@ class VkPreview {
   // The camera's dma-bufs, imported.  Only on the stream's thread.
   std::vector<Import> imports_;
   uint64_t tick_{0};
+  std::unique_ptr<plugin_common::vulkan::DmaBufImport> importer_;
   bool can_import_{false};
   int import_failures_{0};
   // Where the camera's buffers are when Vulkan is not using them.

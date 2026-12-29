@@ -30,6 +30,7 @@ target_include_directories(camera_pipewire_vk_preview_test PRIVATE
         $<TARGET_PROPERTY:platform_homescreen,INTERFACE_INCLUDE_DIRECTORIES>)
 target_link_libraries(camera_pipewire_vk_preview_test PRIVATE
         PkgConfig::PIPEWIRE
+        plugin_common_vulkan
         toolchain::toolchain
         ${CMAKE_DL_LIBS}
         gtest_main

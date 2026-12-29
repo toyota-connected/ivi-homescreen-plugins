@@ -46,6 +46,22 @@ if (COMMON_GL_FOUND)
     endif ()
 endif ()
 
+# Vulkan helpers for plugins that give the engine VkImage textures
+# (vulkan/dmabuf_import.h, group_size.h, handle_bits.h): ivi-homescreen's
+# vendored Vulkan-Headers and the ihs ABI (ihs/platform_view.h) with its
+# generated ihs_export.h.  No libvulkan link: entry points come from the
+# shell's vkGetInstanceProcAddr.
+add_library(plugin_common_vulkan STATIC vulkan/dmabuf_import.cc)
+target_include_directories(plugin_common_vulkan PUBLIC
+        .
+        ${PROJECT_BINARY_DIR}
+        ${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include
+        ${CMAKE_SOURCE_DIR}/shared/include
+        ${CMAKE_BINARY_DIR}/shared/include)
+target_link_libraries(plugin_common_vulkan PUBLIC toolchain::toolchain)
+ihs_target_add_logging(plugin_common_vulkan)
+add_sanitizers(plugin_common_vulkan)
+
 if (BUILD_UNIT_TESTS)
     add_subdirectory(curl_client/test)
 endif ()

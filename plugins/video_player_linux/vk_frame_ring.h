@@ -32,6 +32,7 @@
 
 #include "dmabuf_import.h"
 #include "group_size.h"
+#include "vulkan/dmabuf_import.h"
 
 namespace video_player_linux {
 
@@ -145,7 +146,6 @@ class VkFrameRing {
 
   VkFrameRing(uint32_t width, uint32_t height);
   bool Init();
-  bool InitImport(const IhsVulkanContext& ctx);
   bool InitPipeline();
   // Compiles one conversion; null when it could not be created.  Uses only
   // what Init set up, so it may run beside the streaming thread.
@@ -178,11 +178,6 @@ class VkFrameRing {
   // it is too small or the device refuses it.
   VkBuffer ImportMemory(GstMemory* memory, uint64_t end);
   void LogImport(const GstVideoInfo& info);
-  // |size| is the whole dma-buf, of which the first |end| bytes are read.
-  bool CreateImport(int fd,
-                    VkDeviceSize size,
-                    VkDeviceSize end,
-                    Import& import);
   void DestroyImport(const Import& import);
   bool CopyFrame(GstBuffer* buffer,
                  const GstVideoInfo& info,
@@ -225,6 +220,7 @@ class VkFrameRing {
   // Streaming thread only.
   static constexpr size_t kMaxImports = 32;
   std::vector<Import> imports_;
+  std::unique_ptr<plugin_common::vulkan::DmaBufImport> importer_;
   bool can_import_{false};
   uint32_t foreign_family_{VK_QUEUE_FAMILY_EXTERNAL};
   int import_failures_{0};
