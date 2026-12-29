@@ -224,6 +224,14 @@ class CameraApi {
   virtual void ResumePreview(
       int64_t camera_id,
       std::function<void(std::optional<FlutterError> reply)> result) = 0;
+  // The least zoom level the given camera takes: 1.0, no zoom.
+  virtual ErrorOr<double> GetMinZoomLevel(int64_t camera_id) = 0;
+  // The most zoom level the given camera takes: 1.0 if it has no zoom.
+  virtual ErrorOr<double> GetMaxZoomLevel(int64_t camera_id) = 0;
+  // Zooms the given camera to a level from getMinZoomLevel to
+  // getMaxZoomLevel.
+  virtual std::optional<FlutterError> SetZoomLevel(int64_t camera_id,
+                                                   double zoom) = 0;
 
   // The codec used by CameraApi.
   static const flutter::StandardMessageCodec& GetCodec();
