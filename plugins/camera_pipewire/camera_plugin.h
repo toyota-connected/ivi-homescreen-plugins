@@ -23,6 +23,7 @@
 #include <flutter/plugin_registrar.h>
 #include <flutter/plugin_registrar_homescreen.h>
 
+#include "camera_controls.h"
 #include "camera_stream.h"
 #include "event_channel.h"
 #include "messages.g.h"
@@ -41,6 +42,10 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   // Returns the names of all the available capture devices.
   ErrorOr<flutter::EncodableList> GetAvailableCameras() override;
   ErrorOr<flutter::EncodableList> GetCameraDescriptions() override;
+  ErrorOr<double> GetMinZoomLevel(int64_t texture_id) override;
+  ErrorOr<double> GetMaxZoomLevel(int64_t texture_id) override;
+  std::optional<FlutterError> SetZoomLevel(int64_t texture_id,
+                                           double zoom) override;
   // Creates a camera instance for the given device name and settings.
   void Create(const std::string& camera_id,
               const PlatformMediaSettings& settings,
@@ -102,6 +107,11 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
 
   // Connects to PipeWire if there is no connection, or if its server has gone.
   bool Connect();
+
+  // The zoom control of the camera on |texture_id|, and its node in |node|.
+  // A range of one value where it has none; empty if there is no such
+  // camera.
+  std::optional<ControlRange> ZoomRange(int64_t texture_id, uint32_t* node);
 
   // What to ask the camera for, from what the app wants and what it offers.
   // Empty if it offers nothing that can be shown.

@@ -28,6 +28,8 @@ add_library(plugin_camera_pipewire STATIC
         camera_stream.h
         preview_gl.cc
         preview_gl.h
+        camera_controls.cc
+        camera_controls.h
         camera_modes.cc
         camera_modes.h
         camera_names.cc
@@ -59,6 +61,7 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
 )
 
 if (BUILD_UNIT_TESTS)
+    add_subdirectory(test/camera_controls)
     add_subdirectory(test/camera_modes)
     add_subdirectory(test/camera_names)
     add_subdirectory(test/camera_placement)

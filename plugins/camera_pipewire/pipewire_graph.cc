@@ -17,6 +17,7 @@
 #include "pipewire_graph.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 
@@ -26,6 +27,8 @@
 #include <pipewire/device.h>
 #include <pipewire/node.h>
 #include <spa/param/param.h>
+#include <spa/param/props.h>
+#include <spa/pod/builder.h>
 
 #include "logging/logging.h"
 
@@ -231,6 +234,81 @@ pipewire_graph::getDeviceProperties(const uint32_t id) {
     return std::nullopt;
   }
   return properties;
+}
+
+std::optional<std::vector<camera_plugin::IntControl>>
+pipewire_graph::getNodeControls(const uint32_t id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_ || lost_) {
+    return std::nullopt;
+  }
+
+  std::vector<camera_plugin::IntControl> controls;
+  pw_node_events events{};
+  events.version = PW_VERSION_NODE_EVENTS;
+  events.param = [](void* data, int /* seq */, const uint32_t param_id,
+                    uint32_t /* index */, uint32_t /* next */,
+                    const spa_pod* param) {
+    if (param_id != SPA_PARAM_PropInfo) {
+      return;
+    }
+    if (const auto control = camera_plugin::ReadIntControl(param)) {
+      static_cast<std::vector<camera_plugin::IntControl>*>(data)->push_back(
+          *control);
+    }
+  };
+
+  pw_thread_loop_lock(pw_thread_loop_);
+  bool done = false;
+  if (auto* node = static_cast<pw_node*>(pw_registry_bind(
+          pw_registry_, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0))) {
+    spa_hook listener{};
+    pw_node_add_listener(node, &listener, &events, &controls);
+    pw_node_enum_params(node, 0, SPA_PARAM_PropInfo, 0, UINT32_MAX, nullptr);
+    const int seq = pw_core_sync(pw_core_, PW_ID_CORE, 0);
+    done = waitUntil([this, seq] { return done_seq_ == seq; });
+    spa_hook_remove(&listener);
+    pw_proxy_destroy(reinterpret_cast<pw_proxy*>(node));
+  }
+  pw_thread_loop_unlock(pw_thread_loop_);
+  if (!done) {
+    return std::nullopt;
+  }
+  return controls;
+}
+
+bool pipewire_graph::setNodeControl(const uint32_t id,
+                                    const uint32_t key,
+                                    const int32_t value) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_ || lost_) {
+    return false;
+  }
+  std::array<uint8_t, 128> buffer{};
+  spa_pod_builder builder{};
+  spa_pod_builder_init(&builder, buffer.data(),
+                       static_cast<uint32_t>(buffer.size()));
+  spa_pod_frame frame{};
+  spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_Props,
+                              SPA_PARAM_Props);
+  spa_pod_builder_prop(&builder, key, 0);
+  spa_pod_builder_int(&builder, value);
+  const auto* props =
+      static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &frame));
+
+  pw_thread_loop_lock(pw_thread_loop_);
+  bool done = false;
+  int result = -1;
+  if (auto* node = static_cast<pw_node*>(pw_registry_bind(
+          pw_registry_, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0))) {
+    result = pw_node_set_param(node, SPA_PARAM_Props, 0, props);
+    // Answered once the server has had it.
+    const int seq = pw_core_sync(pw_core_, PW_ID_CORE, 0);
+    done = waitUntil([this, seq] { return done_seq_ == seq; });
+    pw_proxy_destroy(reinterpret_cast<pw_proxy*>(node));
+  }
+  pw_thread_loop_unlock(pw_thread_loop_);
+  return done && result >= 0;
 }
 
 bool pipewire_graph::waitForFirstList() {

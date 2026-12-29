@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include <fmt/format.h>
 #include <glib-2.0/glib.h>
 #include <ihs/platform_view.h>
 #include <jpeglib.h>
@@ -36,6 +37,7 @@
 #include <flutter/plugin_registrar_homescreen.h>
 #include <flutter/standard_method_codec.h>
 
+#include "camera_controls.h"
 #include "camera_names.h"
 #include "camera_placement.h"
 #include "gl/shell_egl.h"
@@ -592,6 +594,78 @@ void CameraPlugin::StopVideoRecording(
     const int64_t /*camera_id*/,
     const std::function<void(ErrorOr<std::string> reply)> result) {
   result(ErrorOr<std::string>(RecordingNotImplemented()));
+}
+
+std::optional<ControlRange> CameraPlugin::ZoomRange(const int64_t texture_id,
+                                                    uint32_t* node) {
+  const auto camera_stream = FindStream(texture_id);
+  if (!camera_stream) {
+    return std::nullopt;
+  }
+  const std::string id = camera_stream->camera_id();
+  uint32_t parsed = 0;
+  if (const auto [ptr, ec] =
+          std::from_chars(id.data(), id.data() + id.size(), parsed);
+      ec != std::errc() || ptr != id.data() + id.size()) {
+    return std::nullopt;
+  }
+  *node = parsed;
+  auto& mgr = pipewire_graph::instance();
+  const auto controls = Connect() ? mgr.getNodeControls(parsed) : std::nullopt;
+  if (controls) {
+    for (const IntControl& control : *controls) {
+      if (control.id == kZoomAbsoluteControl) {
+        return control.range;
+      }
+    }
+  }
+  // No zoom: a range of one level.
+  return ControlRange{};
+}
+
+ErrorOr<double> CameraPlugin::GetMinZoomLevel(const int64_t texture_id) {
+  if (!FindStream(texture_id)) {
+    return ErrorOr<double>(
+        FlutterError("camera_not_found", "No camera for this texture id."));
+  }
+  return ErrorOr<double>(1.0);
+}
+
+ErrorOr<double> CameraPlugin::GetMaxZoomLevel(const int64_t texture_id) {
+  uint32_t node = 0;
+  const auto range = ZoomRange(texture_id, &node);
+  if (!range) {
+    return ErrorOr<double>(
+        FlutterError("camera_not_found", "No camera for this texture id."));
+  }
+  return ErrorOr<double>(MaxZoomLevel(*range));
+}
+
+std::optional<FlutterError> CameraPlugin::SetZoomLevel(const int64_t texture_id,
+                                                       const double zoom) {
+  uint32_t node = 0;
+  const auto range = ZoomRange(texture_id, &node);
+  if (!range) {
+    return FlutterError("camera_not_found", "No camera for this texture id.");
+  }
+  const double max = MaxZoomLevel(*range);
+  // A little over, as the level is a double the app may have worked out.
+  if (!(zoom >= 1.0 - 1e-6 && zoom <= max + 1e-6)) {
+    return FlutterError(
+        "ZOOM_ERROR",
+        fmt::format("Zoom level {} is not from 1 to {}.", zoom, max));
+  }
+  if (range->max <= range->min) {
+    // No zoom, and none asked for.
+    return std::nullopt;
+  }
+  const int32_t value = ZoomValue(*range, zoom);
+  ihs::log::debug("[camera_plugin] zoom {} on node {}: {}", zoom, node, value);
+  if (!pipewire_graph::instance().setNodeControl(node, kZoomAbsoluteControl,
+                                                 value)) {
+    return FlutterError("ZOOM_ERROR", "PipeWire did not take the zoom.");
+  }
+  return std::nullopt;
 }
 
 void CameraPlugin::PausePreview(

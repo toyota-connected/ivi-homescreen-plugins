@@ -22,6 +22,10 @@ libcamera instead; build one of the two.
 - Shows a live preview, in the size and at the rate the app asks for, or the
   nearest the camera offers.
 - Pauses and resumes the preview.
+- Zooms a camera with V4L2's `zoom_absolute`, which PipeWire passes on.  The
+  levels are its values over its least, so the MX Brio's 100 to 400 is 1.0 to
+  4.0; a camera without it has 1.0 only, and other levels fail with
+  `ZOOM_ERROR`.
 - Saves a picture from the preview as a JPEG file in the user's pictures
   directory.
 

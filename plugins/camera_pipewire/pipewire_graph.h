@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "camera_controls.h"
 #include "camera_modes.h"
 
 struct NodeInfo {
@@ -81,6 +82,14 @@ class pipewire_graph {
   // an answer.
   std::optional<std::map<std::string, std::string>> getDeviceProperties(
       uint32_t id);
+  // The integer controls of the node with this id.  Asks for and waits like
+  // getCameraOffers().  Empty without an answer.
+  std::optional<std::vector<camera_plugin::IntControl>> getNodeControls(
+      uint32_t id);
+  // Sets the control |key| of the node with this id to |value|, and waits
+  // until the server has had it.  False without an answer.  A value the
+  // camera refuses is only logged by the server.
+  bool setNodeControl(uint32_t id, uint32_t key, int32_t value);
   // Whether the server has gone since initialize().  To connect again, stop
   // what uses the connection, then shutdown() and initialize().
   [[nodiscard]] bool lost() const { return lost_; }
