@@ -16,7 +16,14 @@
 
 #include "vk_preview.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -34,6 +41,10 @@ namespace {
 constexpr uint64_t kConvertTimeoutNs = 200'000'000;
 // How long teardown waits for a conversion that timed out.
 constexpr uint64_t kTeardownWaitNs = 1'000'000'000;
+// The camera's dma-bufs kept imported: a stream has a few.
+constexpr size_t kMaxImports = 16;
+// Imports in a row that fail before none is tried.
+constexpr int kMaxImportFailures = 10;
 
 constexpr uint32_t kYuy2Shader[] =
 #include "shaders/yuy2_to_rgba.inc"
@@ -49,6 +60,7 @@ constexpr uint32_t kRgbShader[] =
 struct Params {
   std::array<uint32_t, 2> size;
   uint32_t stride;
+  uint32_t start;
   uint32_t chroma;
   uint32_t chroma_stride;
 };
@@ -128,6 +140,8 @@ struct VkPreview::Fn {
   PFN_vkWaitForFences WaitForFences;
   PFN_vkGetFenceStatus GetFenceStatus;
   PFN_vkQueueSubmit QueueSubmit;
+  // Only for importing dma-bufs; may be null.
+  PFN_vkGetMemoryFdPropertiesKHR GetMemoryFdPropertiesKHR;
 };
 
 std::unique_ptr<VkPreview> VkPreview::Create(const CameraFormat format,
@@ -281,16 +295,64 @@ bool VkPreview::Init() {
       return false;
     }
   }
+  can_import_ = format_ != CameraFormat::kMjpeg && InitImport(ctx);
   ihs::log::info(
       "[VkPreview] Vulkan textures: {}x{} RGBA from {}, {} images, converted "
-      "on the GPU",
-      width_, height_, CameraFormatName(format_), kSlots);
+      "on the GPU; dma-buf import {}",
+      width_, height_, CameraFormatName(format_), kSlots,
+      can_import_ ? "on" : "off");
   return true;
+}
+
+bool VkPreview::InitImport(const IhsVulkanContext& ctx) {
+  const char* env = std::getenv("CAMERA_DMABUF");
+  if (env != nullptr && std::string_view(env) == "0") {
+    return false;
+  }
+  const auto enabled = [&ctx](const std::string_view name) {
+    for (size_t i = 0; i < ctx.device_extension_count; ++i) {
+      if (name == ctx.device_extensions[i]) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (ctx.api_version < VK_API_VERSION_1_1 ||
+      !enabled(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
+      !enabled(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+    return false;
+  }
+  if (enabled(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+    foreign_family_ = VK_QUEUE_FAMILY_FOREIGN_EXT;
+  }
+  const auto gipa =
+      reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx.get_instance_proc_addr);
+  const auto instance = static_cast<VkInstance>(ctx.instance);
+  const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+      gipa(instance, "vkGetDeviceProcAddr"));
+  const auto properties =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+          gipa(instance, "vkGetPhysicalDeviceExternalBufferProperties"));
+  fn_->GetMemoryFdPropertiesKHR =
+      reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+          gdpa(device_, "vkGetMemoryFdPropertiesKHR"));
+  if (properties == nullptr || fn_->GetMemoryFdPropertiesKHR == nullptr) {
+    return false;
+  }
+  VkPhysicalDeviceExternalBufferInfo want{};
+  want.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+  want.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  want.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  VkExternalBufferProperties got{};
+  got.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+  properties(physical_device_, &want, &got);
+  return (got.externalMemoryProperties.externalMemoryFeatures &
+          VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
 }
 
 bool VkPreview::InitPipeline() {
   auto& f = *fn_;
-  std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+  std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
   bindings[0].binding = 0;
   bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   bindings[0].descriptorCount = 1;
@@ -298,13 +360,15 @@ bool VkPreview::InitPipeline() {
   bindings[1] = bindings[0];
   bindings[1].binding = 1;
   bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  bindings[2] = bindings[0];
+  bindings[2].binding = 2;  // NV12's UV plane
   VkDescriptorSetLayoutCreateInfo set_info{};
   set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   set_info.bindingCount = static_cast<uint32_t>(bindings.size());
   set_info.pBindings = bindings.data();
 
   const std::array<VkDescriptorPoolSize, 2> sizes{{
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(kSlots)},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(2 * kSlots)},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<uint32_t>(kSlots)},
   }};
   VkDescriptorPoolCreateInfo pool_info{};
@@ -480,24 +544,18 @@ bool VkPreview::InitSlot(Slot& slot) {
   }
   slot.mapped = static_cast<uint8_t*>(mapped);
 
-  const VkDescriptorBufferInfo source{slot.staging, 0, VK_WHOLE_SIZE};
+  // The image; the buffers are set for each picture (Convert).
   VkDescriptorImageInfo target{};
   target.imageView = slot.view;
   target.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-  std::array<VkWriteDescriptorSet, 2> writes{};
-  writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[0].dstSet = slot.set;
-  writes[0].dstBinding = 0;
-  writes[0].descriptorCount = 1;
-  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[0].pBufferInfo = &source;
-  writes[1] = writes[0];
-  writes[1].dstBinding = 1;
-  writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-  writes[1].pBufferInfo = nullptr;
-  writes[1].pImageInfo = &target;
-  f.UpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()),
-                         writes.data(), 0, nullptr);
+  VkWriteDescriptorSet write{};
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = slot.set;
+  write.dstBinding = 1;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  write.pImageInfo = &target;
+  f.UpdateDescriptorSets(device_, 1, &write, 0, nullptr);
 
   slot.vk_image.struct_size = sizeof(FlutterDesktopVulkanImage);
   slot.vk_image.image = HandleBits(slot.image);
@@ -532,6 +590,9 @@ VkPreview::~VkPreview() {
           "objects are left allocated");
       return;
     }
+  }
+  for (const Import& import : imports_) {
+    DestroyImport(import);
   }
   for (auto& slot : slots_) {
     if (slot.fence != VK_NULL_HANDLE) {
@@ -594,7 +655,19 @@ VkPreview::Drawn VkPreview::Draw(const uint8_t* picture) {
   }
   Slot& slot = slots_[static_cast<size_t>(index)];
   std::memcpy(slot.mapped, picture, PictureBytes());
-  if (!Convert(slot)) {
+  // Rows without padding; NV12's UV rows after the Y rows.
+  uint32_t stride = width_ * 3;
+  uint32_t chroma_start = 0;
+  uint32_t chroma_stride = 0;
+  if (format_ == CameraFormat::kYuy2) {
+    stride = width_ * 2;
+  } else if (format_ == CameraFormat::kNv12) {
+    stride = width_;
+    chroma_start = width_ * height_;
+    chroma_stride = (width_ + 1) / 2 * 2;
+  }
+  if (!Convert(slot, slot.staging, slot.staging, 0, stride, chroma_start,
+               chroma_stride, false)) {
     return Drawn::kFailed;
   }
   std::scoped_lock lock(mutex_);
@@ -602,23 +675,212 @@ VkPreview::Drawn VkPreview::Draw(const uint8_t* picture) {
   return Drawn::kYes;
 }
 
-bool VkPreview::Convert(Slot& slot) {
+VkPreview::Drawn VkPreview::DrawDmaBuf(const DmaPicture& picture) {
+  if (!can_import_ || format_ == CameraFormat::kMjpeg) {
+    return Drawn::kNotImported;
+  }
+  const bool nv12 = format_ == CameraFormat::kNv12;
+  // How far in each buffer the shader reads.
+  const VkDeviceSize rows = VkDeviceSize{height_ - 1} * picture.stride;
+  const VkDeviceSize end =
+      picture.offset + rows + (nv12 ? width_ : VkDeviceSize{width_} * 2);
+  VkDeviceSize chroma_end = 0;
+  if (nv12) {
+    chroma_end = picture.chroma_offset +
+                 VkDeviceSize{(height_ + 1) / 2 - 1} * picture.chroma_stride +
+                 (width_ + 1) / 2 * 2;
+  }
+  const bool apart = nv12 && picture.chroma_fd != picture.fd;
+  VkBuffer source =
+      ImportFd(picture.fd, apart ? end : std::max(end, chroma_end));
+  VkBuffer chroma = apart ? ImportFd(picture.chroma_fd, chroma_end) : source;
+  if (source == VK_NULL_HANDLE || chroma == VK_NULL_HANDLE) {
+    return Drawn::kNotImported;
+  }
+  const int index = FreeSlot();
+  if (index < 0) {
+    return Drawn::kDropped;
+  }
+  Slot& slot = slots_[static_cast<size_t>(index)];
+  if (!Convert(slot, source, chroma, picture.offset, picture.stride,
+               picture.chroma_offset, picture.chroma_stride, true)) {
+    return Drawn::kFailed;
+  }
+  std::scoped_lock lock(mutex_);
+  current_ = index;
+  return Drawn::kYes;
+}
+
+VkBuffer VkPreview::ImportFd(const int fd, const VkDeviceSize end) {
+  struct stat st {};
+  const off_t held = lseek(fd, 0, SEEK_END);
+  if (held <= 0 || fstat(fd, &st) != 0) {
+    return VK_NULL_HANDLE;
+  }
+  // The shader reads whole words, and nothing may reach past the end.
+  const VkDeviceSize size = static_cast<VkDeviceSize>(held) & ~VkDeviceSize{3};
+  if ((end + 3) / 4 * 4 > size || size > UINT32_MAX) {
+    return VK_NULL_HANDLE;
+  }
+  for (Import& import : imports_) {
+    if (import.dev == static_cast<uint64_t>(st.st_dev) &&
+        import.ino == static_cast<uint64_t>(st.st_ino) && import.size == size) {
+      import.last_used = ++tick_;
+      return import.buffer;
+    }
+  }
+  const bool idle = std::none_of(slots_.begin(), slots_.end(),
+                                 [](const Slot& s) { return s.in_flight; });
+  if (imports_.size() >= kMaxImports) {
+    if (!idle) {
+      return VK_NULL_HANDLE;
+    }
+    const auto oldest = std::min_element(imports_.begin(), imports_.end(),
+                                         [](const Import& a, const Import& b) {
+                                           return a.last_used < b.last_used;
+                                         });
+    DestroyImport(*oldest);
+    imports_.erase(oldest);
+  }
+  Import import;
+  if (!CreateImport(fd, size, import)) {
+    DestroyImport(import);
+    if (++import_failures_ >= kMaxImportFailures) {
+      ihs::log::warn("[VkPreview] dma-buf import turned off: copying");
+      can_import_ = false;
+    }
+    return VK_NULL_HANDLE;
+  }
+  import_failures_ = 0;
+  import.dev = static_cast<uint64_t>(st.st_dev);
+  import.ino = static_cast<uint64_t>(st.st_ino);
+  import.size = size;
+  import.last_used = ++tick_;
+  imports_.push_back(import);
+  return import.buffer;
+}
+
+bool VkPreview::CreateImport(const int fd,
+                             const VkDeviceSize size,
+                             Import& import) {
   auto& f = *fn_;
+  VkExternalMemoryBufferCreateInfo external{};
+  external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+  external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  VkBufferCreateInfo buffer_info{};
+  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  buffer_info.pNext = &external;
+  buffer_info.size = size;
+  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VkMemoryFdPropertiesKHR fd_props{};
+  fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+  VkResult rc = f.CreateBuffer(device_, &buffer_info, nullptr, &import.buffer);
+  if (rc == VK_SUCCESS) {
+    rc = f.GetMemoryFdPropertiesKHR(
+        device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
+  }
+  if (rc != VK_SUCCESS) {
+    ihs::log::warn("[VkPreview] dma-buf import failed ({}); copying instead",
+                   static_cast<int>(rc));
+    return false;
+  }
+  VkMemoryRequirements req{};
+  f.GetBufferMemoryRequirements(device_, import.buffer, &req);
+  VkPhysicalDeviceMemoryProperties props{};
+  f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
+  const int32_t type =
+      FindMemoryType(props, req.memoryTypeBits & fd_props.memoryTypeBits, 0);
+  // On success the device owns the descriptor it is given.
+  const int own = type < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (own < 0) {
+    ihs::log::warn("[VkPreview] dma-buf import: no memory type; copying");
+    return false;
+  }
+  // The dedicated allocation first in the chain, as video_player_linux has
+  // it: some drivers see it only there.
+  VkImportMemoryFdInfoKHR import_info{};
+  import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+  import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  import_info.fd = own;
+  VkMemoryDedicatedAllocateInfo dedicated{};
+  dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+  dedicated.pNext = &import_info;
+  dedicated.buffer = import.buffer;
+  VkMemoryAllocateInfo alloc{};
+  alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  alloc.pNext = &dedicated;
+  alloc.allocationSize = req.size;
+  alloc.memoryTypeIndex = static_cast<uint32_t>(type);
+  rc = f.AllocateMemory(device_, &alloc, nullptr, &import.memory);
+  if (rc != VK_SUCCESS) {
+    close(own);
+  } else {
+    rc = f.BindBufferMemory(device_, import.buffer, import.memory, 0);
+  }
+  if (rc != VK_SUCCESS) {
+    ihs::log::warn(
+        "[VkPreview] dma-buf import failed ({}): {} bytes, the device wants "
+        "{}; copying instead",
+        static_cast<int>(rc), size, req.size);
+    return false;
+  }
+  return true;
+}
+
+void VkPreview::DestroyImport(const Import& import) const {
+  if (import.buffer != VK_NULL_HANDLE) {
+    fn_->DestroyBuffer(device_, import.buffer, nullptr);
+  }
+  if (import.memory != VK_NULL_HANDLE) {
+    fn_->FreeMemory(device_, import.memory, nullptr);  // closes its descriptor
+  }
+}
+
+void VkPreview::ForgetImports() {
+  // A conversion that timed out may still read one: then they stay, until
+  // the next time or teardown.
+  if (std::any_of(slots_.begin(), slots_.end(),
+                  [](const Slot& s) { return s.in_flight; })) {
+    return;
+  }
+  for (const Import& import : imports_) {
+    DestroyImport(import);
+  }
+  imports_.clear();
+}
+
+bool VkPreview::Convert(Slot& slot,
+                        VkBuffer source,
+                        VkBuffer chroma,
+                        const uint32_t start,
+                        const uint32_t stride,
+                        const uint32_t chroma_start,
+                        const uint32_t chroma_stride,
+                        const bool imported) {
+  auto& f = *fn_;
+  const std::array<VkDescriptorBufferInfo, 2> planes{{
+      {source, 0, VK_WHOLE_SIZE},
+      {chroma, 0, VK_WHOLE_SIZE},
+  }};
+  std::array<VkWriteDescriptorSet, 2> writes{};
+  writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[0].dstSet = slot.set;
+  writes[0].dstBinding = 0;
+  writes[0].descriptorCount = 1;
+  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  writes[0].pBufferInfo = &planes[0];
+  writes[1] = writes[0];
+  writes[1].dstBinding = 2;
+  writes[1].pBufferInfo = &planes[1];
+  f.UpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()),
+                         writes.data(), 0, nullptr);
   Params params{};
   params.size = {width_, height_};
-  switch (format_) {
-    case CameraFormat::kYuy2:
-      params.stride = width_ * 2;
-      break;
-    case CameraFormat::kNv12:
-      params.stride = width_;
-      params.chroma = width_ * height_;
-      params.chroma_stride = (width_ + 1) / 2 * 2;
-      break;
-    case CameraFormat::kMjpeg:
-      params.stride = width_ * 3;
-      break;
-  }
+  params.stride = stride;
+  params.start = start;
+  params.chroma = chroma_start;
+  params.chroma_stride = chroma_stride;
 
   if (f.ResetFences(device_, 1, &slot.fence) != VK_SUCCESS ||
       f.ResetCommandBuffer(slot.cmd, 0) != VK_SUCCESS) {
@@ -642,9 +904,32 @@ bool VkPreview::Convert(Slot& slot) {
   to_write.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   to_write.image = slot.image;
   to_write.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  // The camera wrote its buffers outside Vulkan: take them over, and give
+  // them back after.  A copy needs neither; submitting makes host writes
+  // visible.
+  std::array<VkBufferMemoryBarrier, 2> acquire{};
+  acquire[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+  acquire[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  acquire[0].srcQueueFamilyIndex = foreign_family_;
+  acquire[0].dstQueueFamilyIndex = queue_family_;
+  acquire[0].buffer = source;
+  acquire[0].size = VK_WHOLE_SIZE;
+  acquire[1] = acquire[0];
+  acquire[1].buffer = chroma;
+  std::array<VkBufferMemoryBarrier, 2> release = acquire;
+  for (VkBufferMemoryBarrier& barrier : release) {
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = 0;
+    barrier.srcQueueFamilyIndex = queue_family_;
+    barrier.dstQueueFamilyIndex = foreign_family_;
+  }
+  uint32_t buffers = 0;
+  if (imported) {
+    buffers = chroma != source ? 2 : 1;
+  }
   f.CmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
-                       nullptr, 1, &to_write);
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                       buffers, acquire.data(), 1, &to_write);
   f.CmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
   f.CmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           pipeline_layout_, 0, 1, &slot.set, 0, nullptr);
@@ -658,8 +943,8 @@ bool VkPreview::Convert(Slot& slot) {
   to_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   f.CmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
-                       nullptr, 1, &to_read);
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                       buffers, release.data(), 1, &to_read);
   if (f.EndCommandBuffer(slot.cmd) != VK_SUCCESS) {
     return false;
   }

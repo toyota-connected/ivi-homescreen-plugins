@@ -18,6 +18,7 @@
 #define PLUGINS_CAMERA_PIPEWIRE_CAMERASTREAM_H
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -147,6 +148,13 @@ class camera_stream {
   std::unique_ptr<uint8_t[]> decoded_buffer_;
   std::unique_ptr<uint8_t[]> next_buffer_;
   mutable std::mutex frame_mutex_;
+  // Whether |decoded_buffer_| has the picture on show: not when the Vulkan
+  // preview drew it from the camera's dma-buf.  Under |frame_mutex_|.
+  bool kept_{false};
+  // takePicture, where no picture is kept, asks for the next one to be, and
+  // waits on |kept_changed_|.  Under |frame_mutex_|.
+  mutable bool keep_next_{false};
+  mutable std::condition_variable kept_changed_;
   std::atomic<bool> new_frame_available_{false};
 
   const CameraMode mode_;

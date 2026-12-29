@@ -16,22 +16,32 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// The picture, or for NV12 its Y plane: a copy of it, or the camera's dma-buf.
 layout(std430, set = 0, binding = 0) readonly buffer Source {
   uint data[];
 };
 layout(rgba8, set = 0, binding = 1) writeonly uniform highp image2D target;
+// NV12's UV plane: the same buffer as |data|, or a dma-buf of its own.
+layout(std430, set = 0, binding = 2) readonly buffer Chroma {
+  uint chroma_data[];
+};
 
 layout(push_constant) uniform Params {
   uvec2 size;
-  // In bytes.  For NV12 the UV rows start at |chroma|, |chroma_stride|
-  // apart: one byte more than the Y rows' for an odd width.
+  // In bytes.  The picture's rows start at |start|, |stride| apart.  For NV12
+  // the UV rows start at |chroma| in |chroma_data|, |chroma_stride| apart.
   uint stride;
+  uint start;
   uint chroma;
   uint chroma_stride;
 };
 
 uint byte_at(uint i) {
   return (data[i >> 2] >> ((i & 3u) * 8u)) & 0xffu;
+}
+
+uint chroma_at(uint i) {
+  return (chroma_data[i >> 2] >> ((i & 3u) * 8u)) & 0xffu;
 }
 
 vec3 from_yuv(uint y, uint u, uint v) {
@@ -50,15 +60,16 @@ void main() {
   vec3 rgb;
 #if FORMAT == 0
   // Y0 U Y1 V for each pair of pixels.
-  uint pair = p.y * stride + (p.x & ~1u) * 2u;
+  uint pair = start + p.y * stride + (p.x & ~1u) * 2u;
   rgb = from_yuv(byte_at(pair + (p.x & 1u) * 2u), byte_at(pair + 1u),
                  byte_at(pair + 3u));
 #elif FORMAT == 1
   // U and V for each 2x2 pixels.
   uint uv = chroma + (p.y >> 1) * chroma_stride + (p.x & ~1u);
-  rgb = from_yuv(byte_at(p.y * stride + p.x), byte_at(uv), byte_at(uv + 1u));
+  rgb = from_yuv(byte_at(start + p.y * stride + p.x), chroma_at(uv),
+                 chroma_at(uv + 1u));
 #else
-  uint at = p.y * stride + p.x * 3u;
+  uint at = start + p.y * stride + p.x * 3u;
   rgb = vec3(byte_at(at), byte_at(at + 1u), byte_at(at + 2u)) / 255.0;
 #endif
   imageStore(target, ivec2(p), vec4(clamp(rgb, 0.0, 1.0), 1.0));

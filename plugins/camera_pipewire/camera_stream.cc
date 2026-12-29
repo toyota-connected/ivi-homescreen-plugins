@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
@@ -288,8 +289,13 @@ void camera_stream::RegisterVulkanTexture() {
     ihs::log::error("[camera_plugin] Vulkan texture registration failed");
     vk_preview_.reset();
     texture_variant_.reset();
+    return;
   }
   // Nothing to mark until the first picture: Acquire has no image before it.
+  // The camera's dma-bufs are read by the shader where the device can import
+  // them.  CAMERA_DMABUF=0 copies them instead (VkPreview::CanImport).
+  dmabuf_ = vk_preview_->CanImport();
+  ihs::log::debug("[CameraStream] dma-buf import: {}", dmabuf_.load());
 }
 
 //------------------------------------------------------------------------------
@@ -484,6 +490,14 @@ void camera_stream::Stop() {
     shown_ = false;
   }
   pw_thread_loop_unlock(loop);
+  {
+    // The stream gave its buffers back; a picture waited for will not come.
+    std::lock_guard lock(frame_mutex_);
+    if (vk_preview_) {
+      vk_preview_->ForgetImports();
+    }
+    kept_changed_.notify_all();
+  }
 }
 
 // Writes |image_data|, |width| x |height| RGB, to |file| as a JPEG.
@@ -725,38 +739,79 @@ void camera_stream::HandleProcess() {
       }
       new_frame_available_ = true;
       auto* textures = registrar_->texture_registrar();
+      // Where the picture is in the camera's dma-buf: the mapping's offset,
+      // and the chunk's in it.
+      const auto dmabuf_picture = [&] {
+        const spa_data& data = spa_buf->datas[0];
+        const uint32_t offset =
+            data.mapoffset + (data.chunk != nullptr ? data.chunk->offset : 0);
+        PreviewGl::DmaBuf picture{static_cast<int>(data.fd), offset, in_stride};
+        if (nv12) {
+          picture.stride = nv12->y.stride;
+          if (spa_buf->n_datas >= 2 && spa_buf->datas[1].chunk != nullptr) {
+            const spa_data& uv = spa_buf->datas[1];
+            picture.chroma_fd = static_cast<int>(uv.fd);
+            picture.chroma_offset = uv.mapoffset + uv.chunk->offset;
+          } else {
+            // After the Y rows, in the same buffer.
+            picture.chroma_fd = picture.fd;
+            picture.chroma_offset =
+                offset + static_cast<uint32_t>(nv12->uv.data - nv12->y.data);
+          }
+          picture.chroma_stride = nv12->uv.stride;
+        }
+        return picture;
+      };
+      // The picture in the dma-buf copied to |decoded_buffer_|, as mapped.
+      const auto copy_dmabuf = [&] {
+        if (nv12) {
+          camera_plugin::CopyNv12(*nv12, width_, height_,
+                                  decoded_buffer_.get());
+          return true;
+        }
+        return copy_yuy2(compressedData, compressedSize, decoded_buffer_.get(),
+                         in_stride, width_, height_) == 0;
+      };
       if (!gl_) {
         // The Vulkan preview: no GL at all.
-        const auto result = vk_preview_
-                                ? vk_preview_->Draw(decoded_buffer_.get())
-                                : camera_plugin::VkPreview::Drawn::kFailed;
-        drawn = result == camera_plugin::VkPreview::Drawn::kYes;
-        broken = result == camera_plugin::VkPreview::Drawn::kFailed;
+        using Drawn = camera_plugin::VkPreview::Drawn;
+        Drawn result = Drawn::kNotImported;
+        if (vk_preview_ && from_dmabuf) {
+          const PreviewGl::DmaBuf p = dmabuf_picture();
+          result = vk_preview_->DrawDmaBuf(
+              {p.fd, p.offset, static_cast<uint32_t>(p.stride), p.chroma_fd,
+               p.chroma_offset, static_cast<uint32_t>(p.chroma_stride)});
+          if (result == Drawn::kNotImported && !vk_preview_->CanImport()) {
+            // Copied from now on, and not asked for when the stream starts
+            // again.
+            ihs::log::warn("[CameraStream] dma-bufs cannot be drawn: copying.");
+            dmabuf_ = false;
+          }
+        }
+        // Copied where the dma-buf could not be drawn from, or a picture is
+        // waited for.
+        bool copied = !from_dmabuf;
+        if (from_dmabuf && (result == Drawn::kNotImported || keep_next_)) {
+          copied = copy_dmabuf();
+        }
+        if (result == Drawn::kNotImported) {
+          result = vk_preview_ && copied
+                       ? vk_preview_->Draw(decoded_buffer_.get())
+                       : Drawn::kFailed;
+        }
+        drawn = result == Drawn::kYes;
+        broken = result == Drawn::kFailed;
+        if (drawn) {
+          kept_ = copied;
+          if (copied && keep_next_) {
+            keep_next_ = false;
+            kept_changed_.notify_all();
+          }
+        }
       } else if (const plugin_common::GlContext::Scope context(*gl_);
                  context.current()) {
-        const spa_data& data = spa_buf->datas[0];
         if (from_dmabuf) {
-          // Where the picture is in the fd: the mapping's offset, and the
-          // chunk's in it.
-          const uint32_t offset =
-              data.mapoffset + (data.chunk != nullptr ? data.chunk->offset : 0);
-          PreviewGl::DmaBuf picture{static_cast<int>(data.fd), offset,
-                                    in_stride};
-          if (nv12) {
-            picture.stride = nv12->y.stride;
-            if (spa_buf->n_datas >= 2 && spa_buf->datas[1].chunk != nullptr) {
-              const spa_data& uv = spa_buf->datas[1];
-              picture.chroma_fd = static_cast<int>(uv.fd);
-              picture.chroma_offset = uv.mapoffset + uv.chunk->offset;
-            } else {
-              // After the Y rows, in the same buffer.
-              picture.chroma_fd = picture.fd;
-              picture.chroma_offset =
-                  offset + static_cast<uint32_t>(nv12->uv.data - nv12->y.data);
-            }
-            picture.chroma_stride = nv12->uv.stride;
-          }
-          drawn = preview_gl_.DrawDmaBuf(picture, framebuffer_);
+          drawn = preview_gl_.DrawDmaBuf(dmabuf_picture(), framebuffer_);
           if (!drawn) {
             // Copied from now on, and not asked for when the stream starts
             // again.
@@ -767,15 +822,7 @@ void camera_stream::HandleProcess() {
         // What could not be drawn from the dma-buf is copied from it.
         bool copied = !from_dmabuf;
         if (!drawn && from_dmabuf) {
-          if (nv12) {
-            camera_plugin::CopyNv12(*nv12, width_, height_,
-                                    decoded_buffer_.get());
-            copied = true;
-          } else {
-            copied =
-                copy_yuy2(compressedData, compressedSize, decoded_buffer_.get(),
-                          in_stride, width_, height_) == 0;
-          }
+          copied = copy_dmabuf();
         }
         if (!drawn && copied) {
           drawn = preview_gl_.Draw(decoded_buffer_.get(), framebuffer_);
@@ -970,13 +1017,28 @@ bool camera_stream::ReadPreview(std::vector<uint8_t>& rgb) const {
   return true;
 }
 
+// How long takePicture waits for a picture to be kept.
+constexpr std::chrono::seconds kPictureWait{1};
+
 std::optional<std::string> camera_stream::takePicture() const {
   std::vector<uint8_t> picture;
   {
-    const std::lock_guard lock(frame_mutex_);
+    std::unique_lock lock(frame_mutex_);
     if (!shown_) {
       ihs::log::error("[camera_stream] takePicture: no picture yet");
       return std::nullopt;
+    }
+    if (!gl_ && !kept_) {
+      // Drawn from the camera's dma-bufs, with nothing kept: the next picture
+      // is.  The stream's thread copies it while it is drawn.
+      keep_next_ = true;
+      if (!kept_changed_.wait_for(lock, kPictureWait,
+                                  [this] { return kept_ || !shown_; }) ||
+          !kept_) {
+        keep_next_ = false;
+        ihs::log::error("[camera_stream] takePicture: no picture came");
+        return std::nullopt;
+      }
     }
     if (!gl_) {
       // No GL preview to read back on a Vulkan backend: converted here, from
