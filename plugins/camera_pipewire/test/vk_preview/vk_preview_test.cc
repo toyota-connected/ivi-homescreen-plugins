@@ -21,6 +21,11 @@
 #include "vk_preview.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -117,6 +122,22 @@ bool MakeDevice() {
   }
   if (g_device.family == families) {
     return false;
+  }
+  // What importing the camera's dma-bufs needs, where the device has it.
+  const auto list = Load<PFN_vkEnumerateDeviceExtensionProperties>(
+      "vkEnumerateDeviceExtensionProperties");
+  uint32_t n = 0;
+  list(g_device.physical, nullptr, &n, nullptr);
+  std::vector<VkExtensionProperties> all(n);
+  list(g_device.physical, nullptr, &n, all.data());
+  for (const char* want : {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                           VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                           VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME}) {
+    if (std::any_of(all.begin(), all.end(), [want](const auto& e) {
+          return std::strcmp(e.extensionName, want) == 0;
+        })) {
+      g_device.extensions.push_back(want);
+    }
   }
   const float priority = 1.0f;
   VkDeviceQueueCreateInfo queue_info{};
@@ -328,6 +349,138 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(CameraFormatName(info.param.format)) + "_" +
              std::to_string(info.param.width) + "x" +
              std::to_string(info.param.height);
+    });
+
+// A dma-buf holding |bytes| at its start, rounded up to whole pages, or -1.
+int MakeDmabuf(const std::vector<uint8_t>& bytes) {
+  const size_t size = (bytes.size() + 4095) & ~size_t{4095};
+  const int memfd = memfd_create("picture", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+  if (memfd < 0 || ftruncate(memfd, static_cast<off_t>(size)) != 0 ||
+      fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+    return -1;
+  }
+  const int dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+  udmabuf_create create{};
+  create.memfd = static_cast<uint32_t>(memfd);
+  create.flags = UDMABUF_FLAGS_CLOEXEC;
+  create.size = size;
+  const int fd = dev < 0 ? -1 : ioctl(dev, UDMABUF_CREATE, &create);
+  if (dev >= 0) {
+    close(dev);
+  }
+  if (fd >= 0) {
+    void* map = mmap(nullptr, size, PROT_WRITE, MAP_SHARED, memfd, 0);
+    std::memcpy(map, bytes.data(), bytes.size());
+    munmap(map, size);
+  }
+  close(memfd);
+  return fd;
+}
+
+struct DmaCase {
+  CameraFormat format;
+  uint32_t width;
+  uint32_t height;
+  uint32_t pad;     // bytes after each row
+  uint32_t offset;  // before the picture
+  bool apart;       // NV12's UV plane in a dma-buf of its own
+};
+
+class VkPreviewDmaBufTest : public testing::TestWithParam<DmaCase> {
+ public:
+  static void SetUpTestSuite() {
+    static const bool made = MakeDevice();
+    (void)made;
+  }
+};
+
+// The picture laid out as a camera may: rows padded, after an offset.
+TEST_P(VkPreviewDmaBufTest, DrawsFromTheCamerasDmaBuf) {
+  const DmaCase c = GetParam();
+  if (g_device.device == nullptr) {
+    GTEST_SKIP() << "no Vulkan device";
+  }
+  auto preview = VkPreview::Create(c.format, c.width, c.height);
+  ASSERT_NE(preview, nullptr);
+  if (!preview->CanImport()) {
+    GTEST_SKIP() << "the device imports no dma-buf";
+  }
+  const bool nv12 = c.format == CameraFormat::kNv12;
+  // The picture as the stream keeps it, then as the camera gives it.
+  const std::vector<uint8_t> kept = Noise(preview->PictureBytes());
+  const uint32_t row = nv12 ? c.width : c.width * 2;
+  const uint32_t stride = row + c.pad;
+  const uint32_t chroma_row = (c.width + 1) / 2 * 2;
+  const uint32_t chroma_rows = (c.height + 1) / 2;
+  const uint32_t chroma_stride = chroma_row + c.pad;
+  std::vector<uint8_t> luma(c.offset + size_t{stride} * c.height, 0x5a);
+  for (uint32_t y = 0; y < c.height; ++y) {
+    std::memcpy(&luma[c.offset + size_t{y} * stride], &kept[size_t{y} * row],
+                row);
+  }
+  std::vector<uint8_t> uv;
+  uint32_t chroma_offset = 0;
+  if (nv12) {
+    uv.assign(c.offset + size_t{chroma_stride} * chroma_rows, 0xa5);
+    for (uint32_t y = 0; y < chroma_rows; ++y) {
+      std::memcpy(&uv[c.offset + size_t{y} * chroma_stride],
+                  &kept[size_t{c.width} * c.height + size_t{y} * chroma_row],
+                  chroma_row);
+    }
+    chroma_offset = c.offset;
+    if (!c.apart) {
+      // After the Y rows, in the same buffer.
+      chroma_offset = static_cast<uint32_t>(luma.size());
+      luma.insert(luma.end(), uv.begin() + c.offset, uv.end());
+    }
+  }
+  const int fd = MakeDmabuf(luma);
+  if (fd < 0) {
+    GTEST_SKIP() << "no /dev/udmabuf";
+  }
+  const int chroma_fd = nv12 && c.apart ? MakeDmabuf(uv) : fd;
+  ASSERT_GE(chroma_fd, 0);
+  VkPreview::DmaPicture picture{fd, c.offset, stride, -1, 0, 0};
+  if (nv12) {
+    picture.chroma_fd = chroma_fd;
+    picture.chroma_offset = chroma_offset;
+    picture.chroma_stride = chroma_stride;
+  }
+  EXPECT_EQ(preview->DrawDmaBuf(picture), VkPreview::Drawn::kYes);
+  const std::vector<uint8_t> rgba = Read(*preview);
+  // The ring holds its own descriptors: the camera's may close.
+  if (chroma_fd != fd) {
+    close(chroma_fd);
+  }
+  close(fd);
+  ASSERT_EQ(rgba.size(), size_t{c.width} * c.height * 4);
+  std::vector<uint8_t> rgb(size_t{c.width} * c.height * 3);
+  camera_plugin::PictureToRgb(c.format, kept.data(), static_cast<int>(c.width),
+                              static_cast<int>(c.height), rgb.data());
+  int worst = 0;
+  for (size_t i = 0; i < size_t{c.width} * c.height; ++i) {
+    for (size_t k = 0; k < 3; ++k) {
+      worst = std::max(worst, std::abs(rgba[i * 4 + k] - rgb[i * 3 + k]));
+    }
+  }
+  EXPECT_LE(worst, 1);
+  preview->ForgetImports();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Layouts,
+    VkPreviewDmaBufTest,
+    testing::Values(DmaCase{CameraFormat::kYuy2, 64, 48, 0, 0, false},
+                    DmaCase{CameraFormat::kYuy2, 34, 17, 12, 4096, false},
+                    DmaCase{CameraFormat::kNv12, 64, 48, 0, 0, false},
+                    DmaCase{CameraFormat::kNv12, 33, 17, 31, 64, false},
+                    DmaCase{CameraFormat::kNv12, 64, 48, 16, 0, true}),
+    [](const testing::TestParamInfo<DmaCase>& info) {
+      const DmaCase& c = info.param;
+      return std::string(CameraFormatName(c.format)) + "_" +
+             std::to_string(c.width) + "x" + std::to_string(c.height) + "_pad" +
+             std::to_string(c.pad) + "_at" + std::to_string(c.offset) +
+             (c.apart ? "_apart" : "");
     });
 
 TEST_F(VkPreviewTest, DropsAPictureWhenTheEngineHoldsEveryImage) {

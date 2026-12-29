@@ -21,11 +21,14 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include <flutter_texture_registrar.h>
 #include <vulkan/vulkan.h>
 
 #include "camera_modes.h"
+
+struct IhsVulkanContext;
 
 namespace camera_plugin {
 
@@ -54,11 +57,36 @@ class VkPreview {
     // Every other image is still the engine's: the picture is left out.
     kDropped,
     kFailed,
+    // DrawDmaBuf: the dma-buf could not be imported.  Copy the picture to
+    // Draw instead.
+    kNotImported,
   };
   // The stream's thread.  Converts |picture| into a free image and waits for
   // the GPU, so the image is complete when the caller marks the frame
   // available.
   Drawn Draw(const uint8_t* picture);
+
+  // A picture in the camera's dma-buf, as PipeWire gives it: where it starts
+  // in |fd| and how far apart its rows are.  For NV12 also its UV plane's,
+  // which may be in a dma-buf of its own.
+  struct DmaPicture {
+    int fd{-1};
+    uint32_t offset{0};
+    uint32_t stride{0};
+    int chroma_fd{-1};
+    uint32_t chroma_offset{0};
+    uint32_t chroma_stride{0};
+  };
+  // Whether the device can read the camera's dma-bufs, and CAMERA_DMABUF is
+  // not 0.  Then DrawDmaBuf may be used.
+  [[nodiscard]] bool CanImport() const { return can_import_; }
+  // As Draw, from the camera's dma-buf with no copy: the shader reads it.
+  // YUY2 and NV12 only.  The buffer must not be given back to the camera
+  // before this returns.
+  Drawn DrawDmaBuf(const DmaPicture& picture);
+  // Lets go of the camera's dma-bufs, which the stream gives back when it
+  // stops.  On the stream's thread, or with it stopped.
+  void ForgetImports();
 
   // The raster thread, from the GPU-surface callback: the newest image, or
   // null before the first.  Each non-null return is released once through
@@ -95,7 +123,31 @@ class VkPreview {
   bool InitSlot(Slot& slot);
   // A slot neither the engine nor the GPU uses, or -1.
   int FreeSlot();
-  bool Convert(Slot& slot);
+  // A dma-buf of the camera's as a buffer on the device.
+  struct Import {
+    uint64_t dev{0};
+    uint64_t ino{0};
+    VkDeviceSize size{0};
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    uint64_t last_used{0};
+  };
+  bool InitImport(const IhsVulkanContext& ctx);
+  // |fd| as a buffer, which the shader reads to |end| bytes in, or null.
+  VkBuffer ImportFd(int fd, VkDeviceSize end);
+  bool CreateImport(int fd, VkDeviceSize size, Import& import);
+  void DestroyImport(const Import& import) const;
+  // Converts from |source|, with NV12's UV plane in |chroma|.  |imported|:
+  // they are the camera's dma-bufs, taken from the queue family outside
+  // Vulkan and given back after.
+  bool Convert(Slot& slot,
+               VkBuffer source,
+               VkBuffer chroma,
+               uint32_t start,
+               uint32_t stride,
+               uint32_t chroma_start,
+               uint32_t chroma_stride,
+               bool imported);
   static void Release(void* release_context);
 
   const CameraFormat format_;
@@ -114,6 +166,13 @@ class VkPreview {
   std::array<Slot, kSlots> slots_{};
   std::mutex mutex_;
   int current_{-1};  // under mutex_
+  // The camera's dma-bufs, imported.  Only on the stream's thread.
+  std::vector<Import> imports_;
+  uint64_t tick_{0};
+  bool can_import_{false};
+  int import_failures_{0};
+  // Where the camera's buffers are when Vulkan is not using them.
+  uint32_t foreign_family_{VK_QUEUE_FAMILY_EXTERNAL};
   // Whether the engine has taken an image: an engine from before Flutter
   // 3.50 takes the texture and never asks for one.  Under mutex_.
   bool taken_{false};

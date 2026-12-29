@@ -52,7 +52,8 @@ jobs:
       # draw with Mesa's OpenGL and Vulkan on the CPU.
       apt-packages: "pipewire-bin libpipewire-0.3-modules libspa-0.2-modules libgl1-mesa-dri libegl-mesa0 libvulkan1 mesa-vulkan-drivers"
       unit-tests: true
-      # Needs /dev/udmabuf, which the runners may not open.
-      skips-allowed: 'PreviewGl\.Draws(Yuy2|Nv12)FromDmaBuf'
+      # Need /dev/udmabuf, which the runners may not open, and for Vulkan a
+      # driver that imports dma-bufs.
+      skips-allowed: 'PreviewGl\.Draws(Yuy2|Nv12)FromDmaBuf|Layouts/VkPreviewDmaBufTest\.DrawsFromTheCamerasDmaBuf/.*'
 
       

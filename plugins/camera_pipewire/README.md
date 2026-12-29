@@ -71,10 +71,13 @@ takes the shell's texture context instead, one user at a time across the plugins
 which (`GL context: ...`).
 
 On the Vulkan backends there is no GL: the preview is a ring of `VkImage`s on
-the shell's Vulkan device, each picture copied to the GPU and converted there
-by a compute shader (`shaders/camera_to_rgba.comp`, built into the `.inc`
-files beside it).  A picture is converted on the CPU there, from the frame
-last shown.  The log says `Vulkan textures: ...`, and `the engine took its
+the shell's Vulkan device, each picture converted there by a compute shader
+(`shaders/camera_to_rgba.comp`, built into the `.inc` files beside it).  YUY2
+and NV12 are read by the shader from the camera's dma-bufs where the device
+imports them (`dma-buf import on` in the log); otherwise, and for MJPEG, each
+picture is copied to the GPU.  A picture is converted on the CPU there: from
+the frame last shown, or, when the frames are not copied, from the next one,
+which takePicture waits for.  The log says `Vulkan textures: ...`, and `the engine took its
 first image` once it draws one; an engine from before Flutter 3.50 takes the
 texture and never does.
 
