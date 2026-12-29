@@ -33,8 +33,19 @@
 
 #include "logging/logging.h"
 #include "nv12.h"
+#include "vulkan/dmabuf_import.h"
+#include "vulkan/group_size.h"
+#include "vulkan/handle_bits.h"
 
 namespace camera_plugin {
+
+using plugin_common::vulkan::DmaBufImport;
+using plugin_common::vulkan::FindMemoryType;
+using plugin_common::vulkan::Fits;
+using plugin_common::vulkan::GroupLimits;
+using plugin_common::vulkan::GroupSize;
+using plugin_common::vulkan::HandleBits;
+using plugin_common::vulkan::ParseGroupSize;
 
 namespace {
 
@@ -69,29 +80,6 @@ struct Params {
 
 // Each invocation converts 8 pixels of a row.
 constexpr uint32_t kPixelsPerInvocation = 8;
-
-// A non-dispatchable handle as the 64-bit value FlutterDesktopVulkanImage
-// carries: a pointer on 64-bit targets, already an integer on 32-bit ones.
-template <typename Handle>
-uint64_t HandleBits(Handle handle) {
-  if constexpr (std::is_pointer_v<Handle>) {
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
-  } else {
-    return static_cast<uint64_t>(handle);
-  }
-}
-
-int32_t FindMemoryType(const VkPhysicalDeviceMemoryProperties& props,
-                       const uint32_t type_bits,
-                       const VkMemoryPropertyFlags want) {
-  for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
-    if ((type_bits & (1U << i)) != 0 &&
-        (props.memoryTypes[i].propertyFlags & want) == want) {
-      return static_cast<int32_t>(i);
-    }
-  }
-  return -1;
-}
 
 }  // namespace
 
@@ -143,7 +131,6 @@ struct VkPreview::Fn {
   PFN_vkGetFenceStatus GetFenceStatus;
   PFN_vkQueueSubmit QueueSubmit;
   // Only for importing dma-bufs; may be null.
-  PFN_vkGetMemoryFdPropertiesKHR GetMemoryFdPropertiesKHR;
 };
 
 std::unique_ptr<VkPreview> VkPreview::Create(const CameraFormat format,
@@ -187,37 +174,24 @@ size_t VkPreview::PictureBytes() const {
 // 18%, 16x8 21%, 8x16 21%, 32x4 21%, 8x8 34%, 16x4 33%.  NV12 the same within
 // 1%.  On a desktop GPU any of them takes well under a millisecond.
 void VkPreview::ChooseGroup(const VkPhysicalDeviceLimits& limits) {
-  const auto fits = [&](const uint32_t x, const uint32_t y) {
-    return x <= limits.maxComputeWorkGroupSize[0] &&
-           y <= limits.maxComputeWorkGroupSize[1] &&
-           x * y <= limits.maxComputeWorkGroupInvocations;
-  };
-  if (fits(16, 16)) {
-    group_x_ = 16;
-    group_y_ = 16;
+  const GroupLimits fit{limits.maxComputeWorkGroupInvocations,
+                        limits.maxComputeWorkGroupSize[0],
+                        limits.maxComputeWorkGroupSize[1]};
+  GroupSize group;
+  if (Fits(GroupSize{16, 16}, fit)) {
+    group = GroupSize{16, 16, "16x16 fits"};
   }
   if (const char* env = std::getenv("CAMERA_VK_GROUP")) {
-    // Two decimal numbers with an 'x' between them and nothing else.
-    const auto number = [](const std::string_view digits) -> uint32_t {
-      uint32_t value = 0;
-      const char* const end = digits.data() + digits.size();
-      const auto [stop, error] = std::from_chars(digits.data(), end, value);
-      return error == std::errc() && stop == end && value <= 1024 ? value : 0;
-    };
-    const std::string_view text(env);
-    const auto split = text.find('x');
-    const uint32_t x =
-        split == std::string_view::npos ? 0 : number(text.substr(0, split));
-    const uint32_t y =
-        split == std::string_view::npos ? 0 : number(text.substr(split + 1));
-    if (x > 0 && y > 0 && fits(x, y)) {
-      group_x_ = x;
-      group_y_ = y;
+    const auto asked = ParseGroupSize(env, "CAMERA_VK_GROUP");
+    if (asked && Fits(*asked, fit)) {
+      group = *asked;
     } else {
       ihs::log::warn("[VkPreview] CAMERA_VK_GROUP={} does not fit; {}x{}", env,
-                     group_x_, group_y_);
+                     group.x, group.y);
     }
   }
+  group_x_ = group.x;
+  group_y_ = group.y;
 }
 
 bool VkPreview::Init() {
@@ -343,59 +317,19 @@ bool VkPreview::Init() {
       return false;
     }
   }
-  can_import_ = format_ != CameraFormat::kMjpeg && InitImport(ctx);
+  if (format_ != CameraFormat::kMjpeg) {
+    importer_ = DmaBufImport::Create(ctx, "CAMERA_DMABUF", "[VkPreview]");
+  }
+  can_import_ = importer_ != nullptr;
+  if (importer_) {
+    foreign_family_ = importer_->foreign_family();
+  }
   ihs::log::info(
       "[VkPreview] Vulkan textures: {}x{} RGBA from {}, {} images, converted "
       "on the GPU in {}x{} groups; dma-buf import {}",
       width_, height_, CameraFormatName(format_), kSlots, group_x_, group_y_,
       can_import_ ? "on" : "off");
   return true;
-}
-
-bool VkPreview::InitImport(const IhsVulkanContext& ctx) {
-  const char* env = std::getenv("CAMERA_DMABUF");
-  if (env != nullptr && std::string_view(env) == "0") {
-    return false;
-  }
-  const auto enabled = [&ctx](const std::string_view name) {
-    for (size_t i = 0; i < ctx.device_extension_count; ++i) {
-      if (name == ctx.device_extensions[i]) {
-        return true;
-      }
-    }
-    return false;
-  };
-  if (ctx.api_version < VK_API_VERSION_1_1 ||
-      !enabled(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
-      !enabled(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
-    return false;
-  }
-  if (enabled(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
-    foreign_family_ = VK_QUEUE_FAMILY_FOREIGN_EXT;
-  }
-  const auto gipa =
-      reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx.get_instance_proc_addr);
-  const auto instance = static_cast<VkInstance>(ctx.instance);
-  const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
-      gipa(instance, "vkGetDeviceProcAddr"));
-  const auto properties =
-      reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
-          gipa(instance, "vkGetPhysicalDeviceExternalBufferProperties"));
-  fn_->GetMemoryFdPropertiesKHR =
-      reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
-          gdpa(device_, "vkGetMemoryFdPropertiesKHR"));
-  if (properties == nullptr || fn_->GetMemoryFdPropertiesKHR == nullptr) {
-    return false;
-  }
-  VkPhysicalDeviceExternalBufferInfo want{};
-  want.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
-  want.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-  want.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-  VkExternalBufferProperties got{};
-  got.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-  properties(physical_device_, &want, &got);
-  return (got.externalMemoryProperties.externalMemoryFeatures &
-          VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
 }
 
 bool VkPreview::InitPipeline() {
@@ -802,9 +736,9 @@ VkBuffer VkPreview::ImportFd(const int fd, const VkDeviceSize end) {
     DestroyImport(*oldest);
     imports_.erase(oldest);
   }
-  Import import;
-  if (!CreateImport(fd, size, import)) {
-    DestroyImport(import);
+  // The shader reads whole words.
+  DmaBufImport::Buffer buffer;
+  if (!importer_->Import(fd, size, end, 4, buffer)) {
     if (++import_failures_ >= kMaxImportFailures) {
       ihs::log::warn("[VkPreview] dma-buf import turned off: copying");
       can_import_ = false;
@@ -812,6 +746,9 @@ VkBuffer VkPreview::ImportFd(const int fd, const VkDeviceSize end) {
     return VK_NULL_HANDLE;
   }
   import_failures_ = 0;
+  Import import;
+  import.buffer = buffer.buffer;
+  import.memory = buffer.memory;
   import.dev = static_cast<uint64_t>(st.st_dev);
   import.ino = static_cast<uint64_t>(st.st_ino);
   import.size = size;
@@ -820,81 +757,8 @@ VkBuffer VkPreview::ImportFd(const int fd, const VkDeviceSize end) {
   return import.buffer;
 }
 
-bool VkPreview::CreateImport(const int fd,
-                             const VkDeviceSize size,
-                             Import& import) {
-  auto& f = *fn_;
-  VkExternalMemoryBufferCreateInfo external{};
-  external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-  external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-  VkBufferCreateInfo buffer_info{};
-  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  buffer_info.pNext = &external;
-  buffer_info.size = size;
-  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  VkMemoryFdPropertiesKHR fd_props{};
-  fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
-  VkResult rc = f.CreateBuffer(device_, &buffer_info, nullptr, &import.buffer);
-  if (rc == VK_SUCCESS) {
-    rc = f.GetMemoryFdPropertiesKHR(
-        device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
-  }
-  if (rc != VK_SUCCESS) {
-    ihs::log::warn("[VkPreview] dma-buf import failed ({}); copying instead",
-                   static_cast<int>(rc));
-    return false;
-  }
-  VkMemoryRequirements req{};
-  f.GetBufferMemoryRequirements(device_, import.buffer, &req);
-  VkPhysicalDeviceMemoryProperties props{};
-  f.GetPhysicalDeviceMemoryProperties(physical_device_, &props);
-  const int32_t type =
-      FindMemoryType(props, req.memoryTypeBits & fd_props.memoryTypeBits, 0);
-  // On success the device owns the descriptor it is given.
-  const int own = type < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
-  if (own < 0) {
-    ihs::log::warn("[VkPreview] dma-buf import: no memory type; copying");
-    return false;
-  }
-  // The dedicated allocation first in the chain, as video_player_linux has
-  // it: some drivers see it only there.
-  VkImportMemoryFdInfoKHR import_info{};
-  import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-  import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-  import_info.fd = own;
-  VkMemoryDedicatedAllocateInfo dedicated{};
-  dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-  dedicated.pNext = &import_info;
-  dedicated.buffer = import.buffer;
-  VkMemoryAllocateInfo alloc{};
-  alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-  alloc.pNext = &dedicated;
-  alloc.allocationSize = req.size;
-  alloc.memoryTypeIndex = static_cast<uint32_t>(type);
-  rc = f.AllocateMemory(device_, &alloc, nullptr, &import.memory);
-  if (rc != VK_SUCCESS) {
-    close(own);
-  } else {
-    rc = f.BindBufferMemory(device_, import.buffer, import.memory, 0);
-  }
-  if (rc != VK_SUCCESS) {
-    ihs::log::warn(
-        "[VkPreview] dma-buf import failed ({}): {} bytes, the device wants "
-        "{}; copying instead",
-        static_cast<int>(rc), size, req.size);
-    return false;
-  }
-  return true;
-}
-
 void VkPreview::DestroyImport(const Import& import) const {
-  if (import.buffer != VK_NULL_HANDLE) {
-    fn_->DestroyBuffer(device_, import.buffer, nullptr);
-  }
-  if (import.memory != VK_NULL_HANDLE) {
-    fn_->FreeMemory(device_, import.memory, nullptr);  // closes its descriptor
-  }
+  importer_->Destroy({import.buffer, import.memory});
 }
 
 void VkPreview::ForgetImports() {

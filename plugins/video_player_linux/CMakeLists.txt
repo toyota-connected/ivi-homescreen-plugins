@@ -61,7 +61,7 @@ target_include_directories(${PLUGIN_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include
         ${CMAKE_SOURCE_DIR}/shared/include
         ${CMAKE_BINARY_DIR}/shared/include)
-target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfig::GST PkgConfig::UDEV PkgConfig::GLES plugin_common_glib plugin_common_gl)
+target_link_libraries(${PLUGIN_NAME} PUBLIC platform_homescreen flutter PkgConfig::GST PkgConfig::UDEV PkgConfig::GLES plugin_common_glib plugin_common_gl plugin_common_vulkan)
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/audio_sink)

@@ -3,52 +3,21 @@
 
 #pragma once
 
-#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string_view>
 
+#include "vulkan/group_size.h"
+
 namespace video_player_linux {
 
-// The size of the conversion shader's workgroups, in invocations.  Each one
-// converts 16x2 pixels.
-struct GroupSize {
-  uint32_t x{8};
-  uint32_t y{8};
-  const char* why{"default"};
-};
+// The conversion shader's workgroups each convert 16x2 pixels.
+using plugin_common::vulkan::Fits;
+using plugin_common::vulkan::GroupLimits;
+using plugin_common::vulkan::GroupSize;
 
-// What the device allows.
-struct GroupLimits {
-  uint32_t invocations{128};
-  uint32_t x{128};
-  uint32_t y{128};
-};
-
-// "16x16" and the like: two decimal numbers from 1 to 1024 with an 'x'
-// between them and nothing else.
 inline std::optional<GroupSize> ParseGroupSize(const std::string_view text) {
-  const auto number = [](const std::string_view digits) -> uint32_t {
-    uint32_t value = 0;
-    const char* const end = digits.data() + digits.size();
-    const auto [stop, error] = std::from_chars(digits.data(), end, value);
-    return error == std::errc() && stop == end ? value : 0;
-  };
-  const auto split = text.find('x');
-  if (split == std::string_view::npos) {
-    return std::nullopt;
-  }
-  const uint32_t x = number(text.substr(0, split));
-  const uint32_t y = number(text.substr(split + 1));
-  if (x == 0 || y == 0 || x > 1024 || y > 1024) {
-    return std::nullopt;
-  }
-  return GroupSize{x, y, "VIDEO_PLAYER_VK_GROUP"};
-}
-
-inline bool Fits(const GroupSize& g, const GroupLimits& limits) {
-  return g.x <= limits.x && g.y <= limits.y &&
-         static_cast<uint64_t>(g.x) * g.y <= limits.invocations;
+  return plugin_common::vulkan::ParseGroupSize(text, "VIDEO_PLAYER_VK_GROUP");
 }
 
 // The best size measured for a GPU, by its vendor and the start of its name:
