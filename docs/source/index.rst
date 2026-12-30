@@ -9,6 +9,7 @@ Welcome to ivi-homescreen-plugin's documentation!
    readme
    audioplayers_linux
    camera
+   camera_pipewire
    desktop_window_linux
    file_selector
    go_router

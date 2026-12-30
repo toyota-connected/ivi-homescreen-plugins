@@ -1,5 +1,93 @@
 # Changelog
 
+## v3.1.0
+
+`camera_pipewire` now does most of what an app expects of a camera, on the EGL
+and the Vulkan backends. `video_player_linux` plays HEVC on a Raspberry Pi 5
+without the CPU, and keeps the app smooth when large videos play. Update if an
+app shows a camera, plays large or several videos, or uses a camera and a video
+player together.
+
+### Upgrading
+
+- `camera_linux` and `camera_pipewire` go together: use the `camera_linux` of
+  tcna-packages v3.1.0. With an older `camera_pipewire` its image stream stays
+  empty, and nothing is logged. An older `camera_linux` works with this
+  `camera_pipewire`, without the new features (#392)
+- `camera_pipewire` follows the resolution preset. An app that asks for `high`
+  or more got 640x480 and now gets the real size, with the load that goes with
+  it (#384)
+- `initialize` of `camera_pipewire` replies when the first picture is up, or
+  with an error after 10 seconds. It replied before the camera had started
+  (#383)
+- with a shell built with `BUILD_COMPOSITOR=OFF`, the image stream and the
+  errors of `initialize` need ivi-homescreen v3.2.2. An older one lacks the
+  calls they use, and listening to the images fails with `not_supported` (#383,
+  #385)
+- cameras of `camera_pipewire` are listed by name, such as `MX Brio (V4L2)`,
+  where they had their PipeWire node number. `create` still takes the number
+  (#400)
+- recording is not implemented in either camera plugin, and `camera` cannot
+  take a picture. These calls reported success, or never replied; they now fail
+  with `not_implemented` (#381)
+- on the EGL backends, large videos are drawn smaller when the GPU is short, on
+  an i.MX 8M Plus, a Raspberry Pi 4 and 5 and an RK3566. On a Raspberry Pi 4
+  one 1080p video is converted at 1440x810. `VIDEO_PLAYER_CONVERT_RATE=0` turns
+  this off. It needs ivi-homescreen v3.2.0 (#367, #370, #371, #377)
+
+### camera_pipewire
+
+- a preview on the Vulkan backends, where a camera showed nothing. It needs a
+  Flutter engine of 3.50 or later (#405, #406, #407)
+- the preview is converted on the GPU, and read from the camera's buffers
+  without a copy where the driver can import them. `CAMERA_DMABUF=0` copies
+  (#386, #388, #403)
+- NV12 cameras (#402)
+- zoom, exposure and focus lock, and exposure offset, for cameras that have the
+  controls (#404, #409)
+- the lens direction and sensor orientation, where libcamera knows them (#401)
+- each camera has an image stream of its own, so two can stream at once. The
+  images of all open cameras were mixed (#391, #392)
+- the image stream works with MJPEG cameras (#397)
+- a camera can be created twice, each with its own preview (#390)
+- a camera that fails or is unplugged is reported to the app (#383)
+- cameras are found when PipeWire starts after the shell (#382)
+- no crash at start without a PipeWire server (#381)
+- a hot restart lets go of the cameras from before it (#396)
+- image frames are sent on the platform thread (#385)
+- pictures are read back from the preview, which saves a copy of every frame
+  (#394)
+
+### video_player_linux
+
+- on a Raspberry Pi 5, HEVC goes straight from the decoder to the GPU. One
+  1080p video takes 9 % of a core instead of 108 %, and six play at full speed
+  (#372)
+- the same on the Vulkan backends of a Raspberry Pi 4 and 5. Video plays at full
+  speed and takes less CPU, but the GPU does more: an app that draws every frame
+  can drop below 60 fps, on a Raspberry Pi 4 with one video already (#373)
+- a stream that changes size plays on. It ended with an error on a Raspberry
+  Pi 4 and went on at 2 fps on an i.MX 8M Plus (#375, #376)
+- the sound no longer stays late after the player is held up (#379)
+- the shell no longer hangs when it quits while a video is being opened (#368)
+- the log says why discovery failed when it timed out. The README covers the
+  Raspberry Pi 4 firmware memory that several videos need (#387), and the
+  environment variables for network sources, buffering and dma-buf import
+
+### Both
+
+- each player and each camera draws with a GL context of its own. Used
+  together, one could make the other's drawing fail, and a Debug shell aborted
+  (#393, #398, #399)
+- the plugins share their GL context and Vulkan helpers in `plugins/common`
+  (#399, #408)
+
+### Build and CI
+
+- CI runs the unit tests of `camera_pipewire` and `plugins/common` (#389, #399)
+- a new meson rebuilds libcamera instead of restoring the old build (#366)
+- meson is updated (#365)
+
 ## v3.0.8
 
 Fixes for `video_player_linux` and both camera plugins. Update if an app plays

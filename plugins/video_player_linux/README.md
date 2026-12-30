@@ -154,6 +154,14 @@ Environment variables:
 * `VIDEO_PLAYER_UPLOAD=pbo` or `direct` overrides the GLES 3 upload method.
 * `VIDEO_PLAYER_FORCE_GLES2=1` takes the GLES 2 path on a GLES 3 GPU, to test
   it.
+* `VIDEO_PLAYER_DMABUF=0` uploads each frame instead of drawing from the
+  decoder's dma-buf.  `VIDEO_PLAYER_DMABUF_MODE=external` or `planes` allows
+  only one way to import it: with the driver's conversion, or plane by plane
+  with the player's shader.
+* `VIDEO_PLAYER_DOUBLE_BUFFER=1` draws to a second texture and swaps, for a
+  picture that flickers.  Any value turns it on; it needs GLES 3.
+* `VIDEO_PLAYER_SCALE_METHOD` sets the `method` of GStreamer's `videoscale`, 0
+  to 9 (default 1, bilinear), for frames that are scaled on the CPU.
 * `VIDEO_PLAYER_HW_CONVERT=0` keeps `v4l2convert` out of the pipeline.  It is
   only used when the decoder cannot produce the frame format itself.
   Where its device takes one user at a time and is busy, the player goes on
@@ -220,6 +228,23 @@ videos at 30 fps keep their size there.
 * It needs ivi-homescreen 3.2.0 (ihs_shared ABI 1.27), which takes a texture
   that changes size.  On an older one videos stay at full size.
 * The Vulkan backends always convert at full size.
+
+## Network sources and buffering
+
+Environment variables:
+
+* `VIDEO_PLAYER_HTTP_TIMEOUT` is how many seconds a source may take to answer
+  (default 30).  `0` waits for good.  The probe before it still gives up after
+  10 s.
+* `VIDEO_PLAYER_USER_AGENT` and `VIDEO_PLAYER_PROXY` set the user agent and the
+  proxy of an HTTP source.
+* `VIDEO_PLAYER_RTSP_LATENCY` is how many milliseconds of an RTSP stream are
+  buffered (default 200).
+* `VIDEO_PLAYER_CONNECTION_SPEED` is the speed of the network in kbit/s
+  (default 10000), from which an adaptive stream picks its quality.
+* `VIDEO_PLAYER_BUFFER_SIZE` in bytes and `VIDEO_PLAYER_BUFFER_DURATION` in
+  seconds set how much of a network stream is buffered.  Without them
+  GStreamer decides.
 
 ## Decoder selection
 

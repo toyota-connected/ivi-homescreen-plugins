@@ -6,6 +6,24 @@ https://pub.dev/packages/camera
 It takes its pictures from PipeWire.  The `camera` plugin beside it uses
 libcamera instead; build one of the two.
 
+The app must also depend on the Dart side, `camera_linux` in tcna-packages:
+
+```yaml
+dependencies:
+  camera: ^0.11.3+1
+  camera_linux:
+    git:
+      url: https://github.com/toyota-connected/tcna-packages.git
+      ref: v3.0
+      path: packages/camera/camera_linux
+```
+
+The two go together.  `camera_linux` 0.2.0 needs this plugin from v3.1.0 for
+its image stream; with an older one the stream stays empty, and nothing is
+logged.  An older `camera_linux` works with this plugin, but has no zoom,
+exposure or focus control, takes every camera as a front one, and streams
+images from one camera at a time.
+
 ## What it does
 
 - Lists the cameras PipeWire has, each by its description, such as
@@ -36,6 +54,12 @@ libcamera instead; build one of the two.
   `EXPOSURE_OFFSET_ERROR`; a camera without these controls has 0 only.
 - Saves a picture from the preview as a JPEG file in the user's pictures
   directory.
+- Streams images to the app, each camera on a channel of its own, so several
+  can stream at once.
+- Shows one camera more than once.  Each `create` has a preview of its own, but
+  they share what the camera captures, so all have to ask for the same size;
+  another size fails with `initialize_failed`.
+- Lets go of the cameras from before a hot restart.
 
 `initialize` replies once the first picture is up, or with an error if the
 camera does not start or gives no picture in 10 seconds.  When a camera is
@@ -64,7 +88,8 @@ stream gives I420 in BT.601 video range, from YUY2 or NV12 as the camera sends
 it, or from MJPEG through RGB.
 
 Recording a video is not implemented.  `startVideoRecording` and
-`stopVideoRecording` fail with the error `not_implemented`.
+`stopVideoRecording` fail with the error `not_implemented`.  Flash, exposure and
+focus points, and locking the capture orientation are not implemented either.
 
 ## Build
 
