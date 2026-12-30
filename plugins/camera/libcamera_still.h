@@ -59,9 +59,10 @@ struct StillOptions {
   uint32_t width{1280};
   uint32_t height{720};
   // Frames to run at least, and at most, for exposure to settle: the picture
-  // is the first frame from |min_frames| on that libcamera says is converged.
+  // is the first frame from |min_frames| on that libcamera says is converged,
+  // or that ExposureSettler does where libcamera does not say.
   int min_frames{10};
-  int max_frames{60};
+  int max_frames{120};
 };
 
 // The libcamera camera manager, started on first use.

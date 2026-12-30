@@ -9,7 +9,7 @@ This file contains the development plan for the Camera Plugin project.
 
 The Camera Plugin handles `availableCameras`, `create`, `initialize`, `takePicture`, `setFlashMode`, and `lockCaptureOrientation` / `unlockCaptureOrientation`.  It needs libcamera 0.4 or later.
 
-- A picture is one still from the camera, NV12 or (from a USB camera) YUYV, saved as a JPEG in the user's pictures folder (`XDG_PICTURES_DIR`).  It is taken once the exposure has settled, after at least 10 frames, and turned upright for the device's orientation, or the locked one.
+- A picture is one still from the camera, NV12 or (from a USB camera) YUYV, saved as a JPEG in the user's pictures folder (`XDG_PICTURES_DIR`).  It is taken once the exposure has settled, after 10 to 120 frames (judged from the frames where libcamera does not report it), and turned upright for the device's orientation, or the locked one.
 - The flash is the first LED in `/sys/class/leds` named `*:flash`, given to back cameras only.  Set `CAMERA_FLASH_LED` to another LED's name, or to `none`.  `torch` lights it, `always` lights it for the picture, and `auto` takes the picture again with it lit when the first is dark.  It needs write access to the LED's `brightness`.
 - The device's orientation comes from iio-sensor-proxy's accelerometer, claimed at the first `create`, and is sent to the app as it changes.  Without iio-sensor-proxy it stays portrait up.
 - The `max` preset takes the camera's largest still size.  Disposing a camera ends a picture being taken.

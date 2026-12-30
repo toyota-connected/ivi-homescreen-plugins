@@ -16,12 +16,14 @@
 
 #include "picture.h"
 #include "device_orientation.h"
+#include "exposure_settler.h"
 #include "flash_led.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -130,6 +132,35 @@ TEST(Picture, RefusesAnEmptyPicture) {
 TEST(Picture, MeasuresLuma) {
   EXPECT_DOUBLE_EQ(LumaMean(HalfBright(4, 2)), (16.0 + 235.0) / 2);
   EXPECT_DOUBLE_EQ(LumaMean(StillFrame{}), 0.0);
+}
+
+TEST(Exposure, SettlesOnceBrightnessAndExposureHold) {
+  ExposureSettler settler;
+  // Swinging, as a PinePhone Pro's front camera does at first.
+  for (const double luma : {40.0, 61.0, 34.8, 28.4, 41.6, 84.8, 56.2, 43.1}) {
+    EXPECT_FALSE(settler.Add(luma, 33271.0));
+  }
+  for (size_t i = 1; i < ExposureSettler::kFrames; ++i) {
+    EXPECT_FALSE(settler.Add(51.8, 53000.0));
+  }
+  EXPECT_TRUE(settler.Add(52.0, 53100.0));
+  EXPECT_FALSE(settler.Add(60.0, 53100.0));
+}
+
+TEST(Exposure, IsNotFooledByBrightnessAlone) {
+  ExposureSettler settler;
+  for (int i = 0; i < 12; ++i) {
+    EXPECT_FALSE(settler.Add(50.0, i % 2 == 0 ? 10000.0 : 80000.0));
+  }
+}
+
+TEST(Exposure, SettlesWithoutAnExposureAndInTheDark) {
+  ExposureSettler settler;
+  bool settled = false;
+  for (size_t i = 0; i < ExposureSettler::kFrames; ++i) {
+    settled = settler.Add(i % 2 == 0 ? 2.0 : 2.8, std::nullopt);
+  }
+  EXPECT_TRUE(settled);
 }
 
 TEST(Orientation, NamesRoundTrip) {

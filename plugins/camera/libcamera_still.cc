@@ -29,6 +29,7 @@
 #include <libcamera/libcamera.h>
 #include <libcamera/version.h>
 
+#include "exposure_settler.h"
 #include "logging/logging.h"
 
 namespace camera_plugin {
@@ -174,6 +175,7 @@ struct StillCamera::Impl {
   bool done{};
   bool canceled{};
   int frames{};
+  ExposureSettler settler;
   StillOptions options;
   libcamera::StreamConfiguration config;
   std::optional<StillFrame> frame;
@@ -182,6 +184,8 @@ struct StillCamera::Impl {
 
   void OnRequest(libcamera::Request* request);
   void Copy(const libcamera::FrameBuffer* buffer);
+  // The mean luma of some of the picture's pixels, 0 to 255.
+  double SampleLuma(const libcamera::FrameBuffer* buffer) const;
 };
 
 StillCamera::StillCamera() : impl_(std::make_unique<Impl>()) {}
@@ -266,6 +270,26 @@ void StillCamera::Impl::Copy(const libcamera::FrameBuffer* buffer) {
   frame = std::move(out);
 }
 
+double StillCamera::Impl::SampleLuma(
+    const libcamera::FrameBuffer* buffer) const {
+  const auto it = planes.find(buffer);
+  if (it == planes.end() || it->second.empty()) {
+    return 0.0;
+  }
+  const size_t step = config.pixelFormat == libcamera::formats::YUYV ? 2 : 1;
+  uint64_t sum = 0;
+  uint64_t count = 0;
+  for (size_t row = 0; row < config.size.height; row += 16) {
+    const uint8_t* luma = it->second[0] + row * config.stride;
+    for (size_t x = 0; x < config.size.width; x += 8) {
+      sum += luma[x * step];
+      ++count;
+    }
+  }
+  return count == 0 ? 0.0
+                    : static_cast<double>(sum) / static_cast<double>(count);
+}
+
 void StillCamera::Impl::OnRequest(libcamera::Request* request) {
   if (request->status() == libcamera::Request::RequestCancelled) {
     return;
@@ -282,7 +306,14 @@ void StillCamera::Impl::OnRequest(libcamera::Request* request) {
     return;
   }
   ++frames;
-  bool converged = true;
+  // Not every pipeline says whether it has converged: then the frames tell.
+  const auto time = request->metadata().get(libcamera::controls::ExposureTime);
+  const auto gain = request->metadata().get(libcamera::controls::AnalogueGain);
+  std::optional<double> exposure;
+  if (time && gain) {
+    exposure = static_cast<double>(*time) * static_cast<double>(*gain);
+  }
+  bool converged = settler.Add(SampleLuma(buffer), exposure);
   // AeState from 0.5 on, AeLocked before.
 #if LIBCAMERA_VERSION_MAJOR == 0 && LIBCAMERA_VERSION_MINOR < 5
   if (const auto locked =
@@ -420,6 +451,7 @@ std::optional<StillFrame> StillCamera::Capture(const StillOptions& options,
       const std::lock_guard lock(s.mutex);
       s.done = false;
       s.frames = 0;
+      s.settler = {};
       s.options = options;
       s.config = stream_config;
       s.frame.reset();

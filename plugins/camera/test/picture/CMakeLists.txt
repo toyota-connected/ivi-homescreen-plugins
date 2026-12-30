@@ -20,6 +20,7 @@ add_executable(camera_picture_test
         ../../picture.cc
         ../../flash_led.cc
         ../../device_orientation.cc
+        ../../exposure_settler.cc
 )
 target_include_directories(camera_picture_test PRIVATE ../.. ${JPEG_INCLUDE_DIRS})
 target_link_libraries(camera_picture_test PRIVATE
