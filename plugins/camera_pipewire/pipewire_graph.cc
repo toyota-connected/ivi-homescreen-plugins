@@ -236,25 +236,22 @@ pipewire_graph::getDeviceProperties(const uint32_t id) {
   return properties;
 }
 
-std::optional<std::vector<camera_plugin::IntControl>>
-pipewire_graph::getNodeControls(const uint32_t id) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!initialized_ || lost_) {
-    return std::nullopt;
-  }
-
-  std::vector<camera_plugin::IntControl> controls;
+bool pipewire_graph::enumNodeParams(
+    const uint32_t id,
+    const uint32_t param_id,
+    const std::function<void(const spa_pod*)>& each) {
+  struct Want {
+    uint32_t param_id;
+    const std::function<void(const spa_pod*)>* each;
+  } want{param_id, &each};
   pw_node_events events{};
   events.version = PW_VERSION_NODE_EVENTS;
-  events.param = [](void* data, int /* seq */, const uint32_t param_id,
+  events.param = [](void* data, int /* seq */, const uint32_t got,
                     uint32_t /* index */, uint32_t /* next */,
                     const spa_pod* param) {
-    if (param_id != SPA_PARAM_PropInfo) {
-      return;
-    }
-    if (const auto control = camera_plugin::ReadIntControl(param)) {
-      static_cast<std::vector<camera_plugin::IntControl>*>(data)->push_back(
-          *control);
+    const auto* w = static_cast<const Want*>(data);
+    if (got == w->param_id) {
+      (*w->each)(param);
     }
   };
 
@@ -263,23 +260,53 @@ pipewire_graph::getNodeControls(const uint32_t id) {
   if (auto* node = static_cast<pw_node*>(pw_registry_bind(
           pw_registry_, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0))) {
     spa_hook listener{};
-    pw_node_add_listener(node, &listener, &events, &controls);
-    pw_node_enum_params(node, 0, SPA_PARAM_PropInfo, 0, UINT32_MAX, nullptr);
+    pw_node_add_listener(node, &listener, &events, &want);
+    pw_node_enum_params(node, 0, param_id, 0, UINT32_MAX, nullptr);
     const int seq = pw_core_sync(pw_core_, PW_ID_CORE, 0);
     done = waitUntil([this, seq] { return done_seq_ == seq; });
     spa_hook_remove(&listener);
     pw_proxy_destroy(reinterpret_cast<pw_proxy*>(node));
   }
   pw_thread_loop_unlock(pw_thread_loop_);
-  if (!done) {
+  return done;
+}
+
+std::optional<std::vector<camera_plugin::Control>>
+pipewire_graph::getNodeControls(const uint32_t id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_ || lost_) {
+    return std::nullopt;
+  }
+  std::vector<camera_plugin::Control> controls;
+  if (!enumNodeParams(id, SPA_PARAM_PropInfo, [&](const spa_pod* param) {
+        if (auto control = camera_plugin::ReadControl(param)) {
+          controls.push_back(std::move(*control));
+        }
+      })) {
     return std::nullopt;
   }
   return controls;
 }
 
+std::optional<std::map<uint32_t, int32_t>> pipewire_graph::getNodeValues(
+    const uint32_t id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!initialized_ || lost_) {
+    return std::nullopt;
+  }
+  std::map<uint32_t, int32_t> values;
+  if (!enumNodeParams(id, SPA_PARAM_Props, [&](const spa_pod* param) {
+        values.merge(camera_plugin::ReadControlValues(param));
+      })) {
+    return std::nullopt;
+  }
+  return values;
+}
+
 bool pipewire_graph::setNodeControl(const uint32_t id,
                                     const uint32_t key,
-                                    const int32_t value) {
+                                    const int32_t value,
+                                    const camera_plugin::Control::Kind kind) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_ || lost_) {
     return false;
@@ -292,7 +319,11 @@ bool pipewire_graph::setNodeControl(const uint32_t id,
   spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_Props,
                               SPA_PARAM_Props);
   spa_pod_builder_prop(&builder, key, 0);
-  spa_pod_builder_int(&builder, value);
+  if (kind == camera_plugin::Control::Kind::kBool) {
+    spa_pod_builder_bool(&builder, value != 0);
+  } else {
+    spa_pod_builder_int(&builder, value);
+  }
   const auto* props =
       static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &frame));
 

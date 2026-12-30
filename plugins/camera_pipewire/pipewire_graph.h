@@ -20,6 +20,7 @@
 #include <pipewire/core.h>
 #include <pipewire/pipewire.h>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -82,14 +83,22 @@ class pipewire_graph {
   // an answer.
   std::optional<std::map<std::string, std::string>> getDeviceProperties(
       uint32_t id);
-  // The integer controls of the node with this id.  Asks for and waits like
+  // The controls of the node with this id.  Asks for and waits like
   // getCameraOffers().  Empty without an answer.
-  std::optional<std::vector<camera_plugin::IntControl>> getNodeControls(
+  std::optional<std::vector<camera_plugin::Control>> getNodeControls(
       uint32_t id);
-  // Sets the control |key| of the node with this id to |value|, and waits
-  // until the server has had it.  False without an answer.  A value the
-  // camera refuses is only logged by the server.
-  bool setNodeControl(uint32_t id, uint32_t key, int32_t value);
+  // The node's integer and bool control values now, by key.  Empty without an
+  // answer.
+  std::optional<std::map<uint32_t, int32_t>> getNodeValues(uint32_t id);
+  // Sets the control |key| of the node with this id to |value|, sent as a
+  // bool for a bool control, and waits until the server has had it.  False
+  // without an answer.  A value the camera refuses is only logged by the
+  // server.
+  bool setNodeControl(
+      uint32_t id,
+      uint32_t key,
+      int32_t value,
+      camera_plugin::Control::Kind kind = camera_plugin::Control::Kind::kRange);
   // Whether the server has gone since initialize().  To connect again, stop
   // what uses the connection, then shutdown() and initialize().
   [[nodiscard]] bool lost() const { return lost_; }
@@ -161,6 +170,12 @@ class pipewire_graph {
   // Waits, with the loop locked, until |done| or the time is up.
   template <typename Done>
   bool waitUntil(Done done);
+  // Asks the node with this id for its |param_id| params, gives each to
+  // |each| and waits for the last.  False without an answer.  Called with
+  // |mutex_| held.
+  bool enumNodeParams(uint32_t id,
+                      uint32_t param_id,
+                      const std::function<void(const spa_pod*)>& each);
   std::atomic<bool> lost_{false};
 
   // Optimized storage - separate containers for fast filtered access

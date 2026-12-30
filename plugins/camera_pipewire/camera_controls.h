@@ -18,15 +18,35 @@
 #define PLUGINS_CAMERA_PIPEWIRE_CAMERA_CONTROLS_H
 
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <vector>
 
 struct spa_pod;
 
 namespace camera_plugin {
 
 // PipeWire gives a V4L2 camera's controls as properties numbered from
-// SPA_PROP_START_CUSTOM by their V4L2 ids: V4L2_CID_ZOOM_ABSOLUTE here.
-constexpr uint32_t kZoomAbsoluteControl = 0x1000000 + 0x009a090d;
+// SPA_PROP_START_CUSTOM by their V4L2 ids, but for a few it has properties of
+// its own for.
+constexpr uint32_t kCustomControls = 0x1000000;
+// V4L2_CID_ZOOM_ABSOLUTE.
+constexpr uint32_t kZoomAbsoluteControl = kCustomControls + 0x009a090d;
+// V4L2_CID_EXPOSURE_AUTO, a menu of the V4L2_EXPOSURE_* modes.
+constexpr uint32_t kAutoExposureControl = kCustomControls + 0x009a0901;
+// V4L2_CID_EXPOSURE_ABSOLUTE, which PipeWire gives as SPA_PROP_exposure.
+constexpr uint32_t kExposureControl = 0x20006;
+constexpr uint32_t kExposureAbsoluteControl = kCustomControls + 0x009a0902;
+// V4L2_CID_FOCUS_AUTO, continuous autofocus on or off.
+constexpr uint32_t kAutoFocusControl = kCustomControls + 0x009a090c;
+
+// The V4L2_EXPOSURE_* modes of kAutoExposureControl.
+enum ExposureMenu : int32_t {
+  kExposureAuto = 0,
+  kExposureManual = 1,
+  kExposureShutterPriority = 2,
+  kExposureAperturePriority = 3,
+};
 
 // An integer control: what it takes, and what it starts at.
 struct ControlRange {
@@ -36,13 +56,26 @@ struct ControlRange {
   int32_t def{};
 };
 
-// The control |id| describes in |prop_info|, one of a node's PropInfo, if it is
-// an integer one with a range.
-struct IntControl {
+// A control a node describes in one of its PropInfo.
+struct Control {
+  enum class Kind {
+    kRange,  // An integer from |range|.
+    kBool,   // Off or on, 0 or 1, defaulting to |range.def|.
+    kMenu,   // One of the integers in |menu|, defaulting to |range.def|.
+  };
   uint32_t id{};
+  Kind kind{Kind::kRange};
   ControlRange range;
+  std::vector<int32_t> menu;
 };
-std::optional<IntControl> ReadIntControl(const spa_pod* prop_info);
+// The control |prop_info| describes, if it is one of these kinds.
+std::optional<Control> ReadControl(const spa_pod* prop_info);
+// The control with |id| in |controls|, if it is there and of |kind|.
+const Control* FindControl(const std::vector<Control>& controls,
+                           uint32_t id,
+                           Control::Kind kind);
+// The integer and bool values in |props|, one of a node's Props, by key.
+std::map<uint32_t, int32_t> ReadControlValues(const spa_pod* props);
 
 // The zoom levels the platform interface uses, from 1.0, none, for a zoom
 // control of |range|.  Where its least is above 0 the levels are its values
@@ -51,6 +84,22 @@ std::optional<IntControl> ReadIntControl(const spa_pod* prop_info);
 double MaxZoomLevel(const ControlRange& range);
 // The control's value for |level|, rounded to its step and kept in range.
 int32_t ZoomValue(const ControlRange& range, double level);
+
+// The modes of an auto exposure menu that let the camera choose its exposure,
+// and that fix it: the first it has of aperture priority, auto and shutter
+// priority, and manual.
+std::optional<int32_t> AutoExposureMode(const Control& menu);
+std::optional<int32_t> ManualExposureMode(const Control& menu);
+
+// Exposure offsets, in EV, are taken from -2 to 2 in thirds.  An offset scales
+// the exposure time the camera had when it was locked.
+constexpr double kMaxExposureOffset = 2.0;
+constexpr double kExposureOffsetStep = 1.0 / 3.0;
+// |offset| to the nearest step, kept in range.
+double RoundExposureOffset(double offset);
+// The exposure time for |offset| from |base|, rounded to the control's step
+// and kept in its range.
+int32_t ExposureValue(const ControlRange& range, int32_t base, double offset);
 
 }  // namespace camera_plugin
 

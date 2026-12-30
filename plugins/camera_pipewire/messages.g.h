@@ -232,6 +232,25 @@ class CameraApi {
   // getMaxZoomLevel.
   virtual std::optional<FlutterError> SetZoomLevel(int64_t camera_id,
                                                    double zoom) = 0;
+  // Lets the given camera choose its exposure, or keeps the one it has.
+  virtual std::optional<FlutterError> SetExposureLocked(int64_t camera_id,
+                                                        bool locked) = 0;
+  // The least exposure offset the given camera takes, in EV: 0.0 if it
+  // takes none.
+  virtual ErrorOr<double> GetMinExposureOffset(int64_t camera_id) = 0;
+  // The most exposure offset the given camera takes, in EV: 0.0 if it takes
+  // none.
+  virtual ErrorOr<double> GetMaxExposureOffset(int64_t camera_id) = 0;
+  // The step between the given camera's exposure offsets, in EV: 0.0 if it
+  // takes none.
+  virtual ErrorOr<double> GetExposureOffsetStepSize(int64_t camera_id) = 0;
+  // Sets the given camera's exposure offset, in EV, and gives the offset set:
+  // the nearest step.
+  virtual ErrorOr<double> SetExposureOffset(int64_t camera_id,
+                                            double offset) = 0;
+  // Lets the given camera focus by itself, or keeps the focus it has.
+  virtual std::optional<FlutterError> SetFocusLocked(int64_t camera_id,
+                                                     bool locked) = 0;
 
   // The codec used by CameraApi.
   static const flutter::StandardMessageCodec& GetCodec();
