@@ -633,34 +633,67 @@ void Importer::Submitted(GstBuffer* buffer) {
   // The previous frame was drawn a frame period ago; its fence has normally
   // signaled by now.
   ReleaseHeld();
-  held_ = gst_buffer_ref(buffer);
-  held_sync_ = sync;
+  held_ = {gst_buffer_ref(buffer), sync};
+}
+
+void Importer::Release(Held& held) const {
+  if (held.sync != EGL_NO_SYNC_KHR) {
+    destroy_sync_(display_, held.sync);
+  }
+  if (held.buffer != nullptr) {
+    gst_buffer_unref(held.buffer);
+  }
+  held = {};
+}
+
+void Importer::ReleaseLate() {
+  for (auto it = late_.begin(); it != late_.end();) {
+    if (client_wait_sync_(display_, it->sync, 0, 0) ==
+        EGL_TIMEOUT_EXPIRED_KHR) {
+      ++it;
+      continue;
+    }
+    Release(*it);
+    it = late_.erase(it);
+  }
 }
 
 void Importer::ReleaseHeld() {
-  if (held_sync_ != EGL_NO_SYNC_KHR) {
-    if (client_wait_sync_(display_, held_sync_, 0, kFenceWaitNs) !=
-        EGL_CONDITION_SATISFIED_KHR) {
+  ReleaseLate();
+  if (held_.sync != EGL_NO_SYNC_KHR &&
+      client_wait_sync_(display_, held_.sync, 0, kFenceWaitNs) ==
+          EGL_TIMEOUT_EXPIRED_KHR) {
+    if (!late_warned_) {
+      late_warned_ = true;
       ihs::log::warn(
-          "[VideoPlayer] dma-buf import: frame fence not signaled in {} ms; "
-          "releasing the frame anyway",
+          "[VideoPlayer] dma-buf import: the GPU is over {} ms behind; frames "
+          "are kept until it is done with them",
           kFenceWaitNs / 1'000'000);
     }
-    destroy_sync_(display_, held_sync_);
-    held_sync_ = EGL_NO_SYNC_KHR;
+    if (late_.size() >= kMaxLate) {
+      ihs::log::warn(
+          "[VideoPlayer] dma-buf import: {} frames not drawn in time; "
+          "releasing the oldest anyway",
+          late_.size() + 1);
+      Release(late_.front());
+      late_.erase(late_.begin());
+    }
+    late_.push_back(held_);
+    held_ = {};
+    return;
   }
-  if (held_ != nullptr) {
-    gst_buffer_unref(held_);
-    held_ = nullptr;
-  }
+  Release(held_);
 }
 
 void Importer::Abandon() {
-  held_sync_ = EGL_NO_SYNC_KHR;  // goes with the context
-  if (held_ != nullptr) {
-    gst_buffer_unref(held_);
-    held_ = nullptr;
+  // The fences go with the context.
+  held_.sync = EGL_NO_SYNC_KHR;
+  Release(held_);
+  for (Held& held : late_) {
+    held.sync = EGL_NO_SYNC_KHR;
+    Release(held);
   }
+  late_.clear();
 }
 
 void Importer::Destroy(Entry& e) {
@@ -680,6 +713,12 @@ void Importer::Destroy(Entry& e) {
 
 void Importer::Clear() {
   ReleaseHeld();
+  // Nothing is drawn after this: wait for the late ones a last time.
+  for (Held& held : late_) {
+    client_wait_sync_(display_, held.sync, 0, kFenceWaitNs);
+    Release(held);
+  }
+  late_.clear();
   for (auto& e : cache_) {
     Destroy(e);
   }

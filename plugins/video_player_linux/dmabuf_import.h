@@ -214,17 +214,32 @@ class Importer {
                           const EGLint* extra);
   // A texture of |target| bound to |image|.
   GLuint BindTexture(GLenum target, EGLImageKHR image);
-  // Waits up to kFenceWaitNs for the held frame's fence, then unrefs it.
+  // A frame drawn, and the fence its draw signals.
+  struct Held {
+    GstBuffer* buffer{nullptr};
+    EGLSyncKHR sync{EGL_NO_SYNC_KHR};
+  };
+
+  // Waits up to kFenceWaitNs for the held frame's fence, then unrefs it.  One
+  // the GPU still reads by then is moved to |late_|.
   void ReleaseHeld();
+  // Unrefs the late frames the GPU is done with, without waiting.
+  void ReleaseLate();
+  // Destroys the fence and unrefs the buffer.
+  void Release(Held& held) const;
 
   // Starting cache size, and the cap it may grow to when the decoder's pool
   // is larger: an image evicted while still in rotation means the pool did
   // not fit.
   static constexpr size_t kInitialEntries = 8;
   static constexpr size_t kMaxEntries = 32;
-  // A frame period is at most ~40 ms; a fence still unsignaled past this is
-  // a stuck GPU, and holding the decoder's buffer longer would stall it.
+  // A frame period is at most ~40 ms.  An overloaded GPU can take longer than
+  // this; the frame is then kept, since the decoder would write into a buffer
+  // the GPU still reads.
   static constexpr EGLTimeKHR kFenceWaitNs = 100'000'000;
+  // Frames kept that way.  With more the GPU is taken to be stuck, and they
+  // are let go so that the decoder does not run out of buffers.
+  static constexpr size_t kMaxLate = 3;
 
   Mode mode_{Mode::kExternal};
   // Whether EGL lists YU12, for an I420 frame as one external image.
@@ -236,9 +251,11 @@ class Importer {
   PFNEGLCREATESYNCKHRPROC create_sync_{nullptr};
   PFNEGLDESTROYSYNCKHRPROC destroy_sync_{nullptr};
   PFNEGLCLIENTWAITSYNCKHRPROC client_wait_sync_{nullptr};
-  // The last frame drawn, and the fence its draw signals.
-  GstBuffer* held_{nullptr};
-  EGLSyncKHR held_sync_{EGL_NO_SYNC_KHR};
+  // The last frame drawn.
+  Held held_;
+  // Frames whose fence had not signaled in time, oldest first.
+  std::vector<Held> late_;
+  bool late_warned_{false};
   std::vector<Entry> cache_;
   size_t capacity_{kInitialEntries};
   uint64_t created_{0};
