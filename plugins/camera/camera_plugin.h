@@ -20,9 +20,13 @@
 #include <flutter/method_channel.h>
 #include <flutter/plugin_registrar.h>
 
-#include <libcamera/camera.h>
+#include <functional>
+#include <memory>
+#include <optional>
 
 #include "camera_context.h"
+#include "device_orientation.h"
+#include "flash_led.h"
 
 #include "event_channel.h"
 #include "messages.h"
@@ -125,11 +129,18 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   std::map<std::string, std::unique_ptr<flutter::StreamHandler<>>>
       stream_handlers_;
 
-  static void camera_added(const std::shared_ptr<libcamera::Camera>& cam);
-  static void camera_removed(const std::shared_ptr<libcamera::Camera>& cam);
+  // The flash LED, for the back cameras.
+  std::optional<FlashLed> flash_;
+  // How the device is held: portrait up without an accelerometer.
+  DeviceOrientation device_orientation_{DeviceOrientation::kPortraitUp};
+  std::unique_ptr<flutter::MethodChannel<>> device_channel_;
+  std::unique_ptr<DeviceOrientationWatcher> orientation_watcher_;
 
-  static std::string get_camera_lens_facing(
-      const std::shared_ptr<libcamera::Camera>& camera);
+  // Runs |task| on the platform thread later.  Dropped once this plugin is
+  // gone.
+  static void Post(std::function<void()> task);
+  static void RunTasks(void* user_data);
+  void OnDeviceOrientation(DeviceOrientation orientation);
 
   std::string RegisterEventChannel(
       const std::string& prefix,

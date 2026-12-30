@@ -20,91 +20,105 @@
 #include <flutter/event_channel.h>
 #include <shell/platform/embedder/embedder.h>
 
-#include <libcamera/libcamera.h>
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
 
 #include "engine.h"
+#include "flash_led.h"
+#include "libcamera_still.h"
+#include "picture.h"
 
 namespace camera_plugin {
 
+// The platform interface's flash modes.
+enum class FlashMode { kOff, kAuto, kAlways, kTorch };
+std::optional<FlashMode> ParseFlashMode(const std::string& name);
+
 class CameraContext : public flutter::Plugin {
  public:
-  typedef enum {
-    CAM_STATE_AVAILABLE,
-    CAM_STATE_ACQUIRED,
-    CAM_STATE_CONFIGURED,
-    CAM_STATE_RUNNING,
-    CAM_STATE_STOPPING,
-  } CAM_STATE_T;
+  // A picture saved, by its path, or why there is none.
+  struct PictureResult {
+    std::optional<std::string> path;
+    std::string error;
+  };
+  using PictureDone = std::function<void(PictureResult)>;
 
-  CameraContext(std::string cameraName,
-                std::string resolutionPreset,
-                int64_t fps,
-                int64_t videoBitrate,
-                int64_t audioBitrate,
-                bool enableAudio,
-                std::shared_ptr<libcamera::Camera> camera);
+  CameraContext(StillCameraInfo info,
+                std::unique_ptr<StillCamera> still,
+                const std::string& resolution_preset,
+                std::optional<FlashLed> flash);
   ~CameraContext() override;
-
-  void setCamera(std::shared_ptr<libcamera::Camera> camera);
 
   std::string Initialize(flutter::PluginRegistrar* plugin_registrar,
                          int64_t camera_id,
                          const std::string& image_format_group);
 
-  const std::string& getCameraId() { return mCamera->id(); }
+  [[nodiscard]] const std::string& getCameraId() const { return info_.id; }
 
-  CAM_STATE_T getCameraState() { return mCameraState; }
+  // Sets the flash mode: torch lights the LED now, the others put it out.
+  // False, with the reason in |error|, for a camera without a flash LED and
+  // a mode other than off.
+  bool SetFlashMode(FlashMode mode, std::string* error);
+
+  // Pictures are turned for |orientation| until unlocked, whatever way the
+  // device is held.
+  void LockCaptureOrientation(DeviceOrientation orientation) {
+    locked_orientation_ = orientation;
+  }
+  void UnlockCaptureOrientation() { locked_orientation_.reset(); }
+
+  // Takes a picture on a thread of its own, turned for the locked
+  // orientation or else |device|, and gives the outcome to |done| on that
+  // thread.  False, with the reason in |error|, if one is being taken.
+  bool TakePicture(DeviceOrientation device,
+                   PictureDone done,
+                   std::string* error);
+  // Waits for the picture being taken, if one is.
+  void WaitForPicture() {
+    if (capture_thread_.joinable()) {
+      capture_thread_.join();
+    }
+  }
 
  private:
+  StillCameraInfo info_;
+  std::unique_ptr<StillCamera> still_;
+  StillOptions options_;
+  std::optional<FlashLed> flash_;
+  FlashMode flash_mode_{FlashMode::kOff};
+  std::optional<DeviceOrientation> locked_orientation_;
+  std::thread capture_thread_;
+  std::atomic<bool> capturing_{false};
+
+  // Captures, with the flash as |mode| says, and saves the picture turned
+  // |rotation| degrees counterclockwise.  On the capture thread.
+  PictureResult Capture(int rotation, FlashMode mode);
+
   flutter::TextureRegistrar* texture_registrar_{};
   std::unique_ptr<flutter::MethodChannel<>> camera_channel_;
   int64_t camera_id_ = -1;
-  CAM_STATE_T mCameraState;
-
-  // The internal Flutter event channel instance.
-  std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
-      event_channel_;
-
-  // The internal Flutter event sink instance, used to send events to the Dart
-  // side.
-  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink_;
-
-  std::string mCameraName;
-  std::string mResolutionPreset;
-  int64_t mFps;
-  int64_t mVideoBitrate;
-  int64_t mAudioBitrate;
-  bool mEnableAudio;
   std::string mImageFormatGroup;
-  std::shared_ptr<libcamera::Camera> mCamera{};
 
   struct preview {
     bool is_initialized{};
-
-    // The internal Flutter event channel instance.
-    flutter::EventChannel<flutter::EncodableValue>* event_channel_;
-
-    // The internal Flutter event sink instance, used to send events to the Dart
-    // side.
-    std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> event_sink;
 
     GLuint textureId{};
     // The id the texture registrar gave the texture named by |textureId|;
     // negative until it is registered.  It is not the GL name.
     int64_t registeredTextureId{-1};
     GLuint framebuffer{};
-    GLuint program;
     GLsizei width, height;
-    GLuint vertex_arr_id_{};
 
     // The Surface Descriptor sent to Flutter when a texture frame is available.
     std::unique_ptr<flutter::GpuSurfaceTexture> gpu_surface_texture;
     // What the registrar was given; it keeps a pointer into it.
     std::unique_ptr<flutter::TextureVariant> texture_variant;
     FlutterDesktopGpuSurfaceDescriptor descriptor{};
-  } mPreview;
-
-  flutter::MethodChannel<>* GetMethodChannel();
+  } mPreview{};
 };
 }  // namespace camera_plugin
 #endif  // FLUTTER_PLUGIN_CAMERA_CONTEXT_H_
