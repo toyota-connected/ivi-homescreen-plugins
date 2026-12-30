@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -531,6 +532,7 @@ void CameraPlugin::Initialize(
 
   ihs::log::debug("[camera_plugin] start the stream for camera_id: {}",
                   camera_stream->camera_id());
+  ResetControls(texture_id);
   if (!Connect() || !camera_stream->Start(camera_stream->camera_id())) {
     result(ErrorOr<PlatformSize>(
         FlutterError("initialize_failed", "Could not start the camera.")));
@@ -596,8 +598,9 @@ void CameraPlugin::StopVideoRecording(
   result(ErrorOr<std::string>(RecordingNotImplemented()));
 }
 
-std::optional<ControlRange> CameraPlugin::ZoomRange(const int64_t texture_id,
-                                                    uint32_t* node) {
+std::optional<std::vector<Control>> CameraPlugin::Controls(
+    const int64_t texture_id,
+    uint32_t* node) {
   const auto camera_stream = FindStream(texture_id);
   if (!camera_stream) {
     return std::nullopt;
@@ -611,13 +614,19 @@ std::optional<ControlRange> CameraPlugin::ZoomRange(const int64_t texture_id,
   }
   *node = parsed;
   auto& mgr = pipewire_graph::instance();
-  const auto controls = Connect() ? mgr.getNodeControls(parsed) : std::nullopt;
-  if (controls) {
-    for (const IntControl& control : *controls) {
-      if (control.id == kZoomAbsoluteControl) {
-        return control.range;
-      }
-    }
+  auto controls = Connect() ? mgr.getNodeControls(parsed) : std::nullopt;
+  return controls ? std::move(*controls) : std::vector<Control>{};
+}
+
+std::optional<ControlRange> CameraPlugin::ZoomRange(const int64_t texture_id,
+                                                    uint32_t* node) {
+  const auto controls = Controls(texture_id, node);
+  if (!controls) {
+    return std::nullopt;
+  }
+  if (const Control* zoom =
+          FindControl(*controls, kZoomAbsoluteControl, Control::Kind::kRange)) {
+    return zoom->range;
   }
   // No zoom: a range of one level.
   return ControlRange{};
@@ -664,6 +673,198 @@ std::optional<FlutterError> CameraPlugin::SetZoomLevel(const int64_t texture_id,
   if (!pipewire_graph::instance().setNodeControl(node, kZoomAbsoluteControl,
                                                  value)) {
     return FlutterError("ZOOM_ERROR", "PipeWire did not take the zoom.");
+  }
+  return std::nullopt;
+}
+
+bool CameraPlugin::ExposureControls::offsets() const {
+  return menu != nullptr && time != nullptr && ManualExposureMode(*menu);
+}
+
+CameraPlugin::ExposureControls CameraPlugin::FindExposureControls(
+    const std::vector<Control>& controls) {
+  ExposureControls found;
+  found.menu =
+      FindControl(controls, kAutoExposureControl, Control::Kind::kMenu);
+  found.time = FindControl(controls, kExposureControl, Control::Kind::kRange);
+  if (found.time == nullptr) {
+    found.time =
+        FindControl(controls, kExposureAbsoluteControl, Control::Kind::kRange);
+  }
+  return found;
+}
+
+void CameraPlugin::ResetControls(const int64_t texture_id) {
+  uint32_t node = 0;
+  const auto controls = Controls(texture_id, &node);
+  if (!controls) {
+    return;
+  }
+  exposure_.erase(node);
+  auto& mgr = pipewire_graph::instance();
+  if (const ExposureControls exposure = FindExposureControls(*controls);
+      exposure.menu != nullptr) {
+    if (const auto mode = AutoExposureMode(*exposure.menu)) {
+      mgr.setNodeControl(node, kAutoExposureControl, *mode);
+    }
+  }
+  if (FindControl(*controls, kAutoFocusControl, Control::Kind::kBool)) {
+    mgr.setNodeControl(node, kAutoFocusControl, 1, Control::Kind::kBool);
+  }
+}
+
+std::optional<FlutterError> CameraPlugin::SetExposureLocked(
+    const int64_t texture_id,
+    const bool locked) {
+  uint32_t node = 0;
+  const auto controls = Controls(texture_id, &node);
+  if (!controls) {
+    return FlutterError("camera_not_found", "No camera for this texture id.");
+  }
+  const ExposureControls exposure = FindExposureControls(*controls);
+  const auto mode = exposure.menu == nullptr ? std::nullopt
+                    : locked ? ManualExposureMode(*exposure.menu)
+                             : AutoExposureMode(*exposure.menu);
+  if (!mode) {
+    if (!locked && exposure.menu == nullptr) {
+      // A camera without the control chooses its exposure itself.
+      return std::nullopt;
+    }
+    return FlutterError("EXPOSURE_ERROR",
+                        locked ? "This camera's exposure cannot be locked."
+                               : "This camera cannot choose its exposure.");
+  }
+  auto& mgr = pipewire_graph::instance();
+  ExposureState& state = exposure_[node];
+  if (!locked && state.locked && exposure.time != nullptr &&
+      state.offset != 0.0) {
+    // Back to the time it was locked at, which it may read when locked again.
+    mgr.setNodeControl(node, exposure.time->id, state.base);
+  }
+  if (locked && exposure.time != nullptr) {
+    // The time it has now, which a camera in auto exposure may give as the
+    // one it chose.
+    state.base = exposure.time->range.def;
+    if (const auto values = mgr.getNodeValues(node)) {
+      if (const auto it = values->find(exposure.time->id);
+          it != values->end()) {
+        state.base = it->second;
+      }
+    }
+  }
+  ihs::log::debug("[camera_plugin] exposure {} on node {}",
+                  locked ? "locked" : "auto", node);
+  if (!mgr.setNodeControl(node, kAutoExposureControl, *mode)) {
+    return FlutterError("EXPOSURE_ERROR",
+                        "PipeWire did not take the exposure mode.");
+  }
+  state.locked = locked;
+  if (locked && exposure.time != nullptr && state.offset != 0.0) {
+    mgr.setNodeControl(
+        node, exposure.time->id,
+        ExposureValue(exposure.time->range, state.base, state.offset));
+  }
+  return std::nullopt;
+}
+
+ErrorOr<double> CameraPlugin::GetMinExposureOffset(const int64_t texture_id) {
+  uint32_t node = 0;
+  const auto controls = Controls(texture_id, &node);
+  if (!controls) {
+    return ErrorOr<double>(
+        FlutterError("camera_not_found", "No camera for this texture id."));
+  }
+  return ErrorOr<double>(
+      FindExposureControls(*controls).offsets() ? -kMaxExposureOffset : 0.0);
+}
+
+ErrorOr<double> CameraPlugin::GetMaxExposureOffset(const int64_t texture_id) {
+  uint32_t node = 0;
+  const auto controls = Controls(texture_id, &node);
+  if (!controls) {
+    return ErrorOr<double>(
+        FlutterError("camera_not_found", "No camera for this texture id."));
+  }
+  return ErrorOr<double>(
+      FindExposureControls(*controls).offsets() ? kMaxExposureOffset : 0.0);
+}
+
+ErrorOr<double> CameraPlugin::GetExposureOffsetStepSize(
+    const int64_t texture_id) {
+  uint32_t node = 0;
+  const auto controls = Controls(texture_id, &node);
+  if (!controls) {
+    return ErrorOr<double>(
+        FlutterError("camera_not_found", "No camera for this texture id."));
+  }
+  return ErrorOr<double>(
+      FindExposureControls(*controls).offsets() ? kExposureOffsetStep : 0.0);
+}
+
+ErrorOr<double> CameraPlugin::SetExposureOffset(const int64_t texture_id,
+                                                const double offset) {
+  uint32_t node = 0;
+  const auto controls = Controls(texture_id, &node);
+  if (!controls) {
+    return ErrorOr<double>(
+        FlutterError("camera_not_found", "No camera for this texture id."));
+  }
+  const ExposureControls exposure = FindExposureControls(*controls);
+  const double most = exposure.offsets() ? kMaxExposureOffset : 0.0;
+  // A little over, as the offset is a double the app may have worked out.
+  if (!(std::abs(offset) <= most + 1e-6)) {
+    return ErrorOr<double>(
+        FlutterError("EXPOSURE_OFFSET_ERROR",
+                     fmt::format("Exposure offset {} is not from {} to {}.",
+                                 offset, -most, most)));
+  }
+  if (!exposure.offsets()) {
+    return ErrorOr<double>(0.0);
+  }
+  const double rounded = RoundExposureOffset(offset);
+  ExposureState& state = exposure_[node];
+  if (!state.locked) {
+    if (rounded != 0.0) {
+      return ErrorOr<double>(
+          FlutterError("EXPOSURE_OFFSET_ERROR",
+                       "This camera takes an exposure offset only with its "
+                       "exposure locked."));
+    }
+    state.offset = 0.0;
+    return ErrorOr<double>(0.0);
+  }
+  const int32_t value =
+      ExposureValue(exposure.time->range, state.base, rounded);
+  ihs::log::debug("[camera_plugin] exposure offset {} on node {}: {}", rounded,
+                  node, value);
+  if (!pipewire_graph::instance().setNodeControl(node, exposure.time->id,
+                                                 value)) {
+    return ErrorOr<double>(FlutterError(
+        "EXPOSURE_OFFSET_ERROR", "PipeWire did not take the exposure time."));
+  }
+  state.offset = rounded;
+  return ErrorOr<double>(rounded);
+}
+
+std::optional<FlutterError> CameraPlugin::SetFocusLocked(
+    const int64_t texture_id,
+    const bool locked) {
+  uint32_t node = 0;
+  const auto controls = Controls(texture_id, &node);
+  if (!controls) {
+    return FlutterError("camera_not_found", "No camera for this texture id.");
+  }
+  const Control* focus =
+      FindControl(*controls, kAutoFocusControl, Control::Kind::kBool);
+  if (focus == nullptr) {
+    // A fixed focus is as good as either.
+    return std::nullopt;
+  }
+  ihs::log::debug("[camera_plugin] focus {} on node {}",
+                  locked ? "locked" : "auto", node);
+  if (!pipewire_graph::instance().setNodeControl(
+          node, kAutoFocusControl, locked ? 0 : 1, Control::Kind::kBool)) {
+    return FlutterError("FOCUS_ERROR", "PipeWire did not take the focus mode.");
   }
   return std::nullopt;
 }

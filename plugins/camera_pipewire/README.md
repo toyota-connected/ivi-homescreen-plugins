@@ -26,6 +26,14 @@ libcamera instead; build one of the two.
   levels are its values over its least, so the MX Brio's 100 to 400 is 1.0 to
   4.0; a camera without it has 1.0 only, and other levels fail with
   `ZOOM_ERROR`.
+- Locks and frees a camera's exposure with V4L2's `auto_exposure`, and its
+  focus with `focus_automatic_continuous`.  `initialize()` sets both to auto,
+  as it tells the app.  A camera without autofocus takes either focus mode and
+  changes nothing.
+- Offsets a locked exposure from -2 to 2 EV in thirds, by scaling the
+  `exposure_time_absolute` it was locked at: +1 doubles it.  With the exposure
+  on auto only 0 is taken, and other offsets fail with
+  `EXPOSURE_OFFSET_ERROR`; a camera without these controls has 0 only.
 - Saves a picture from the preview as a JPEG file in the user's pictures
   directory.
 
