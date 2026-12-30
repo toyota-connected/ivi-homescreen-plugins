@@ -53,9 +53,13 @@ StillOptions PresetOptions(const std::string& preset) {
   } else if (preset == "veryHigh") {
     options.width = 1920;
     options.height = 1080;
-  } else if (preset == "ultraHigh" || preset == "max") {
+  } else if (preset == "ultraHigh") {
     options.width = 3840;
     options.height = 2160;
+  } else if (preset == "max") {
+    // The camera's largest.
+    options.width = 0;
+    options.height = 0;
   } else {
     // "high", and the default.
     options.width = 1280;
@@ -98,6 +102,10 @@ CameraContext::CameraContext(StillCameraInfo info,
 
 CameraContext::~CameraContext() {
   IHS_DEBUG("[camera_plugin] ~CameraContext()");
+  // Not to hold the platform thread for a camera that gives no frames.
+  if (still_) {
+    still_->Cancel();
+  }
   if (capture_thread_.joinable()) {
     capture_thread_.join();
   }
@@ -143,28 +151,33 @@ bool CameraContext::TakePicture(const DeviceOrientation device,
   if (capture_thread_.joinable()) {
     capture_thread_.join();
   }
-  const int rotation =
-      PictureRotation(info_.rotation, info_.lens_facing == "front",
-                      locked_orientation_.value_or(device));
   capture_thread_ =
-      std::thread([this, rotation, mode = flash_mode_, done = std::move(done)] {
-        PictureResult result = Capture(rotation, mode);
+      std::thread([this, orientation = locked_orientation_.value_or(device),
+                   mode = flash_mode_.load(), done = std::move(done)] {
+        PictureResult result = Capture(orientation, mode);
         capturing_ = false;
         done(std::move(result));
       });
   return true;
 }
 
-CameraContext::PictureResult CameraContext::Capture(const int rotation,
-                                                    const FlashMode mode) {
+void CameraContext::LightFlash(const bool on) {
+  // Off after a picture unless the torch is on, even if it was set during
+  // the picture.
+  flash_->Set(on || flash_mode_ == FlashMode::kTorch);
+}
+
+CameraContext::PictureResult CameraContext::Capture(
+    const DeviceOrientation orientation,
+    const FlashMode mode) {
   PictureResult result;
   std::optional<StillFrame> frame;
   if (mode == FlashMode::kAlways && flash_) {
     StillOptions lit = options_;
     lit.min_frames = std::max(lit.min_frames, kFlashMinFrames);
-    flash_->Set(true);
+    LightFlash(true);
     frame = still_->Capture(lit, &result.error);
-    flash_->Set(false);
+    LightFlash(false);
   } else {
     frame = still_->Capture(options_, &result.error);
     if (frame && mode == FlashMode::kAuto && flash_) {
@@ -174,7 +187,7 @@ CameraContext::PictureResult CameraContext::Capture(const int rotation,
                         luma);
         StillOptions lit = options_;
         lit.min_frames = std::max(lit.min_frames, kFlashMinFrames);
-        flash_->Set(true);
+        LightFlash(true);
         std::string lit_error;
         if (auto again = still_->Capture(lit, &lit_error)) {
           frame = std::move(again);
@@ -182,13 +195,16 @@ CameraContext::PictureResult CameraContext::Capture(const int rotation,
           ihs::log::warn("[camera_plugin] picture with the flash: {}",
                          lit_error);
         }
-        flash_->Set(false);
+        LightFlash(false);
       }
     }
   }
   if (!frame) {
     return result;
   }
+  // What libcamera left to turn, and the device's turn.
+  const int rotation = PictureRotation(
+      frame->rotation, info_.lens_facing == "front", orientation);
 
   const auto directory =
       plugin_common_glib::UserDirectory(G_USER_DIRECTORY_PICTURES);

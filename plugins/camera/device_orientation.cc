@@ -41,11 +41,12 @@ std::optional<DeviceOrientation> ParseSensorOrientation(
   if (name == "bottom-up") {
     return DeviceOrientation::kPortraitDown;
   }
+  // The device's left edge up: turned a quarter clockwise.
   if (name == "left-up") {
-    return DeviceOrientation::kLandscapeLeft;
+    return DeviceOrientation::kLandscapeRight;
   }
   if (name == "right-up") {
-    return DeviceOrientation::kLandscapeRight;
+    return DeviceOrientation::kLandscapeLeft;
   }
   return std::nullopt;
 }
@@ -116,25 +117,11 @@ struct DeviceOrientationWatcher::Impl {
           kPath, kInterface, G_DBUS_SIGNAL_FLAGS_NONE, &OnPropertiesChanged,
           this, nullptr);
       Read(bus);
-      // Checks for a stop now and then: a quit before the loop runs would be
-      // lost.
-      GSource* check = g_timeout_source_new(200);
-      g_source_set_callback(
-          check,
-          [](gpointer data) -> gboolean {
-            auto* impl = static_cast<Impl*>(data);
-            if (impl->stopping) {
-              g_main_loop_quit(impl->loop);
-            }
-            return G_SOURCE_CONTINUE;
-          },
-          this, nullptr);
-      g_source_attach(check, context);
+      // The destructor's quit is a source of the context, so it runs only in
+      // the loop and cannot be lost before it.
       if (!stopping) {
         g_main_loop_run(loop);
       }
-      g_source_destroy(check);
-      g_source_unref(check);
       g_dbus_connection_signal_unsubscribe(bus, subscription);
       GVariant* released = g_dbus_connection_call_sync(
           bus, kService, kPath, kInterface, "ReleaseAccelerometer", nullptr,
@@ -156,7 +143,16 @@ DeviceOrientationWatcher::DeviceOrientationWatcher(OnChange on_change)
 
 DeviceOrientationWatcher::~DeviceOrientationWatcher() {
   impl_->stopping = true;
-  g_main_context_wakeup(impl_->context);
+  GSource* quit = g_idle_source_new();
+  g_source_set_callback(
+      quit,
+      [](gpointer data) -> gboolean {
+        g_main_loop_quit(static_cast<GMainLoop*>(data));
+        return G_SOURCE_REMOVE;
+      },
+      impl_->loop, nullptr);
+  g_source_attach(quit, impl_->context);
+  g_source_unref(quit);
   impl_->thread.join();
 }
 

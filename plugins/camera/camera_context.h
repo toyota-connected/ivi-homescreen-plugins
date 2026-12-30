@@ -89,14 +89,17 @@ class CameraContext : public flutter::Plugin {
   std::unique_ptr<StillCamera> still_;
   StillOptions options_;
   std::optional<FlashLed> flash_;
-  FlashMode flash_mode_{FlashMode::kOff};
+  // Read by the capture thread too, to leave the torch as it was asked.
+  std::atomic<FlashMode> flash_mode_{FlashMode::kOff};
   std::optional<DeviceOrientation> locked_orientation_;
   std::thread capture_thread_;
   std::atomic<bool> capturing_{false};
 
   // Captures, with the flash as |mode| says, and saves the picture turned
   // |rotation| degrees counterclockwise.  On the capture thread.
-  PictureResult Capture(int rotation, FlashMode mode);
+  PictureResult Capture(DeviceOrientation orientation, FlashMode mode);
+  // Lights the flash for a picture, or puts it back as the mode says.
+  void LightFlash(bool on);
 
   flutter::TextureRegistrar* texture_registrar_{};
   std::unique_ptr<flutter::MethodChannel<>> camera_channel_;

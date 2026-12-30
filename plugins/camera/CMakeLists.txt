@@ -21,7 +21,10 @@ find_package(JPEG REQUIRED)
 # libcamera's headers use std::span, from 0.6 on, so the code that includes
 # them is C++20; Flutter's EncodableValue cannot be a map key under C++20, so
 # the rest stays C++17 and sees no libcamera header.
-add_library(plugin_camera_libcamera STATIC libcamera_still.cc)
+add_library(plugin_camera_libcamera STATIC
+        exposure_settler.cc
+        libcamera_still.cc
+)
 set_target_properties(plugin_camera_libcamera PROPERTIES CXX_STANDARD 20)
 target_link_libraries(plugin_camera_libcamera PRIVATE
         PkgConfig::CAMERA
