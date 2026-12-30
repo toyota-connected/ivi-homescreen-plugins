@@ -1,0 +1,1 @@
+../../plugins/camera_pipewire/README.md

@@ -37,8 +37,8 @@ player together.
 
 ### camera_pipewire
 
-- a preview on the Vulkan backends, where a camera showed nothing (#405, #406,
-  #407)
+- a preview on the Vulkan backends, where a camera showed nothing. It needs a
+  Flutter engine of 3.50 or later (#405, #406, #407)
 - the preview is converted on the GPU, and read from the camera's buffers
   without a copy where the driver can import them. `CAMERA_DMABUF=0` copies
   (#386, #388, #403)
@@ -71,7 +71,8 @@ player together.
 - the sound no longer stays late after the player is held up (#379)
 - the shell no longer hangs when it quits while a video is being opened (#368)
 - the log says why discovery failed when it timed out. The README covers the
-  Raspberry Pi 4 firmware memory that several videos need (#387)
+  Raspberry Pi 4 firmware memory that several videos need (#387), and the
+  environment variables for network sources, buffering and dma-buf import
 
 ### Both
 
