@@ -46,9 +46,16 @@ struct StillFrame {
   std::vector<uint8_t> y;
   // Interleaved Cb and Cr at half the width and height.
   std::vector<uint8_t> uv;
+  // Degrees counterclockwise the picture still needs to be upright on the
+  // device in its natural orientation: the camera's mounting less what
+  // libcamera turned already.
+  int rotation{};
+  // Y 0 to 255, as JPEG wants, rather than 16 to 235.
+  bool full_range{};
 };
 
 struct StillOptions {
+  // 0 by 0: the camera's own still size, its largest.
   uint32_t width{1280};
   uint32_t height{720};
   // Frames to run at least, and at most, for exposure to settle: the picture
@@ -95,6 +102,9 @@ class StillCamera {
   // platform thread.  Empty, with the reason in |error|, on failure.
   std::optional<StillFrame> Capture(const StillOptions& options,
                                     std::string* error);
+
+  // Ends a capture under way, from any thread, and refuses later ones.
+  void Cancel();
 
  private:
   StillCamera();

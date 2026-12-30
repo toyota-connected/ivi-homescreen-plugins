@@ -17,6 +17,8 @@
 #include "picture.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <csetjmp>
 #include <cstdint>
 #include <vector>
@@ -79,11 +81,11 @@ const char* DeviceOrientationName(const DeviceOrientation orientation) {
 int ClockwiseDegrees(const DeviceOrientation orientation) {
   switch (orientation) {
     case DeviceOrientation::kLandscapeLeft:
-      return 90;
+      return 270;
     case DeviceOrientation::kPortraitDown:
       return 180;
     case DeviceOrientation::kLandscapeRight:
-      return 270;
+      return 90;
     case DeviceOrientation::kPortraitUp:
     default:
       return 0;
@@ -154,6 +156,23 @@ bool WritePictureJpeg(std::FILE* out,
   jpeg_set_quality(&cinfo, quality, TRUE);
   jpeg_start_compress(&cinfo, TRUE);
 
+  // JPEG is full range: a limited-range picture's Y 16 to 235 and chroma 16
+  // to 240 are spread out.
+  std::array<JSAMPLE, 256> luma{};
+  std::array<JSAMPLE, 256> chroma{};
+  for (size_t i = 0; i < luma.size(); ++i) {
+    const int v = static_cast<int>(i);
+    if (frame.full_range) {
+      luma[i] = static_cast<JSAMPLE>(v);
+      chroma[i] = static_cast<JSAMPLE>(v);
+    } else {
+      luma[i] = static_cast<JSAMPLE>(
+          std::clamp((((v - 16) * 255) + 109) / 219, 0, 255));
+      chroma[i] = static_cast<JSAMPLE>(std::clamp(
+          128 + static_cast<int>(std::lround((v - 128) * 255.0 / 224.0)), 0,
+          255));
+    }
+  }
   const uint32_t chroma_rows = h / 2;
   while (cinfo.next_scanline < out_h) {
     const uint32_t oy = cinfo.next_scanline;
@@ -174,9 +193,9 @@ bool WritePictureJpeg(std::FILE* out,
       const uint32_t cy = std::min(y / 2, chroma_rows - 1);
       const size_t c = static_cast<size_t>(cy) * w + (x & ~1U);
       JSAMPLE* p = &row[static_cast<size_t>(ox) * 3];
-      p[0] = frame.y[static_cast<size_t>(y) * w + x];
-      p[1] = frame.uv[c];
-      p[2] = frame.uv[c + 1];
+      p[0] = luma[frame.y[static_cast<size_t>(y) * w + x]];
+      p[1] = chroma[frame.uv[c]];
+      p[2] = chroma[frame.uv[c + 1]];
     }
     JSAMPROW rows[1] = {row.data()};
     jpeg_write_scanlines(&cinfo, rows, 1);

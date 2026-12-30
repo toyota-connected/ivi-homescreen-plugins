@@ -38,9 +38,9 @@ enum class DeviceOrientation {
 std::optional<DeviceOrientation> ParseDeviceOrientation(std::string_view name);
 const char* DeviceOrientationName(DeviceOrientation orientation);
 
-// How far the device is turned clockwise from portrait up: landscapeLeft is
-// the device turned a quarter clockwise, its interface a quarter the other
-// way.
+// How far the device is turned clockwise from portrait up.  As Flutter has
+// it, landscapeLeft is the device turned a quarter counterclockwise (270),
+// landscapeRight a quarter clockwise (90).
 int ClockwiseDegrees(DeviceOrientation orientation);
 
 // The counterclockwise turn that makes a picture upright for a device held

@@ -108,18 +108,22 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrar* plugin_registrar,
     const std::lock_guard lock(g_tasks_mutex);
     g_plugin = this;
   }
+}
+
+void CameraPlugin::WatchDeviceOrientation() {
   // Tasks can be posted from any thread; whether they can be waited for is
   // asked where it matters.
-  if (ihs_pv_post_platform_task != nullptr) {
-    orientation_watcher_ = std::make_unique<DeviceOrientationWatcher>(
-        [](const DeviceOrientation orientation) {
-          Post([orientation] {
-            if (g_plugin != nullptr) {
-              g_plugin->OnDeviceOrientation(orientation);
-            }
-          });
-        });
+  if (orientation_watcher_ || ihs_pv_post_platform_task == nullptr) {
+    return;
   }
+  orientation_watcher_ = std::make_unique<DeviceOrientationWatcher>(
+      [](const DeviceOrientation orientation) {
+        Post([orientation] {
+          if (g_plugin != nullptr) {
+            g_plugin->OnDeviceOrientation(orientation);
+          }
+        });
+      });
 }
 
 CameraPlugin::~CameraPlugin() {
@@ -204,6 +208,8 @@ void CameraPlugin::create(
         FlutterError("camera_not_found", "No camera by this name.")));
     return;
   }
+  // The accelerometer only for an app that uses a camera.
+  WatchDeviceOrientation();
   std::string error;
   auto still = StillCamera::Open(camera_name, &error);
   if (!still) {

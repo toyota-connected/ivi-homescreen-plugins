@@ -44,6 +44,24 @@ constexpr auto kCaptureTimeout = std::chrono::seconds(15);
 constexpr int64_t kFrameDuration = 33333;
 constexpr unsigned int kBufferCount = 4;
 
+// The turn left in an orientation libcamera gives, as the Rotation
+// property counts it.  Mirrored ones are not asked for.
+int OrientationDegrees(const libcamera::Orientation orientation) {
+  switch (orientation) {
+    case libcamera::Orientation::Rotate90:
+    case libcamera::Orientation::Rotate90Mirror:
+      return 90;
+    case libcamera::Orientation::Rotate180:
+    case libcamera::Orientation::Rotate180Mirror:
+      return 180;
+    case libcamera::Orientation::Rotate270:
+    case libcamera::Orientation::Rotate270Mirror:
+      return 270;
+    default:
+      return 0;
+  }
+}
+
 std::string LensFacing(const libcamera::Camera& camera) {
   if (const auto location =
           camera.properties().get(libcamera::properties::Location)) {
@@ -154,6 +172,7 @@ struct StillCamera::Impl {
   std::mutex mutex;
   std::condition_variable done_cv;
   bool done{};
+  bool canceled{};
   int frames{};
   StillOptions options;
   libcamera::StreamConfiguration config;
@@ -255,6 +274,13 @@ void StillCamera::Impl::OnRequest(libcamera::Request* request) {
   if (done) {
     return;
   }
+  const libcamera::FrameBuffer* buffer = request->buffers().begin()->second;
+  if (buffer->metadata().status != libcamera::FrameMetadata::FrameSuccess) {
+    // Not a frame to keep, nor to count.
+    request->reuse(libcamera::Request::ReuseBuffers);
+    camera->queueRequest(request);
+    return;
+  }
   ++frames;
   bool converged = true;
   // AeState from 0.5 on, AeLocked before.
@@ -273,7 +299,7 @@ void StillCamera::Impl::OnRequest(libcamera::Request* request) {
       frames >= options.max_frames) {
     ihs::log::debug("[camera_plugin] picture after {} frames{}", frames,
                     converged ? "" : ", exposure not settled");
-    Copy(request->buffers().begin()->second);
+    Copy(buffer);
     done = true;
     done_cv.notify_all();
     return;
@@ -282,9 +308,22 @@ void StillCamera::Impl::OnRequest(libcamera::Request* request) {
   camera->queueRequest(request);
 }
 
+void StillCamera::Cancel() {
+  const std::lock_guard lock(impl_->mutex);
+  impl_->canceled = true;
+  impl_->done_cv.notify_all();
+}
+
 std::optional<StillFrame> StillCamera::Capture(const StillOptions& options,
                                                std::string* error) {
   Impl& s = *impl_;
+  {
+    const std::lock_guard lock(s.mutex);
+    if (s.canceled) {
+      *error = "The capture was canceled.";
+      return std::nullopt;
+    }
+  }
   auto config =
       s.camera->generateConfiguration({libcamera::StreamRole::StillCapture});
   if (!config || config->empty()) {
@@ -292,13 +331,19 @@ std::optional<StillFrame> StillCamera::Capture(const StillOptions& options,
     return std::nullopt;
   }
   libcamera::StreamConfiguration& stream_config = config->at(0);
+  const libcamera::Size still_size = stream_config.size;
   // NV12, or else YUYV from a USB camera, which has no converter.
   bool valid = false;
   for (const auto& format :
        {libcamera::formats::NV12, libcamera::formats::YUYV}) {
     stream_config.pixelFormat = format;
-    stream_config.size = {options.width, options.height};
+    stream_config.size = options.width == 0 || options.height == 0
+                             ? still_size
+                             : libcamera::Size(options.width, options.height);
     stream_config.bufferCount = kBufferCount;
+    // Upright: libcamera flips the sensor where it can, and says in
+    // |orientation| how far it fell short.
+    config->orientation = libcamera::Orientation::Rotate0;
     if (config->validate() != libcamera::CameraConfiguration::Invalid &&
         stream_config.pixelFormat == format) {
       valid = true;
@@ -309,7 +354,12 @@ std::optional<StillFrame> StillCamera::Capture(const StillOptions& options,
     *error = "The camera gives neither NV12 nor YUYV pictures.";
     return std::nullopt;
   }
-  ihs::log::debug("[camera_plugin] capture {}", stream_config.toString());
+  const int rotation = OrientationDegrees(config->orientation);
+  const bool full_range =
+      stream_config.colorSpace &&
+      stream_config.colorSpace->range == libcamera::ColorSpace::Range::Full;
+  ihs::log::debug("[camera_plugin] capture {}, still to turn {}",
+                  stream_config.toString(), rotation);
   if (const int res = s.camera->configure(config.get()); res != 0) {
     *error = std::string("Cannot configure the camera: ") + std::strerror(-res);
     return std::nullopt;
@@ -382,12 +432,19 @@ std::optional<StillFrame> StillCamera::Capture(const StillOptions& options,
         s.camera->queueRequest(request.get());
       }
       std::unique_lock lock(s.mutex);
-      if (!s.done_cv.wait_for(lock, kCaptureTimeout, [&s] { return s.done; })) {
+      if (!s.done_cv.wait_for(lock, kCaptureTimeout,
+                              [&s] { return s.done || s.canceled; })) {
         *error = "The camera gave no picture in time.";
+      } else if (!s.done) {
+        *error = "The capture was canceled.";
       }
       s.done = true;  // Later requests are left alone.
       result = std::move(s.frame);
       lock.unlock();
+      if (result) {
+        result->rotation = rotation;
+        result->full_range = full_range;
+      }
       s.camera->stop();
       if (!result && error->empty()) {
         *error = "The camera gave no picture.";

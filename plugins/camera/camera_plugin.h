@@ -141,6 +141,8 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   static void Post(std::function<void()> task);
   static void RunTasks(void* user_data);
   void OnDeviceOrientation(DeviceOrientation orientation);
+  // Claims the accelerometer, once: at the first create.
+  void WatchDeviceOrientation();
 
   std::string RegisterEventChannel(
       const std::string& prefix,

@@ -108,6 +108,17 @@ TEST(Picture, TurnsCounterclockwise) {
   EXPECT_GT(three.at(16, 56), 192);
 }
 
+TEST(Picture, SpreadsALimitedRange) {
+  StillFrame frame = HalfBright(16, 16);
+  const Decoded limited = RoundTrip(frame, 0);
+  EXPECT_LE(limited.at(2, 8), 2);
+  EXPECT_GE(limited.at(13, 8), 253);
+  frame.full_range = true;
+  const Decoded full = RoundTrip(frame, 0);
+  EXPECT_NEAR(full.at(2, 8), 16, 2);
+  EXPECT_NEAR(full.at(13, 8), 235, 2);
+}
+
 TEST(Picture, RefusesAnEmptyPicture) {
   std::FILE* file = std::tmpfile();
   std::string error;
@@ -134,13 +145,17 @@ TEST(Orientation, TurnsPicturesForTheDevice) {
   using O = DeviceOrientation;
   // A back camera mounted a quarter turned, held upright: its rotation.
   EXPECT_EQ(PictureRotation(90, false, O::kPortraitUp), 90);
-  // Held turned a quarter clockwise: the view turned the other way.
-  EXPECT_EQ(PictureRotation(90, false, O::kLandscapeLeft), 0);
-  EXPECT_EQ(PictureRotation(90, false, O::kLandscapeRight), 180);
+  // Held turned a quarter clockwise (landscapeRight): the view turned a
+  // quarter counterclockwise.
+  EXPECT_EQ(PictureRotation(90, false, O::kLandscapeRight), 0);
+  EXPECT_EQ(PictureRotation(90, false, O::kLandscapeLeft), 180);
   EXPECT_EQ(PictureRotation(90, false, O::kPortraitDown), 270);
+  // As camera_android has it: a back camera of sensor orientation 90 (a
+  // rotation of 270) in landscapeLeft needs no turn.
+  EXPECT_EQ(PictureRotation(270, false, O::kLandscapeLeft), 0);
   // A front camera faces the other way.
-  EXPECT_EQ(PictureRotation(270, true, O::kLandscapeLeft), 0);
-  EXPECT_EQ(PictureRotation(270, true, O::kLandscapeRight), 180);
+  EXPECT_EQ(PictureRotation(90, true, O::kLandscapeLeft), 0);
+  EXPECT_EQ(PictureRotation(90, true, O::kLandscapeRight), 180);
   EXPECT_EQ(PictureRotation(0, true, O::kPortraitUp), 0);
   // The platform interface's sensor orientation turns the other way.
   EXPECT_EQ(SensorOrientation(90), 270);
@@ -150,10 +165,11 @@ TEST(Orientation, TurnsPicturesForTheDevice) {
 
 TEST(Orientation, ReadsTheSensorProxy) {
   EXPECT_EQ(ParseSensorOrientation("normal"), DeviceOrientation::kPortraitUp);
+  // Its left edge up: the device turned a quarter clockwise.
   EXPECT_EQ(ParseSensorOrientation("left-up"),
-            DeviceOrientation::kLandscapeLeft);
-  EXPECT_EQ(ParseSensorOrientation("right-up"),
             DeviceOrientation::kLandscapeRight);
+  EXPECT_EQ(ParseSensorOrientation("right-up"),
+            DeviceOrientation::kLandscapeLeft);
   EXPECT_EQ(ParseSensorOrientation("bottom-up"),
             DeviceOrientation::kPortraitDown);
   EXPECT_FALSE(ParseSensorOrientation("undefined"));
