@@ -17,10 +17,14 @@
 #include "camera_plugin.h"
 
 #include <memory>
+#include <mutex>
+#include <vector>
 
-#include <libcamera/libcamera.h>
+#include <flutter/standard_method_codec.h>
+#include <ihs/platform_view.h>
 
 #include "camera_context.h"
+#include "libcamera_still.h"
 
 #include "plugins/common/common.h"
 
@@ -28,27 +32,52 @@ using namespace plugin_common;
 
 namespace camera_plugin {
 
-// TODO static constexpr char kKeyMaxVideoDuration[] = "maxVideoDuration";
+namespace {
 
-// TODO static constexpr char kResolutionPresetValueLow[] = "low";
-// TODO static constexpr char kResolutionPresetValueMedium[] = "medium";
-// TODO static constexpr char kResolutionPresetValueHigh[] = "high";
-// TODO static constexpr char kResolutionPresetValueVeryHigh[] = "veryHigh";
-// TODO static constexpr char kResolutionPresetValueUltraHigh[] = "ultraHigh";
-// TODO static constexpr char kResolutionPresetValueMax[] = "max";
+std::vector<std::shared_ptr<CameraContext>> g_cameras;
 
-static std::unique_ptr<libcamera::CameraManager> g_camera_manager;
-static std::vector<std::shared_ptr<CameraContext>> g_cameras;
+// The plugin tasks are run for, and the tasks waiting.
+std::mutex g_tasks_mutex;
+CameraPlugin* g_plugin{};
+std::vector<std::function<void()>> g_tasks;
+
+// Whether work can be handed back to this thread later.  It cannot with a
+// shell that predates the call.
+bool CanPostToPlatformThread() {
+  return ihs_pv_post_platform_task != nullptr &&
+         ihs_pv_is_platform_thread != nullptr &&
+         ihs_pv_is_platform_thread() == 1;
+}
 
 // The camera a camera id names, or null: for an id that was never handed out
 // and for one that was disposed.  An id is its slot's index plus one, and a
 // slot is kept once its camera is gone so that later ids stay put.
-static std::shared_ptr<CameraContext> FindCamera(const int32_t camera_id) {
+std::shared_ptr<CameraContext> FindCamera(const int32_t camera_id) {
   if (camera_id < 1 || static_cast<size_t>(camera_id) > g_cameras.size()) {
     return nullptr;
   }
   return g_cameras[static_cast<size_t>(camera_id) - 1];
 }
+
+// The int32 |key| of |args|, or 0.
+int32_t IntArg(const flutter::EncodableMap& args, const char* key) {
+  const auto it = args.find(flutter::EncodableValue(key));
+  if (it != args.end() && std::holds_alternative<int32_t>(it->second)) {
+    return std::get<int32_t>(it->second);
+  }
+  return 0;
+}
+
+// The string |key| of |args|, or empty.
+std::string StringArg(const flutter::EncodableMap& args, const char* key) {
+  const auto it = args.find(flutter::EncodableValue(key));
+  if (it != args.end() && std::holds_alternative<std::string>(it->second)) {
+    return std::get<std::string>(it->second);
+  }
+  return {};
+}
+
+}  // namespace
 
 // Says so rather than let an app take it that a file was saved.
 static FlutterError RecordingNotImplemented() {
@@ -66,93 +95,98 @@ void CameraPlugin::RegisterWithRegistrar(flutter::PluginRegistrar* registrar) {
 
 CameraPlugin::CameraPlugin(flutter::PluginRegistrar* plugin_registrar,
                            flutter::BinaryMessenger* messenger)
-    : registrar_(plugin_registrar), messenger_(messenger) {
-  g_camera_manager = std::make_unique<libcamera::CameraManager>();
-  g_camera_manager->cameraAdded.connect(this, &CameraPlugin::camera_added);
-  g_camera_manager->cameraRemoved.connect(this, &CameraPlugin::camera_removed);
-
-  ihs::log::debug("[camera_plugin] libcamera {}",
-                  libcamera::CameraManager::version());
-
-  if (const auto res = g_camera_manager->start(); res != 0) {
-    ihs::log::critical("Failed to start camera manager: {}", strerror(-res));
+    : registrar_(plugin_registrar),
+      messenger_(messenger),
+      flash_(FlashLed::Find()) {
+  if (!StillCameras::Get().Start()) {
+    ihs::log::critical("[camera_plugin] libcamera did not start");
+  }
+  device_channel_ = std::make_unique<flutter::MethodChannel<>>(
+      messenger_, "flutter.io/cameraPlugin/device",
+      &flutter::StandardMethodCodec::GetInstance());
+  {
+    const std::lock_guard lock(g_tasks_mutex);
+    g_plugin = this;
+  }
+  // Tasks can be posted from any thread; whether they can be waited for is
+  // asked where it matters.
+  if (ihs_pv_post_platform_task != nullptr) {
+    orientation_watcher_ = std::make_unique<DeviceOrientationWatcher>(
+        [](const DeviceOrientation orientation) {
+          Post([orientation] {
+            if (g_plugin != nullptr) {
+              g_plugin->OnDeviceOrientation(orientation);
+            }
+          });
+        });
   }
 }
 
 CameraPlugin::~CameraPlugin() {
+  {
+    const std::lock_guard lock(g_tasks_mutex);
+    g_plugin = nullptr;
+    g_tasks.clear();
+  }
+  orientation_watcher_.reset();
   // The cameras are released while their manager still runs.
   g_cameras.clear();
-  g_camera_manager->stop();
+  StillCameras::Get().Stop();
 }
 
-void CameraPlugin::camera_added(const std::shared_ptr<libcamera::Camera>& cam) {
-  ihs::log::debug("[camera_plugin] Camera added: {}", cam->id());
-}
-
-void CameraPlugin::camera_removed(
-    const std::shared_ptr<libcamera::Camera>& cam) {
-  ihs::log::debug("[camera_plugin] Camera removed: {}", cam->id());
-  for (const auto& camera : g_cameras) {
-    if (camera && camera->getCameraId() == cam->id()) {
-      switch (camera->getCameraState()) {
-        case CameraContext::CAM_STATE_RUNNING:
-          cam->stop();
-        case CameraContext::CAM_STATE_ACQUIRED:
-        case CameraContext::CAM_STATE_CONFIGURED:
-          cam->release();
-          break;
-        default:
-          break;
-      }
+// static
+void CameraPlugin::Post(std::function<void()> task) {
+  {
+    const std::lock_guard lock(g_tasks_mutex);
+    if (g_plugin == nullptr) {
+      return;
     }
+    g_tasks.push_back(std::move(task));
+  }
+  ihs_pv_post_platform_task(&CameraPlugin::RunTasks, nullptr);
+}
+
+// static
+void CameraPlugin::RunTasks(void* /* user_data */) {
+  std::vector<std::function<void()>> tasks;
+  {
+    const std::lock_guard lock(g_tasks_mutex);
+    tasks.swap(g_tasks);
+  }
+  for (auto& task : tasks) {
+    task();
   }
 }
 
-std::string CameraPlugin::get_camera_lens_facing(
-    const std::shared_ptr<libcamera::Camera>& camera) {
-  const libcamera::ControlList& props = camera->properties();
-  std::string lensFacing;
-
-  // If location is specified use it, otherwise select external
-  if (const auto& location = props.get(libcamera::properties::Location)) {
-    switch (*location) {
-      case libcamera::properties::CameraLocationFront:
-        lensFacing = "front";
-        break;
-      case libcamera::properties::CameraLocationBack:
-        lensFacing = "back";
-        break;
-      case libcamera::properties::CameraLocationExternal:
-        lensFacing = "external";
-        break;
-      default:;
-    }
-  } else {
-    lensFacing = "external";
+void CameraPlugin::OnDeviceOrientation(const DeviceOrientation orientation) {
+  ihs::log::debug("[camera_plugin] accelerometer: {}",
+                  DeviceOrientationName(orientation));
+  if (orientation == device_orientation_) {
+    return;
   }
-  return lensFacing;
+  device_orientation_ = orientation;
+  ihs::log::debug("[camera_plugin] device orientation: {}",
+                  DeviceOrientationName(orientation));
+  device_channel_->InvokeMethod(
+      "orientation_changed",
+      std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
+          {flutter::EncodableValue("orientation"),
+           flutter::EncodableValue(DeviceOrientationName(orientation))}}));
 }
 
 void CameraPlugin::availableCameras(
     const std::function<void(ErrorOr<flutter::EncodableList> reply)> result) {
-  ihs::log::debug("[camera_plugin] availableCameras:");
-
-  const auto cameras = g_camera_manager->cameras();
   flutter::EncodableList list;
-  for (auto const& camera : cameras) {
-    std::string id = camera->id();
-    std::string lensFacing = get_camera_lens_facing(camera);
-    int64_t sensorOrientation = 0;
-    ihs::log::debug("\tid: {}", id);
-    ihs::log::debug("\tlensFacing: {}", lensFacing);
-    ihs::log::debug("\tsensorOrientation: {}", sensorOrientation);
-    list.emplace_back(
-        flutter::EncodableMap{{flutter::EncodableValue("name"),
-                               flutter::EncodableValue(std::move(id))},
-                              {flutter::EncodableValue("lensFacing"),
-                               flutter::EncodableValue(std::move(lensFacing))},
-                              {flutter::EncodableValue("sensorOrientation"),
-                               flutter::EncodableValue(sensorOrientation)}});
+  for (const StillCameraInfo& camera : StillCameras::Get().List()) {
+    const int64_t sensor_orientation = SensorOrientation(camera.rotation);
+    ihs::log::debug("[camera_plugin] camera {}: {}, sensor orientation {}",
+                    camera.id, camera.lens_facing, sensor_orientation);
+    list.emplace_back(flutter::EncodableMap{
+        {flutter::EncodableValue("name"), flutter::EncodableValue(camera.id)},
+        {flutter::EncodableValue("lensFacing"),
+         flutter::EncodableValue(camera.lens_facing)},
+        {flutter::EncodableValue("sensorOrientation"),
+         flutter::EncodableValue(sensor_orientation)}});
   }
   result(ErrorOr(list));
 }
@@ -160,45 +194,30 @@ void CameraPlugin::availableCameras(
 void CameraPlugin::create(
     const flutter::EncodableMap& args,
     const std::function<void(ErrorOr<flutter::EncodableMap> reply)> result) {
-  ihs::log::debug("[camera_plugin] create:");
   Encodable::PrintFlutterEncodableMap("create", args);
+  const std::string camera_name = StringArg(args, "cameraName");
+  const std::string resolution_preset = StringArg(args, "resolutionPreset");
 
-  // method arguments
-  std::string cameraName;
-  std::string resolutionPreset;
-  int64_t fps = 0;
-  int64_t videoBitrate = 0;
-  int64_t audioBitrate = 0;
-  bool enableAudio{};
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraName" && std::holds_alternative<std::string>(snd)) {
-      cameraName = std::get<std::string>(snd);
-    } else if (key == "resolutionPreset" &&
-               std::holds_alternative<std::string>(snd)) {
-      resolutionPreset = std::get<std::string>(snd);
-    } else if (key == "fps" && std::holds_alternative<int64_t>(snd)) {
-      fps = std::get<int64_t>(snd);
-    } else if (key == "videoBitrate" && std::holds_alternative<int64_t>(snd)) {
-      videoBitrate = std::get<int64_t>(snd);
-    } else if (key == "audioBitrate" && std::holds_alternative<int64_t>(snd)) {
-      audioBitrate = std::get<int64_t>(snd);
-    } else if (key == "enableAudio" && std::holds_alternative<bool>(snd)) {
-      enableAudio = std::get<bool>(snd);
-    }
-  }
-  // Create Camera instance
-  auto device = g_camera_manager->get(cameraName);
-  if (!device) {
+  const auto info = StillCameras::Get().Find(camera_name);
+  if (!info) {
     result(ErrorOr<flutter::EncodableMap>(
         FlutterError("camera_not_found", "No camera by this name.")));
     return;
   }
-  auto camera = std::make_shared<CameraContext>(cameraName, resolutionPreset,
-                                                fps, videoBitrate, audioBitrate,
-                                                enableAudio, std::move(device));
-  g_cameras.emplace_back(std::move(camera));
+  std::string error;
+  auto still = StillCamera::Open(camera_name, &error);
+  if (!still) {
+    result(ErrorOr<flutter::EncodableMap>(
+        FlutterError("camera_access_denied", error)));
+    return;
+  }
+  // The flash faces the way the back cameras do.
+  std::optional<FlashLed> flash;
+  if (info->lens_facing == "back") {
+    flash = flash_;
+  }
+  g_cameras.emplace_back(std::make_shared<CameraContext>(
+      *info, std::move(still), resolution_preset, std::move(flash)));
 
   auto map = flutter::EncodableMap();
   map[flutter::EncodableValue("cameraId")] =
@@ -209,46 +228,58 @@ void CameraPlugin::create(
 void CameraPlugin::initialize(
     const flutter::EncodableMap& args,
     const std::function<void(ErrorOr<std::string> reply)> result) {
-  // method arguments
-  int32_t cameraId = 0;
-  std::string imageFormatGroup;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    } else if (key == "imageFormatGroup" &&
-               std::holds_alternative<std::string>(snd)) {
-      imageFormatGroup = std::get<std::string>(snd);
-    }
-  }
-
-  // Initialize Camera
-  const auto camera = FindCamera(cameraId);
+  const int32_t camera_id = IntArg(args, "cameraId");
+  const std::string image_format_group = StringArg(args, "imageFormatGroup");
+  const auto camera = FindCamera(camera_id);
   if (!camera) {
     result(ErrorOr<std::string>(
         FlutterError("camera_not_found", "No camera for this camera id.")));
     return;
   }
-  const auto id = camera->getCameraId();
-  auto device = g_camera_manager->get(id);
-  if (!device) {
-    // Unplugged since it was created.
-    result(ErrorOr<std::string>(
-        FlutterError("camera_not_found", "No camera for this camera id.")));
-    return;
-  }
-  camera->setCamera(std::move(device));
   const auto channel_name =
-      camera->Initialize(registrar_, cameraId, imageFormatGroup);
+      camera->Initialize(registrar_, camera_id, image_format_group);
   result(ErrorOr(channel_name));
 }
 
 void CameraPlugin::takePicture(
-    const flutter::EncodableMap& /* args */,
+    const flutter::EncodableMap& args,
     const std::function<void(ErrorOr<std::string> reply)> result) {
-  result(ErrorOr<std::string>(
-      FlutterError("not_implemented", "Taking a picture is not implemented.")));
+  const auto camera = FindCamera(IntArg(args, "cameraId"));
+  if (!camera) {
+    result(ErrorOr<std::string>(
+        FlutterError("camera_not_found", "No camera for this camera id.")));
+    return;
+  }
+  const bool async = CanPostToPlatformThread();
+  // Without a way back to this thread, the outcome is waited for here.
+  auto outcome = std::make_shared<CameraContext::PictureResult>();
+  auto finish = [result](const CameraContext::PictureResult& picture) {
+    if (picture.path) {
+      result(ErrorOr(*picture.path));
+    } else {
+      result(
+          ErrorOr<std::string>(FlutterError("capture_failed", picture.error)));
+    }
+  };
+  std::string error;
+  const bool started = camera->TakePicture(
+      device_orientation_,
+      [async, outcome, finish](CameraContext::PictureResult picture) {
+        if (async) {
+          Post([finish, picture = std::move(picture)] { finish(picture); });
+        } else {
+          *outcome = std::move(picture);
+        }
+      },
+      &error);
+  if (!started) {
+    result(ErrorOr<std::string>(FlutterError("capture_already_active", error)));
+    return;
+  }
+  if (!async) {
+    camera->WaitForPicture();
+    finish(*outcome);
+  }
 }
 
 void CameraPlugin::startVideoRecording(
@@ -313,65 +344,55 @@ void CameraPlugin::resumePreview(
 void CameraPlugin::lockCaptureOrientation(
     const flutter::EncodableMap& args,
     const std::function<void(ErrorOr<std::string>)> result) {
-  // method arguments
-  int32_t cameraId = 0;
-  std::string orientation;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    } else if (key == "orientation" &&
-               std::holds_alternative<std::string>(snd)) {
-      orientation = std::get<std::string>(snd);
-    }
+  const auto camera = FindCamera(IntArg(args, "cameraId"));
+  if (!camera) {
+    result(ErrorOr<std::string>(
+        FlutterError("camera_not_found", "No camera for this camera id.")));
+    return;
   }
-  (void)cameraId;
-  IHS_DEBUG(
-      "[camera_plugin] lockCaptureOrientation: camera_id: {}, orientation: {}",
-      cameraId, orientation);
-  result(ErrorOr(orientation));
+  const std::string name = StringArg(args, "orientation");
+  const auto orientation = ParseDeviceOrientation(name);
+  if (!orientation) {
+    result(ErrorOr<std::string>(FlutterError(
+        "invalid_orientation", "Not a device orientation: " + name)));
+    return;
+  }
+  camera->LockCaptureOrientation(*orientation);
+  result(ErrorOr(name));
 }
 
 void CameraPlugin::unlockCaptureOrientation(
     const flutter::EncodableMap& args,
     const std::function<void(ErrorOr<std::string>)> result) {
-  // method arguments
-  int32_t cameraId = 0;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    }
+  const auto camera = FindCamera(IntArg(args, "cameraId"));
+  if (!camera) {
+    result(ErrorOr<std::string>(
+        FlutterError("camera_not_found", "No camera for this camera id.")));
+    return;
   }
-  (void)cameraId;
-  IHS_DEBUG("[camera_plugin] unlockCaptureOrientation: camera_id: {}",
-            cameraId);
-  const std::string res;
-  result(ErrorOr(res));
+  camera->UnlockCaptureOrientation();
+  result(ErrorOr(std::string()));
 }
 
 void CameraPlugin::setFlashMode(
     const flutter::EncodableMap& args,
     const std::function<void(std::optional<FlutterError> reply)> result) {
-  // method arguments
-  int32_t cameraId = 0;
-  std::string mode;
-
-  for (const auto& [fst, snd] : args) {
-    if (auto key = std::get<std::string>(fst);
-        key == "cameraId" && std::holds_alternative<int32_t>(snd)) {
-      cameraId = std::get<int32_t>(snd);
-    } else if (key == "mode" && std::holds_alternative<std::string>(snd)) {
-      mode = std::get<std::string>(snd);
-    }
+  const auto camera = FindCamera(IntArg(args, "cameraId"));
+  if (!camera) {
+    result(FlutterError("camera_not_found", "No camera for this camera id."));
+    return;
   }
-  (void)cameraId;
-  (void)mode;
-  IHS_DEBUG("[camera_plugin] setFlashMode: camera_id: {}, orientation: {}",
-            cameraId, mode);
-
+  const std::string name = StringArg(args, "mode");
+  const auto mode = ParseFlashMode(name);
+  if (!mode) {
+    result(FlutterError("setFlashModeFailed", "Not a flash mode: " + name));
+    return;
+  }
+  std::string error;
+  if (!camera->SetFlashMode(*mode, &error)) {
+    result(FlutterError("setFlashModeFailed", error));
+    return;
+  }
   result(std::nullopt);
 }
 

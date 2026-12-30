@@ -16,69 +16,94 @@
 
 #include "camera_context.h"
 
+#include <cerrno>
+#include <cstring>
 #include <memory>
-#include <sstream>
-
-#include <flutter/event_channel.h>
-#include <flutter/event_stream_handler_functions.h>
-#include <flutter/standard_message_codec.h>
-
-#include <libcamera/control_ids.h>
-#include <libcamera/property_ids.h>
-
 #include <utility>
 
+#include <flutter/standard_message_codec.h>
+
 #include <plugins/common/common.h>
+#include <plugins/common/glib/user_files.h>
 
 namespace camera_plugin {
 
 using namespace plugin_common;
 
-CameraContext::CameraContext(std::string cameraName,
-                             std::string resolutionPreset,
-                             const int64_t fps,
-                             const int64_t videoBitrate,
-                             const int64_t audioBitrate,
-                             const bool enableAudio,
-                             std::shared_ptr<libcamera::Camera> camera)
-    : mCameraName(std::move(cameraName)),
-      mResolutionPreset(std::move(resolutionPreset)),
-      mFps(fps),
-      mVideoBitrate(videoBitrate),
-      mAudioBitrate(audioBitrate),
-      mEnableAudio(enableAudio),
-      mCamera(std::move(camera)),
-      mPreview() {
-  ihs::log::debug("[camera_plugin]");
-  ihs::log::debug("\tcameraName: [{}]", mCameraName);
-  ihs::log::debug("\tresolutionPreset: [{}]", mResolutionPreset);
-  ihs::log::debug("\tfps: [{}]", mFps);
-  ihs::log::debug("\tvideoBitrate: [{}]", mVideoBitrate);
-  ihs::log::debug("\taudioBitrate: [{}]", mAudioBitrate);
-  ihs::log::debug("\tenableAudio: [{}]", mEnableAudio);
-  mCameraState = CAM_STATE_AVAILABLE;
-  if (auto res = mCamera->acquire(); res == 0) {
-    if (mCameraState == CAM_STATE_AVAILABLE) {
-      mCameraState = CAM_STATE_ACQUIRED;
-    }
+namespace {
+
+// Frames to run at least before a picture with the flash on: exposure has
+// to come down from where it was without it.
+constexpr int kFlashMinFrames = 20;
+// A picture darker than this, in mean luma, is taken again with the flash in
+// auto mode.
+constexpr double kDarkLuma = 50.0;
+constexpr int kJpegQuality = 90;
+
+// The size asked for at each resolution preset; libcamera takes the nearest
+// the camera has.
+StillOptions PresetOptions(const std::string& preset) {
+  StillOptions options;
+  if (preset == "low") {
+    options.width = 320;
+    options.height = 240;
+  } else if (preset == "medium") {
+    options.width = 640;
+    options.height = 480;
+  } else if (preset == "veryHigh") {
+    options.width = 1920;
+    options.height = 1080;
+  } else if (preset == "ultraHigh" || preset == "max") {
+    options.width = 3840;
+    options.height = 2160;
   } else {
-    ihs::log::error("[camera_plugin] Failed to acquire camera: {}", res);
+    // "high", and the default.
+    options.width = 1280;
+    options.height = 720;
   }
+  return options;
+}
 
-  ihs::log::debug("[camera_plugin] Controls:");
-  for (const auto& [id, info] : mCamera->controls()) {
-    ihs::log::debug("\t[{}] {}", id->name(), info.toString());
-  }
+}  // namespace
 
-  ihs::log::debug("[camera_plugin] Properties:");
-  for (const auto& [key, value] : mCamera->properties()) {
-    const auto* id = libcamera::properties::properties.at(key);
-    ihs::log::debug("\t[{}] {}", id->name(), value.toString());
+std::optional<FlashMode> ParseFlashMode(const std::string& name) {
+  if (name == "off") {
+    return FlashMode::kOff;
   }
+  if (name == "auto") {
+    return FlashMode::kAuto;
+  }
+  if (name == "always") {
+    return FlashMode::kAlways;
+  }
+  if (name == "torch") {
+    return FlashMode::kTorch;
+  }
+  return std::nullopt;
+}
+
+CameraContext::CameraContext(StillCameraInfo info,
+                             std::unique_ptr<StillCamera> still,
+                             const std::string& resolution_preset,
+                             std::optional<FlashLed> flash)
+    : info_(std::move(info)),
+      still_(std::move(still)),
+      options_(PresetOptions(resolution_preset)),
+      flash_(std::move(flash)) {
+  ihs::log::debug(
+      "[camera_plugin] camera {}: {}, rotation {}, {}x{}{}", info_.id,
+      info_.lens_facing, info_.rotation, options_.width, options_.height,
+      flash_ ? ", flash " + flash_->path().string() : std::string());
 }
 
 CameraContext::~CameraContext() {
   IHS_DEBUG("[camera_plugin] ~CameraContext()");
+  if (capture_thread_.joinable()) {
+    capture_thread_.join();
+  }
+  if (flash_ && flash_mode_ == FlashMode::kTorch) {
+    flash_->Set(false);
+  }
   // The preview texture: its GL objects and its registration.
   if (texture_registrar_ != nullptr) {
     if (mPreview.textureId != 0 || mPreview.framebuffer != 0) {
@@ -93,14 +118,110 @@ CameraContext::~CameraContext() {
       texture_registrar_->UnregisterTexture(mPreview.registeredTextureId);
     }
   }
-  if (mCamera) {
-    mCamera->release();
-  }
-  mCameraState = CAM_STATE_AVAILABLE;
 }
 
-void CameraContext::setCamera(std::shared_ptr<libcamera::Camera> camera) {
-  mCamera = std::move(camera);
+bool CameraContext::SetFlashMode(const FlashMode mode, std::string* error) {
+  if (!flash_ && mode != FlashMode::kOff) {
+    *error = "This camera has no flash.";
+    return false;
+  }
+  if (flash_ && !flash_->Set(mode == FlashMode::kTorch)) {
+    *error = "The flash LED could not be set.";
+    return false;
+  }
+  flash_mode_ = mode;
+  return true;
+}
+
+bool CameraContext::TakePicture(const DeviceOrientation device,
+                                PictureDone done,
+                                std::string* error) {
+  if (capturing_.exchange(true)) {
+    *error = "A picture is being taken already.";
+    return false;
+  }
+  if (capture_thread_.joinable()) {
+    capture_thread_.join();
+  }
+  const int rotation =
+      PictureRotation(info_.rotation, info_.lens_facing == "front",
+                      locked_orientation_.value_or(device));
+  capture_thread_ =
+      std::thread([this, rotation, mode = flash_mode_, done = std::move(done)] {
+        PictureResult result = Capture(rotation, mode);
+        capturing_ = false;
+        done(std::move(result));
+      });
+  return true;
+}
+
+CameraContext::PictureResult CameraContext::Capture(const int rotation,
+                                                    const FlashMode mode) {
+  PictureResult result;
+  std::optional<StillFrame> frame;
+  if (mode == FlashMode::kAlways && flash_) {
+    StillOptions lit = options_;
+    lit.min_frames = std::max(lit.min_frames, kFlashMinFrames);
+    flash_->Set(true);
+    frame = still_->Capture(lit, &result.error);
+    flash_->Set(false);
+  } else {
+    frame = still_->Capture(options_, &result.error);
+    if (frame && mode == FlashMode::kAuto && flash_) {
+      const double luma = LumaMean(*frame);
+      if (luma < kDarkLuma) {
+        ihs::log::debug("[camera_plugin] dark ({:.1f}): again with the flash",
+                        luma);
+        StillOptions lit = options_;
+        lit.min_frames = std::max(lit.min_frames, kFlashMinFrames);
+        flash_->Set(true);
+        std::string lit_error;
+        if (auto again = still_->Capture(lit, &lit_error)) {
+          frame = std::move(again);
+        } else {
+          ihs::log::warn("[camera_plugin] picture with the flash: {}",
+                         lit_error);
+        }
+        flash_->Set(false);
+      }
+    }
+  }
+  if (!frame) {
+    return result;
+  }
+
+  const auto directory =
+      plugin_common_glib::UserDirectory(G_USER_DIRECTORY_PICTURES);
+  std::error_code file_error;
+  auto file = plugin_common_glib::CreateUserFile(
+      directory, "PhotoCapture_" + TimeTools::GetCurrentTimeString(), "jpg",
+      file_error);
+  if (!file) {
+    result.error = "Cannot create a file in " + directory.string() + ": " +
+                   file_error.message();
+    return result;
+  }
+  std::FILE* out = fdopen(file->fd(), "wb");
+  if (out == nullptr) {
+    result.error = std::string("fdopen: ") + std::strerror(errno);
+    file->Discard();
+    return result;
+  }
+  file->Release();  // |out| owns the descriptor now.
+  bool saved =
+      WritePictureJpeg(out, *frame, rotation, kJpegQuality, &result.error);
+  if (std::fclose(out) != 0 && saved) {
+    saved = false;
+    result.error = "The picture could not be written.";
+  }
+  if (!saved) {
+    file->Discard();
+    return result;
+  }
+  ihs::log::debug("[camera_plugin] picture {}x{}, turned {}, saved to {}",
+                  frame->width, frame->height, rotation, file->path().string());
+  result.path = file->path().string();
+  return result;
 }
 
 std::string CameraContext::Initialize(
@@ -189,8 +310,6 @@ std::string CameraContext::Initialize(
   } else {
     texture_registrar_->MarkTextureFrameAvailable(mPreview.registeredTextureId);
   }
-
-  auto props = mCamera->properties();
 
   const std::string exposure_mode("auto");
   constexpr bool exposure_point_supported{};

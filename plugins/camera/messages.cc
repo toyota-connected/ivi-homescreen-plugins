@@ -51,9 +51,9 @@ void CameraApi::SetUp(flutter::BinaryMessenger* binary_messenger,
   const auto channel = std::make_unique<flutter::MethodChannel<>>(
       binary_messenger, "plugins.flutter.io/camera", &GetCodec());
   if (api != nullptr) {
-    channel->SetMethodCallHandler([api](const MethodCall<>& methodCall,
-                                        const std::unique_ptr<MethodResult<>>&
-                                            result) {
+    channel->SetMethodCallHandler([api](
+                                      const MethodCall<>& methodCall,
+                                      std::unique_ptr<MethodResult<>> result) {
       if (methodCall.method_name() == "availableCameras") {
         try {
           api->availableCameras(
@@ -104,8 +104,10 @@ void CameraApi::SetUp(flutter::BinaryMessenger* binary_messenger,
           result->Error("argument_error", "Expected map arguments");
           return;
         }
+        // Answered later, from another task: the reply is kept until then.
         api->takePicture(
-            *args, [reply = result.get()](ErrorOr<std::string>&& output) {
+            *args, [reply = std::shared_ptr<MethodResult<>>(std::move(result))](
+                       ErrorOr<std::string>&& output) {
               if (output.has_error()) {
                 reply->Error(output.error().code(), output.error().message(),
                              output.error().details());
