@@ -85,9 +85,12 @@ std::optional<Control> ReadControl(const spa_pod* prop_info) {
       return std::nullopt;
     }
     control.kind = Control::Kind::kMenu;
-    const spa_pod* item = nullptr;
-    SPA_POD_STRUCT_FOREACH(
-        reinterpret_cast<const spa_pod_struct*>(&labels->value), item) {
+    // Walked by hand: older SPA headers' SPA_POD_STRUCT_FOREACH is not C++.
+    const void* body = SPA_POD_BODY_CONST(&labels->value);
+    const uint32_t size = SPA_POD_BODY_SIZE(&labels->value);
+    for (const auto* item = static_cast<const spa_pod*>(body);
+         spa_pod_is_inside(body, size, item);
+         item = static_cast<const spa_pod*>(spa_pod_next(item))) {
       int32_t value = 0;
       if (spa_pod_get_int(item, &value) == 0) {
         control.menu.push_back(value);
