@@ -102,16 +102,20 @@ class camera_stream {
   // returns its path, or nullopt, after logging, if it could not be saved.
   // It is turned |rotation| degrees counterclockwise first: 0, 90, 180 or 270.
   [[nodiscard]] std::optional<std::string> takePicture(int rotation) const;
-  // Takes a picture with |light| called with true before it and with false
-  // after, once the exposure has settled with it; if |only_if_dark|, without
-  // where there is light enough.  The frames go on meanwhile, so this
-  // returns at once, and |done| gets what takePicture gives, on a thread of
-  // its own.  Stop() ends it, with no picture.  One at a time.
-  void takeFlashPicture(bool only_if_dark,
-                        int rotation,
-                        std::function<void(bool on)> light,
-                        std::function<void(std::optional<std::string>)> done);
-  [[nodiscard]] bool taking_flash_picture() const { return flash_busy_; }
+  // kAuto lights it where it is dark.
+  enum class Flash { kOff, kAuto, kAlways };
+  // Takes a picture once the exposure has settled.  With the flash, |light| is
+  // called with true before and with false after.  The frames go on meanwhile,
+  // so this returns at once, and |done| gets what takePicture gives, on a
+  // thread of its own.  Stop() ends it, with no picture.  One at a time.
+  void takeSettledPicture(Flash flash,
+                          int rotation,
+                          std::function<void(bool on)> light,
+                          std::function<void(std::optional<std::string>)> done);
+  [[nodiscard]] bool taking_picture() const { return picture_busy_; }
+  // Whether the exposure has settled since the stream started, or was waited
+  // for: a picture without the flash need not wait.
+  [[nodiscard]] bool exposed() const { return exposed_; }
 
   // A picture for the image stream, in I420.
   struct I420Frame {
@@ -192,20 +196,22 @@ class camera_stream {
   // the last one's mean luma: empty if none came, or on Stop().
   std::optional<double> WaitForExposure(int least);
   void AddLuma(double luma);
-  std::optional<std::string> FlashPicture(
-      bool only_if_dark,
+  // As exposed() tells.  HandleProcess measures the frames until then.
+  std::atomic<bool> exposed_{false};
+  std::optional<std::string> SettledPicture(
+      Flash flash,
       int rotation,
       const std::function<void(bool on)>& light);
-  // Ends a flash picture under way, and waits for its thread.
-  void EndFlashPicture();
-  std::thread flash_thread_;
-  std::atomic<bool> flash_busy_{false};
+  // Ends such a picture under way, and waits for its thread.
+  void EndPicture();
+  std::thread picture_thread_;
+  std::atomic<bool> picture_busy_{false};
   // Whether HandleProcess is to measure the frames.
   std::atomic<bool> measuring_{false};
   std::mutex luma_mutex_;
   std::condition_variable luma_changed_;
   // Under |luma_mutex_|.
-  bool flash_ended_{false};
+  bool picture_ended_{false};
   plugin_common_camera::ExposureSettler settler_;
   int measured_{};
   double luma_{};

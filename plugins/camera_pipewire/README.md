@@ -58,6 +58,8 @@ images from one camera at a time.
   accelerometer.  An external camera's pictures are turned only by a lock.
   On a device whose cameras are not mounted sideways, `landscapeRight` is no
   turn, as `camera_linux` always reports it.
+- Lets a picture wait, 4 seconds at most, until the exposure has settled after
+  the camera was opened.
 - Lights a flash LED for back cameras: `torch` until it is turned off, `always`
   for each picture, once the exposure has settled with it, and `auto` when
   the preview is dark.  PipeWire does not give the sensor's gain, so dark is

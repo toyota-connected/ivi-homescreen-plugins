@@ -469,7 +469,7 @@ bool camera_stream::Start(const std::string& camera_id) {
 // Stop capturing
 //------------------------------------------------------------------------------
 void camera_stream::Stop() {
-  EndFlashPicture();
+  EndPicture();
   if (!pw_stream_) {
     return;  // already stopped
   }
@@ -837,7 +837,7 @@ void camera_stream::HandleProcess() {
         textures->MarkTextureFrameAvailable(texture_id_);
       }
     }
-    if (drawn && measuring_) {
+    if (drawn && (measuring_ || !exposed_)) {
       const auto columns = static_cast<uint32_t>(width_);
       const auto rows = static_cast<uint32_t>(height_);
       if (nv12) {
@@ -1122,6 +1122,8 @@ std::optional<std::string> camera_stream::takePicture(
 // Frames with the flash on before the exposure may be taken as settled: those
 // under way when it was lit come first.
 constexpr int kFlashMinFrames = 20;
+// The same for a stream that has just started.
+constexpr int kStartMinFrames = 10;
 // How long exposure may take to settle.  The picture is taken anyway then.
 constexpr std::chrono::seconds kExposureWait{4};
 
@@ -1130,6 +1132,9 @@ void camera_stream::AddLuma(const double luma) {
   settled_ = settler_.Add(luma, std::nullopt);
   luma_ = luma;
   ++measured_;
+  if (!exposed_ && settled_ && measured_ >= kStartMinFrames) {
+    exposed_ = true;
+  }
   luma_changed_.notify_all();
 }
 
@@ -1140,10 +1145,12 @@ std::optional<double> camera_stream::WaitForExposure(const int least) {
   settled_ = false;
   measuring_ = true;
   const bool settled = luma_changed_.wait_for(lock, kExposureWait, [&] {
-    return flash_ended_ || (settled_ && measured_ >= least);
+    return picture_ended_ || (settled_ && measured_ >= least);
   });
   measuring_ = false;
-  if (flash_ended_ || measured_ == 0) {
+  // Not waited for again, also when it did not settle in time.
+  exposed_ = true;
+  if (picture_ended_ || measured_ == 0) {
     return std::nullopt;
   }
   ihs::log::debug("[camera_stream] luma {:.1f} after {} frames{}", luma_,
@@ -1151,18 +1158,21 @@ std::optional<double> camera_stream::WaitForExposure(const int least) {
   return luma_;
 }
 
-std::optional<std::string> camera_stream::FlashPicture(
-    const bool only_if_dark,
+std::optional<std::string> camera_stream::SettledPicture(
+    const Flash flash,
     const int rotation,
     const std::function<void(bool on)>& light) {
   const auto ended = [this] {
     const std::lock_guard lock(luma_mutex_);
-    return flash_ended_;
+    return picture_ended_;
   };
-  bool lit = true;
-  if (only_if_dark) {
+  bool lit = flash == Flash::kAlways;
+  std::optional<double> luma;
+  if (!lit) {
+    luma = WaitForExposure(exposed_ ? 1 : kStartMinFrames);
+  }
+  if (flash == Flash::kAuto) {
     // PipeWire does not give the sensor's gain.
-    const auto luma = WaitForExposure(1);
     lit = luma && plugin_common_camera::IsDark(*luma, std::nullopt);
     ihs::log::debug("[camera_stream] {}",
                     lit ? "dark: with the flash" : "light enough: no flash");
@@ -1178,34 +1188,34 @@ std::optional<std::string> camera_stream::FlashPicture(
   return path;
 }
 
-void camera_stream::takeFlashPicture(
-    const bool only_if_dark,
+void camera_stream::takeSettledPicture(
+    const Flash flash,
     const int rotation,
     std::function<void(bool on)> light,
     std::function<void(std::optional<std::string>)> done) {
-  EndFlashPicture();
+  EndPicture();
   {
     const std::lock_guard lock(luma_mutex_);
-    flash_ended_ = false;
+    picture_ended_ = false;
   }
-  flash_busy_ = true;
-  flash_thread_ =
-      std::thread([this, only_if_dark, rotation, light = std::move(light),
+  picture_busy_ = true;
+  picture_thread_ =
+      std::thread([this, flash, rotation, light = std::move(light),
                    done = std::move(done)] {
-        auto path = FlashPicture(only_if_dark, rotation, light);
-        flash_busy_ = false;
+        auto path = SettledPicture(flash, rotation, light);
+        picture_busy_ = false;
         done(std::move(path));
       });
 }
 
-void camera_stream::EndFlashPicture() {
-  if (!flash_thread_.joinable()) {
+void camera_stream::EndPicture() {
+  if (!picture_thread_.joinable()) {
     return;
   }
   {
     const std::lock_guard lock(luma_mutex_);
-    flash_ended_ = true;
+    picture_ended_ = true;
   }
   luma_changed_.notify_all();
-  flash_thread_.join();
+  picture_thread_.join();
 }
