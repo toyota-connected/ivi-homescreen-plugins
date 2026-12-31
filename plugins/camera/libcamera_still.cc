@@ -93,6 +93,18 @@ StillCameraInfo Describe(const libcamera::Camera& camera) {
   return info;
 }
 
+// The sensor's lowest gain, or 1 where libcamera does not say.
+double MinGain(const libcamera::Camera& camera) {
+  const auto& controls = camera.controls();
+  const auto it = controls.find(&libcamera::controls::AnalogueGain);
+  if (it == controls.end() ||
+      it->second.min().type() != libcamera::ControlTypeFloat) {
+    return 1.0;
+  }
+  const double gain = it->second.min().get<float>();
+  return gain > 0.0 ? gain : 1.0;
+}
+
 }  // namespace
 
 struct StillCameras::Impl {
@@ -176,6 +188,8 @@ struct StillCamera::Impl {
   bool canceled{};
   int frames{};
   ExposureSettler settler;
+  // The sensor's lowest gain.
+  double min_gain{1.0};
   StillOptions options;
   libcamera::StreamConfiguration config;
   std::optional<StillFrame> frame;
@@ -331,6 +345,9 @@ void StillCamera::Impl::OnRequest(libcamera::Request* request) {
     ihs::log::debug("[camera_plugin] picture after {} frames{}", frames,
                     converged ? "" : ", exposure not settled");
     Copy(buffer);
+    if (frame && gain) {
+      frame->gain = static_cast<double>(*gain) / min_gain;
+    }
     done = true;
     done_cv.notify_all();
     return;
@@ -452,6 +469,7 @@ std::optional<StillFrame> StillCamera::Capture(const StillOptions& options,
       s.done = false;
       s.frames = 0;
       s.settler = {};
+      s.min_gain = MinGain(*s.camera);
       s.options = options;
       s.config = stream_config;
       s.frame.reset();

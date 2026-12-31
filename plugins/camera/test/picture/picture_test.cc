@@ -134,6 +134,17 @@ TEST(Picture, MeasuresLuma) {
   EXPECT_DOUBLE_EQ(LumaMean(StillFrame{}), 0.0);
 }
 
+TEST(Picture, IsDarkOnlyWithTheGainRaised) {
+  // As a PinePhone Pro settled in good light.
+  EXPECT_FALSE(IsDark(47.9, 1.0));
+  EXPECT_TRUE(IsDark(20.0, 16.0));
+  EXPECT_FALSE(IsDark(120.0, 16.0));
+  // Without a gain, by the brightness falling short.
+  EXPECT_TRUE(IsDark(20.0, std::nullopt));
+  EXPECT_FALSE(IsDark(47.9, std::nullopt));
+  EXPECT_FALSE(IsDark(120.0, std::nullopt));
+}
+
 TEST(Exposure, SettlesOnceBrightnessAndExposureHold) {
   ExposureSettler settler;
   // Swinging, as a PinePhone Pro's front camera does at first.
