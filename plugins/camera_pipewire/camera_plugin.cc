@@ -40,7 +40,6 @@
 
 #include "camera_controls.h"
 #include "camera_names.h"
-#include "camera_placement.h"
 #include "gl/shell_egl.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
@@ -102,6 +101,27 @@ static std::vector<CameraNode> ListCameraNodes() {
     nodes.push_back({node.id, node.name, node.description});
   }
   return nodes;
+}
+
+// Where |node|'s camera is, from its PipeWire device, and that device's API in
+// |api|, which is left as it is where there is none.
+static CameraPlacement PlaceNode(const NodeInfo& node, std::string* api) {
+  if (!node.device_id) {
+    return {};
+  }
+  const auto props =
+      pipewire_graph::instance().getDeviceProperties(*node.device_id);
+  if (!props) {
+    return {};
+  }
+  const auto value = [&props](const char* key) -> std::string_view {
+    const auto it = props->find(key);
+    return it != props->end() ? std::string_view(it->second)
+                              : std::string_view();
+  };
+  *api = value("device.api");
+  return PlaceCamera(value("api.libcamera.location"),
+                     value("api.libcamera.rotation"));
 }
 
 // Says so rather than let an app wait, or take it that a video was saved.
@@ -221,6 +241,9 @@ CameraPlugin::~CameraPlugin() {
   }
   // The streams stop on the PipeWire loop, so they go before it does.
   TextureId_CameraStream.clear();
+  while (!captures_.empty()) {
+    ForgetCapture(captures_.begin()->first);
+  }
   pipewire_graph::instance().shutdown();
 }
 
@@ -334,20 +357,8 @@ ErrorOr<flutter::EncodableList> CameraPlugin::GetCameraDescriptions() {
   }
   const std::vector<NamedCamera> named = NameCameras(cameras);
   for (size_t i = 0; i < named.size(); ++i) {
-    CameraPlacement placement;
     std::string api = "no device";
-    if (nodes[i].device_id) {
-      if (const auto props = mgr.getDeviceProperties(*nodes[i].device_id)) {
-        const auto value = [&props](const char* key) -> std::string_view {
-          const auto it = props->find(key);
-          return it != props->end() ? std::string_view(it->second)
-                                    : std::string_view();
-        };
-        placement = PlaceCamera(value("api.libcamera.location"),
-                                value("api.libcamera.rotation"));
-        api = value("device.api");
-      }
-    }
+    const CameraPlacement placement = PlaceNode(nodes[i], &api);
     ihs::log::debug("[camera_plugin] detected camera: {} (node {}, {}), {}, {}",
                     named[i].name, named[i].id, api,
                     LensDirectionName(placement.lens_direction),
@@ -502,6 +513,24 @@ void CameraPlugin::Create(
   };
   const int64_t texture_id = new_camera->texture_id();
   TextureId_CameraStream.insert({texture_id, std::move(new_camera)});
+  Capture& capture = captures_[texture_id];
+  for (const NodeInfo& info : pipewire_graph::instance().getCameraNodes()) {
+    if (std::to_string(info.id) == node) {
+      std::string api;
+      capture.placement = PlaceNode(info, &api);
+    }
+  }
+  if (capture.placement.lens_direction == LensDirection::kBack) {
+    capture.flash = plugin_common_camera::FlashLed::Find();
+  }
+  if (capture.placement.lens_direction != LensDirection::kExternal &&
+      !orientation_watcher_) {
+    orientation_watcher_ =
+        std::make_unique<plugin_common_camera::DeviceOrientationWatcher>(
+            [this](const plugin_common_camera::DeviceOrientation held) {
+              held_ = static_cast<int>(held);
+            });
+  }
   AddImageStream(texture_id, std::move(listened));
   ihs::log::debug("[camera_plugin] camera_id {}'s texture_id: {}", camera_id,
                   texture_id);
@@ -561,6 +590,7 @@ std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {
         FlutterError("disposed", "The camera was disposed of.")));
   }
   RemoveImageStream(texture_id);
+  ForgetCapture(texture_id);
   // Forget the stream, which gives its texture back.
   TextureId_CameraStream.erase(texture_id);
   return {};
@@ -571,19 +601,160 @@ void CameraPlugin::TakePicture(
     const std::function<void(ErrorOr<std::string> reply)> result) {
   ihs::log::debug("[camera_plugin] take picture for texture_id: {}",
                   texture_id);
-  const auto it = TextureId_CameraStream.find(texture_id);
-  if (it == TextureId_CameraStream.end() || !it->second) {
+  const auto stream = FindStream(texture_id);
+  if (!stream) {
     result(ErrorOr<std::string>(
         FlutterError("camera_not_found", "No camera for this texture id.")));
     return;
   }
-  auto path = it->second->takePicture();
-  if (!path) {
-    result(ErrorOr<std::string>(
+  if (stream->taking_flash_picture()) {
+    result(ErrorOr<std::string>(FlutterError(
+        "capture_in_progress", "A picture is being taken already.")));
+    return;
+  }
+  const Capture& capture = captures_[texture_id];
+  const int rotation = TurnFor(capture);
+  const FlashMode mode = *capture.flash_mode;
+  if (capture.flash && stream->showing() &&
+      (mode == FlashMode::kAuto || mode == FlashMode::kAlways)) {
+    if (CanPostToPlatformThread()) {
+      stream->takeFlashPicture(
+          mode == FlashMode::kAuto, rotation,
+          [flash = *capture.flash, now = capture.flash_mode](const bool on) {
+            // Off after the picture, unless the torch was set meanwhile.
+            flash.Set(on || *now == FlashMode::kTorch);
+          },
+          [this, result](std::optional<std::string> path) {
+            {
+              const std::lock_guard lock(pictures_mutex_);
+              pictures_.push_back({std::move(path), result});
+            }
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            ihs_pv_post_platform_task(&OnPictureTask,
+                                      reinterpret_cast<void*>(token_));
+          });
+      return;
+    }
+    ihs::log::warn(
+        "[camera_plugin] this shell cannot bring a flash picture back: taken "
+        "without the flash.");
+  }
+  Reply({stream->takePicture(rotation), result});
+}
+
+// static
+void CameraPlugin::Reply(Picture picture) {
+  if (!picture.path) {
+    picture.reply(ErrorOr<std::string>(
         FlutterError("capture_failed", "Could not save the picture.")));
     return;
   }
-  result(ErrorOr(std::move(*path)));
+  picture.reply(ErrorOr(std::move(*picture.path)));
+}
+
+// static
+void CameraPlugin::OnPictureTask(void* user_data) {
+  CameraPlugin* plugin = nullptr;
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    const auto it = g_plugins.find(reinterpret_cast<uintptr_t>(user_data));
+    if (it != g_plugins.end()) {
+      plugin = it->second;
+    }
+  }
+  // The plugin is destroyed on this thread, so it cannot go in between.
+  if (plugin) {
+    plugin->ReplyPictures();
+  }
+}
+
+void CameraPlugin::ReplyPictures() {
+  std::vector<Picture> pictures;
+  {
+    const std::lock_guard lock(pictures_mutex_);
+    pictures.swap(pictures_);
+  }
+  for (Picture& picture : pictures) {
+    Reply(std::move(picture));
+  }
+}
+
+int CameraPlugin::TurnFor(const Capture& capture) const {
+  const int held = held_;
+  return PictureTurn(
+      capture.placement, capture.locked,
+      held < 0
+          ? std::nullopt
+          : std::optional(
+                static_cast<plugin_common_camera::DeviceOrientation>(held)));
+}
+
+void CameraPlugin::ForgetCapture(const int64_t texture_id) {
+  const auto it = captures_.find(texture_id);
+  if (it == captures_.end()) {
+    return;
+  }
+  if (it->second.flash && *it->second.flash_mode == FlashMode::kTorch) {
+    it->second.flash->Set(false);
+  }
+  captures_.erase(it);
+}
+
+std::optional<FlutterError> CameraPlugin::LockCaptureOrientation(
+    const int64_t texture_id,
+    const std::string& orientation) {
+  const auto it = captures_.find(texture_id);
+  if (it == captures_.end()) {
+    return FlutterError("camera_not_found", "No camera for this texture id.");
+  }
+  const auto parsed = plugin_common_camera::ParseDeviceOrientation(orientation);
+  if (!parsed) {
+    return FlutterError("invalid_orientation",
+                        "Not a device orientation: " + orientation);
+  }
+  it->second.locked = parsed;
+  return std::nullopt;
+}
+
+std::optional<FlutterError> CameraPlugin::UnlockCaptureOrientation(
+    const int64_t texture_id) {
+  const auto it = captures_.find(texture_id);
+  if (it == captures_.end()) {
+    return FlutterError("camera_not_found", "No camera for this texture id.");
+  }
+  it->second.locked.reset();
+  return std::nullopt;
+}
+
+std::optional<FlutterError> CameraPlugin::SetFlashMode(
+    const int64_t texture_id,
+    const std::string& mode) {
+  const auto it = captures_.find(texture_id);
+  if (it == captures_.end()) {
+    return FlutterError("camera_not_found", "No camera for this texture id.");
+  }
+  FlashMode parsed = FlashMode::kOff;
+  if (mode == "auto") {
+    parsed = FlashMode::kAuto;
+  } else if (mode == "always") {
+    parsed = FlashMode::kAlways;
+  } else if (mode == "torch") {
+    parsed = FlashMode::kTorch;
+  } else if (mode != "off") {
+    return FlutterError("FLASH_ERROR", "Not a flash mode: " + mode);
+  }
+  Capture& capture = it->second;
+  if (!capture.flash) {
+    if (parsed == FlashMode::kOff) {
+      return std::nullopt;
+    }
+    return FlutterError("FLASH_ERROR", "This camera has no flash.");
+  }
+  if (!capture.flash->Set(parsed == FlashMode::kTorch)) {
+    return FlutterError("FLASH_ERROR", "The flash LED could not be set.");
+  }
+  *capture.flash_mode = parsed;
+  return std::nullopt;
 }
 
 void CameraPlugin::StartVideoRecording(

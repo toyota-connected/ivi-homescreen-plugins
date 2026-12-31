@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 #include "camera_modes.h"
 
@@ -37,6 +38,14 @@ void PictureToRgb(CameraFormat format,
                   int width,
                   int height,
                   uint8_t* rgb);
+
+// |rgb|, |width| x |height| pixels without padding, turned |rotation| degrees
+// counterclockwise: 0, 90, 180 or 270.  At 90 and 270 the result is |height|
+// wide.
+std::vector<uint8_t> TurnRgb(std::vector<uint8_t> rgb,
+                             int width,
+                             int height,
+                             int rotation);
 
 }  // namespace camera_plugin
 

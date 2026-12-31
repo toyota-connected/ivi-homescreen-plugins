@@ -251,6 +251,18 @@ class CameraApi {
   // Lets the given camera focus by itself, or keeps the focus it has.
   virtual std::optional<FlutterError> SetFocusLocked(int64_t camera_id,
                                                      bool locked) = 0;
+  // Turns the given camera's pictures as for a device held in an
+  // orientation, by the name of its DeviceOrientation, whatever way it is
+  // held.  A String rather than an enum, which would change the codec's ids.
+  virtual std::optional<FlutterError> LockCaptureOrientation(
+      int64_t camera_id,
+      const std::string& orientation) = 0;
+  // Turns the given camera's pictures the way the device is held again.
+  virtual std::optional<FlutterError> UnlockCaptureOrientation(
+      int64_t camera_id) = 0;
+  // Sets the given camera's flash, by the name of its FlashMode.
+  virtual std::optional<FlutterError> SetFlashMode(int64_t camera_id,
+                                                   const std::string& mode) = 0;
 
   // The codec used by CameraApi.
   static const flutter::StandardMessageCodec& GetCodec();

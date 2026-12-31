@@ -18,7 +18,10 @@
 #define PLUGINS_CAMERA_PIPEWIRE_CAMERA_PLACEMENT_H
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
+
+#include "camera/device_orientation.h"
 
 namespace camera_plugin {
 
@@ -41,6 +44,19 @@ struct CameraPlacement {
 // or 270 is taken as 0.
 CameraPlacement PlaceCamera(std::string_view location,
                             std::string_view rotation);
+
+// The counterclockwise turn that makes a picture upright, for an app that
+// |locked| the capture orientation, or else for the way the device is held,
+// |held|, where that is known.
+//
+// A camera mounted sideways is on a device made to be held in portrait, any
+// other on one in landscape: there landscapeRight, which camera_linux always
+// reports, is no turn.  How the device is held says nothing of an external
+// camera.  libcamera flips a sensor mounted upside down itself, but cannot
+// turn one mounted sideways.
+int PictureTurn(const CameraPlacement& placement,
+                std::optional<plugin_common_camera::DeviceOrientation> locked,
+                std::optional<plugin_common_camera::DeviceOrientation> held);
 
 // "front", "back" or "external", as camera_linux reads it.
 const char* LensDirectionName(LensDirection direction);

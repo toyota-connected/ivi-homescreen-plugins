@@ -24,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <GLES2/gl2.h>
@@ -32,6 +33,7 @@
 #include <flutter/texture_registrar.h>
 #include <pipewire/pipewire.h>
 
+#include "camera/exposure.h"
 #include "camera_modes.h"
 #include "gl/gl_context.h"
 #include "preview_gl.h"
@@ -98,7 +100,18 @@ class camera_stream {
   [[nodiscard]] int camera_height() const { return height_; }
   // Saves the current frame as a JPEG in the user's Pictures directory and
   // returns its path, or nullopt, after logging, if it could not be saved.
-  [[nodiscard]] std::optional<std::string> takePicture() const;
+  // It is turned |rotation| degrees counterclockwise first: 0, 90, 180 or 270.
+  [[nodiscard]] std::optional<std::string> takePicture(int rotation) const;
+  // Takes a picture with |light| called with true before it and with false
+  // after, once the exposure has settled with it; if |only_if_dark|, without
+  // where there is light enough.  The frames go on meanwhile, so this
+  // returns at once, and |done| gets what takePicture gives, on a thread of
+  // its own.  Stop() ends it, with no picture.  One at a time.
+  void takeFlashPicture(bool only_if_dark,
+                        int rotation,
+                        std::function<void(bool on)> light,
+                        std::function<void(std::optional<std::string>)> done);
+  [[nodiscard]] bool taking_flash_picture() const { return flash_busy_; }
 
   // A picture for the image stream, in I420.
   struct I420Frame {
@@ -174,6 +187,29 @@ class camera_stream {
 
   // Private methods
   void HandleProcess();
+
+  // Runs frames until the exposure has settled, |least| at least, and gives
+  // the last one's mean luma: empty if none came, or on Stop().
+  std::optional<double> WaitForExposure(int least);
+  void AddLuma(double luma);
+  std::optional<std::string> FlashPicture(
+      bool only_if_dark,
+      int rotation,
+      const std::function<void(bool on)>& light);
+  // Ends a flash picture under way, and waits for its thread.
+  void EndFlashPicture();
+  std::thread flash_thread_;
+  std::atomic<bool> flash_busy_{false};
+  // Whether HandleProcess is to measure the frames.
+  std::atomic<bool> measuring_{false};
+  std::mutex luma_mutex_;
+  std::condition_variable luma_changed_;
+  // Under |luma_mutex_|.
+  bool flash_ended_{false};
+  plugin_common_camera::ExposureSettler settler_;
+  int measured_{};
+  double luma_{};
+  bool settled_{false};
 
   // Camera name
   std::string camera_id_;

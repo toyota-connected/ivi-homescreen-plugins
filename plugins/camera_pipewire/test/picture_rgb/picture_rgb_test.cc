@@ -93,5 +93,23 @@ TEST(PictureToRgb, CopiesRgb) {
   EXPECT_EQ(out, in);
 }
 
+TEST(TurnRgb, TurnsCounterclockwise) {
+  // 1 2 3
+  // 4 5 6
+  const auto picture = [](const std::vector<uint8_t>& pixels) {
+    std::vector<uint8_t> rgb;
+    for (const uint8_t p : pixels) {
+      rgb.insert(rgb.end(), {p, static_cast<uint8_t>(p + 10),
+                             static_cast<uint8_t>(p + 20)});
+    }
+    return rgb;
+  };
+  const auto in = picture({1, 2, 3, 4, 5, 6});
+  EXPECT_EQ(TurnRgb(in, 3, 2, 0), in);
+  EXPECT_EQ(TurnRgb(in, 3, 2, 90), picture({3, 6, 2, 5, 1, 4}));
+  EXPECT_EQ(TurnRgb(in, 3, 2, 180), picture({6, 5, 4, 3, 2, 1}));
+  EXPECT_EQ(TurnRgb(in, 3, 2, 270), picture({4, 1, 5, 2, 6, 3}));
+}
+
 }  // namespace
 }  // namespace camera_plugin

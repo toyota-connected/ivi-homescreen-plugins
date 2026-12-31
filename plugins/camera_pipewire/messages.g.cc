@@ -950,6 +950,124 @@ void CameraApi::SetUp(flutter::BinaryMessenger* binary_messenger,
       channel.SetMessageHandler(nullptr);
     }
   }
+  {
+    BasicMessageChannel<> channel(
+        binary_messenger,
+        "dev.flutter.pigeon.camera_linux.CameraApi.lockCaptureOrientation" +
+            prepended_suffix,
+        &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler(
+          [api](const EncodableValue& message,
+                const flutter::MessageReply<EncodableValue>& reply) {
+            try {
+              const auto& args = std::get<EncodableList>(message);
+              const auto& encodable_camera_id_arg = args.at(0);
+              if (encodable_camera_id_arg.IsNull()) {
+                reply(WrapError("camera_id_arg unexpectedly null."));
+                return;
+              }
+              const int64_t camera_id_arg = encodable_camera_id_arg.LongValue();
+              const auto& encodable_orientation_arg = args.at(1);
+              if (encodable_orientation_arg.IsNull()) {
+                reply(WrapError("orientation_arg unexpectedly null."));
+                return;
+              }
+              const auto& orientation_arg =
+                  std::get<std::string>(encodable_orientation_arg);
+              std::optional<FlutterError> output =
+                  api->LockCaptureOrientation(camera_id_arg, orientation_arg);
+              if (output.has_value()) {
+                reply(WrapError(output.value()));
+                return;
+              }
+              EncodableList wrapped;
+              wrapped.emplace_back();
+              reply(EncodableValue(std::move(wrapped)));
+            } catch (const std::exception& exception) {
+              reply(WrapError(exception.what()));
+            }
+          });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
+  {
+    BasicMessageChannel<> channel(
+        binary_messenger,
+        "dev.flutter.pigeon.camera_linux.CameraApi.unlockCaptureOrientation" +
+            prepended_suffix,
+        &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler(
+          [api](const EncodableValue& message,
+                const flutter::MessageReply<EncodableValue>& reply) {
+            try {
+              const auto& args = std::get<EncodableList>(message);
+              const auto& encodable_camera_id_arg = args.at(0);
+              if (encodable_camera_id_arg.IsNull()) {
+                reply(WrapError("camera_id_arg unexpectedly null."));
+                return;
+              }
+              const int64_t camera_id_arg = encodable_camera_id_arg.LongValue();
+              std::optional<FlutterError> output =
+                  api->UnlockCaptureOrientation(camera_id_arg);
+              if (output.has_value()) {
+                reply(WrapError(output.value()));
+                return;
+              }
+              EncodableList wrapped;
+              wrapped.emplace_back();
+              reply(EncodableValue(std::move(wrapped)));
+            } catch (const std::exception& exception) {
+              reply(WrapError(exception.what()));
+            }
+          });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
+  {
+    BasicMessageChannel<> channel(
+        binary_messenger,
+        "dev.flutter.pigeon.camera_linux.CameraApi.setFlashMode" +
+            prepended_suffix,
+        &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler(
+          [api](const EncodableValue& message,
+                const flutter::MessageReply<EncodableValue>& reply) {
+            try {
+              const auto& args = std::get<EncodableList>(message);
+              const auto& encodable_camera_id_arg = args.at(0);
+              if (encodable_camera_id_arg.IsNull()) {
+                reply(WrapError("camera_id_arg unexpectedly null."));
+                return;
+              }
+              const int64_t camera_id_arg = encodable_camera_id_arg.LongValue();
+              const auto& encodable_mode_arg = args.at(1);
+              if (encodable_mode_arg.IsNull()) {
+                reply(WrapError("mode_arg unexpectedly null."));
+                return;
+              }
+              const auto& mode_arg = std::get<std::string>(encodable_mode_arg);
+              std::optional<FlutterError> output =
+                  api->SetFlashMode(camera_id_arg, mode_arg);
+              if (output.has_value()) {
+                reply(WrapError(output.value()));
+                return;
+              }
+              EncodableList wrapped;
+              wrapped.emplace_back();
+              reply(EncodableValue(std::move(wrapped)));
+            } catch (const std::exception& exception) {
+              reply(WrapError(exception.what()));
+            }
+          });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
 }
 
 EncodableValue CameraApi::WrapError(std::string_view error_message) {

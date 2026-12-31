@@ -22,6 +22,7 @@ target_include_directories(camera_pipewire_camera_placement_test PRIVATE ../..)
 target_link_libraries(camera_pipewire_camera_placement_test PRIVATE
         toolchain::toolchain
         gtest_main
+        plugin_common_camera
 )
 add_sanitizers(camera_pipewire_camera_placement_test)
 add_test(NAME camera_pipewire_camera_placement_test
