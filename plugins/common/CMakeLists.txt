@@ -33,6 +33,24 @@ if (GLIB_FOUND)
     endif ()
 endif ()
 
+# What the camera plugins share: the device's orientation, the flash LED and
+# the exposure (camera/device_orientation.h, flash_led.h, exposure.h).
+pkg_check_modules(COMMON_GIO IMPORTED_TARGET gio-2.0)
+if (COMMON_GIO_FOUND)
+    add_library(plugin_common_camera STATIC
+            camera/device_orientation.cc
+            camera/exposure.cc
+            camera/flash_led.cc
+    )
+    target_include_directories(plugin_common_camera PUBLIC . ${PROJECT_BINARY_DIR})
+    target_link_libraries(plugin_common_camera PUBLIC PkgConfig::COMMON_GIO toolchain::toolchain)
+    ihs_target_add_logging(plugin_common_camera)
+    add_sanitizers(plugin_common_camera)
+    if (BUILD_UNIT_TESTS)
+        add_subdirectory(camera/test)
+    endif ()
+endif ()
+
 # The GL context a plugin draws with (gl/gl_context.h).
 pkg_check_modules(COMMON_GL IMPORTED_TARGET egl glesv2)
 if (COMMON_GL_FOUND)

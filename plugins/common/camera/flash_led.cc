@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace camera_plugin {
+namespace plugin_common_camera {
 
 namespace {
 
@@ -83,4 +83,4 @@ bool FlashLed::Set(const bool on) const {
   return static_cast<bool>(out);
 }
 
-}  // namespace camera_plugin
+}  // namespace plugin_common_camera

@@ -14,14 +14,15 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_EXPOSURE_SETTLER_H_
-#define PLUGINS_CAMERA_EXPOSURE_SETTLER_H_
+#ifndef PLUGINS_COMMON_CAMERA_EXPOSURE_H_
+#define PLUGINS_COMMON_CAMERA_EXPOSURE_H_
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 
-namespace camera_plugin {
+namespace plugin_common_camera {
 
 // Tells from the frames themselves when auto exposure has settled, for
 // cameras whose libcamera pipeline does not say (only the Raspberry Pi's
@@ -44,6 +45,22 @@ class ExposureSettler {
   size_t count_{};
 };
 
-}  // namespace camera_plugin
+// Whether a picture of this mean luma was taken in too little light, for the
+// auto flash.  Auto exposure holds the brightness at about the same level in
+// good light and in poor, so |gain|, in times the sensor's lowest, must be
+// raised as well.  Without a gain it is dark when exposure fell well short of
+// that level.
+bool IsDark(double luma, std::optional<double> gain);
 
-#endif  // PLUGINS_CAMERA_EXPOSURE_SETTLER_H_
+// The mean luma, 0 to 255, of some of a picture's pixels: every eighth of
+// every sixteenth row.  |data| is the first pixel's luma, |step| the bytes from
+// one pixel's to the next.
+double SampleLuma(const uint8_t* data,
+                  size_t stride,
+                  size_t step,
+                  uint32_t width,
+                  uint32_t height);
+
+}  // namespace plugin_common_camera
+
+#endif  // PLUGINS_COMMON_CAMERA_EXPOSURE_H_
