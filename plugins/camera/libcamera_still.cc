@@ -29,7 +29,7 @@
 #include <libcamera/libcamera.h>
 #include <libcamera/version.h>
 
-#include "exposure_settler.h"
+#include "camera/exposure.h"
 #include "logging/logging.h"
 
 namespace camera_plugin {
@@ -187,7 +187,7 @@ struct StillCamera::Impl {
   bool done{};
   bool canceled{};
   int frames{};
-  ExposureSettler settler;
+  plugin_common_camera::ExposureSettler settler;
   // The sensor's lowest gain.
   double min_gain{1.0};
   StillOptions options;
@@ -291,17 +291,9 @@ double StillCamera::Impl::SampleLuma(
     return 0.0;
   }
   const size_t step = config.pixelFormat == libcamera::formats::YUYV ? 2 : 1;
-  uint64_t sum = 0;
-  uint64_t count = 0;
-  for (size_t row = 0; row < config.size.height; row += 16) {
-    const uint8_t* luma = it->second[0] + row * config.stride;
-    for (size_t x = 0; x < config.size.width; x += 8) {
-      sum += luma[x * step];
-      ++count;
-    }
-  }
-  return count == 0 ? 0.0
-                    : static_cast<double>(sum) / static_cast<double>(count);
+  return plugin_common_camera::SampleLuma(it->second[0], config.stride, step,
+                                          config.size.width,
+                                          config.size.height);
 }
 
 void StillCamera::Impl::OnRequest(libcamera::Request* request) {

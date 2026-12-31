@@ -23,7 +23,7 @@
 
 #include "logging/logging.h"
 
-namespace camera_plugin {
+namespace plugin_common_camera {
 
 namespace {
 
@@ -31,7 +31,75 @@ constexpr char kService[] = "net.hadess.SensorProxy";
 constexpr char kPath[] = "/net/hadess/SensorProxy";
 constexpr char kInterface[] = "net.hadess.SensorProxy";
 
+int Normalized(const int degrees) {
+  return ((degrees % 360) + 360) % 360;
+}
+
 }  // namespace
+
+std::optional<DeviceOrientation> ParseDeviceOrientation(
+    const std::string_view name) {
+  if (name == "portraitUp") {
+    return DeviceOrientation::kPortraitUp;
+  }
+  if (name == "landscapeLeft") {
+    return DeviceOrientation::kLandscapeLeft;
+  }
+  if (name == "portraitDown") {
+    return DeviceOrientation::kPortraitDown;
+  }
+  if (name == "landscapeRight") {
+    return DeviceOrientation::kLandscapeRight;
+  }
+  return std::nullopt;
+}
+
+const char* DeviceOrientationName(const DeviceOrientation orientation) {
+  switch (orientation) {
+    case DeviceOrientation::kLandscapeLeft:
+      return "landscapeLeft";
+    case DeviceOrientation::kPortraitDown:
+      return "portraitDown";
+    case DeviceOrientation::kLandscapeRight:
+      return "landscapeRight";
+    case DeviceOrientation::kPortraitUp:
+    default:
+      return "portraitUp";
+  }
+}
+
+int ClockwiseDegrees(const DeviceOrientation orientation) {
+  switch (orientation) {
+    case DeviceOrientation::kLandscapeLeft:
+      return 270;
+    case DeviceOrientation::kPortraitDown:
+      return 180;
+    case DeviceOrientation::kLandscapeRight:
+      return 90;
+    case DeviceOrientation::kPortraitUp:
+    default:
+      return 0;
+  }
+}
+
+int PictureRotation(const int sensor_rotation,
+                    const bool front,
+                    const DeviceOrientation orientation) {
+  return PictureRotation(sensor_rotation, front, ClockwiseDegrees(orientation));
+}
+
+int PictureRotation(const int sensor_rotation,
+                    const bool front,
+                    const int device_clockwise) {
+  // A device turned clockwise turns a back camera's view counterclockwise,
+  // which a clockwise turn of the picture undoes.
+  return Normalized(front ? sensor_rotation + device_clockwise
+                          : sensor_rotation - device_clockwise);
+}
+
+int SensorOrientation(const int sensor_rotation) {
+  return Normalized(-sensor_rotation);
+}
 
 std::optional<DeviceOrientation> ParseSensorOrientation(
     const std::string_view name) {
@@ -99,7 +167,7 @@ struct DeviceOrientationWatcher::Impl {
     GError* error = nullptr;
     GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, &error);
     if (bus == nullptr) {
-      ihs::log::debug("[camera_plugin] no system bus: {}", error->message);
+      ihs::log::debug("[camera] no system bus: {}", error->message);
       g_error_free(error);
       g_main_context_pop_thread_default(context);
       return;
@@ -108,7 +176,7 @@ struct DeviceOrientationWatcher::Impl {
         bus, kService, kPath, kInterface, "ClaimAccelerometer", nullptr,
         nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &error);
     if (claimed == nullptr) {
-      ihs::log::debug("[camera_plugin] no accelerometer: {}", error->message);
+      ihs::log::debug("[camera] no accelerometer: {}", error->message);
       g_error_free(error);
     } else {
       g_variant_unref(claimed);
@@ -156,4 +224,4 @@ DeviceOrientationWatcher::~DeviceOrientationWatcher() {
   impl_->thread.join();
 }
 
-}  // namespace camera_plugin
+}  // namespace plugin_common_camera

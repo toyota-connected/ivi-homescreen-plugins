@@ -164,25 +164,27 @@ void CameraPlugin::RunTasks(void* /* user_data */) {
 
 void CameraPlugin::OnDeviceOrientation(const DeviceOrientation orientation) {
   ihs::log::debug("[camera_plugin] accelerometer: {}",
-                  DeviceOrientationName(orientation));
+                  plugin_common_camera::DeviceOrientationName(orientation));
   if (orientation == device_orientation_) {
     return;
   }
   device_orientation_ = orientation;
   ihs::log::debug("[camera_plugin] device orientation: {}",
-                  DeviceOrientationName(orientation));
+                  plugin_common_camera::DeviceOrientationName(orientation));
   device_channel_->InvokeMethod(
       "orientation_changed",
       std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
           {flutter::EncodableValue("orientation"),
-           flutter::EncodableValue(DeviceOrientationName(orientation))}}));
+           flutter::EncodableValue(
+               plugin_common_camera::DeviceOrientationName(orientation))}}));
 }
 
 void CameraPlugin::availableCameras(
     const std::function<void(ErrorOr<flutter::EncodableList> reply)> result) {
   flutter::EncodableList list;
   for (const StillCameraInfo& camera : StillCameras::Get().List()) {
-    const int64_t sensor_orientation = SensorOrientation(camera.rotation);
+    const int64_t sensor_orientation =
+        plugin_common_camera::SensorOrientation(camera.rotation);
     ihs::log::debug("[camera_plugin] camera {}: {}, sensor orientation {}",
                     camera.id, camera.lens_facing, sensor_orientation);
     list.emplace_back(flutter::EncodableMap{
@@ -357,7 +359,7 @@ void CameraPlugin::lockCaptureOrientation(
     return;
   }
   const std::string name = StringArg(args, "orientation");
-  const auto orientation = ParseDeviceOrientation(name);
+  const auto orientation = plugin_common_camera::ParseDeviceOrientation(name);
   if (!orientation) {
     result(ErrorOr<std::string>(FlutterError(
         "invalid_orientation", "Not a device orientation: " + name)));

@@ -26,14 +26,38 @@ CameraPlacement PlaceCamera(const std::string_view location,
   } else if (location == "back") {
     placement.lens_direction = LensDirection::kBack;
   }
+  // libcamera's is counterclockwise.
   if (rotation == "90") {
-    placement.sensor_orientation = 90;
+    placement.sensor_orientation = 270;
   } else if (rotation == "180") {
     placement.sensor_orientation = 180;
   } else if (rotation == "270") {
-    placement.sensor_orientation = 270;
+    placement.sensor_orientation = 90;
   }
   return placement;
+}
+
+int PictureTurn(
+    const CameraPlacement& placement,
+    const std::optional<plugin_common_camera::DeviceOrientation> locked,
+    const std::optional<plugin_common_camera::DeviceOrientation> held) {
+  const bool sideways = placement.sensor_orientation % 180 != 0;
+  int device = 0;
+  if (locked) {
+    device =
+        plugin_common_camera::ClockwiseDegrees(*locked) -
+        (sideways
+             ? 0
+             : plugin_common_camera::ClockwiseDegrees(
+                   plugin_common_camera::DeviceOrientation::kLandscapeRight));
+  } else if (held && placement.lens_direction != LensDirection::kExternal) {
+    // From the accelerometer, whose "normal" is the way the device is made to
+    // be held, portrait or landscape.
+    device = plugin_common_camera::ClockwiseDegrees(*held);
+  }
+  return plugin_common_camera::PictureRotation(
+      sideways ? 360 - placement.sensor_orientation : 0,
+      placement.lens_direction == LensDirection::kFront, device);
 }
 
 const char* LensDirectionName(const LensDirection direction) {

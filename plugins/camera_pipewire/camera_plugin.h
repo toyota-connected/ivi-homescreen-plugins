@@ -25,7 +25,10 @@
 #include <flutter/plugin_registrar.h>
 #include <flutter/plugin_registrar_homescreen.h>
 
+#include "camera/device_orientation.h"
+#include "camera/flash_led.h"
 #include "camera_controls.h"
+#include "camera_placement.h"
 #include "camera_stream.h"
 #include "event_channel.h"
 #include "messages.g.h"
@@ -56,6 +59,16 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   ErrorOr<double> SetExposureOffset(int64_t texture_id, double offset) override;
   std::optional<FlutterError> SetFocusLocked(int64_t texture_id,
                                              bool locked) override;
+  // Pictures are turned for |orientation|, a DeviceOrientation's name, until
+  // unlocked.
+  std::optional<FlutterError> LockCaptureOrientation(
+      int64_t texture_id,
+      const std::string& orientation) override;
+  std::optional<FlutterError> UnlockCaptureOrientation(
+      int64_t texture_id) override;
+  // |mode| is a FlashMode's name.
+  std::optional<FlutterError> SetFlashMode(int64_t texture_id,
+                                           const std::string& mode) override;
   // Creates a camera instance for the given device name and settings.
   void Create(const std::string& camera_id,
               const PlatformMediaSettings& settings,
@@ -110,6 +123,40 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
       stream_handlers_;
 
   std::map<int64_t, std::shared_ptr<camera_stream>> TextureId_CameraStream;
+
+  // How a camera takes its pictures, by texture id.
+  enum class FlashMode { kOff, kAuto, kAlways, kTorch };
+  struct Capture {
+    CameraPlacement placement;
+    std::optional<plugin_common_camera::DeviceOrientation> locked;
+    // Only back cameras have one.
+    std::optional<plugin_common_camera::FlashLed> flash;
+    // Read on the thread of a flash picture too.
+    std::shared_ptr<std::atomic<FlashMode>> flash_mode =
+        std::make_shared<std::atomic<FlashMode>>(FlashMode::kOff);
+  };
+  std::map<int64_t, Capture> captures_;
+  // Puts out a torch left on.
+  void ForgetCapture(int64_t texture_id);
+  // How the device is held, from its accelerometer once a built-in camera is
+  // used.  -1 until it is known.  Written on the watcher's thread, so it
+  // comes before that.
+  std::atomic<int> held_{-1};
+  std::unique_ptr<plugin_common_camera::DeviceOrientationWatcher>
+      orientation_watcher_;
+  // The counterclockwise turn for a picture taken now.
+  [[nodiscard]] int TurnFor(const Capture& capture) const;
+
+  // A flash picture's outcome, to be given to the app on the platform thread.
+  struct Picture {
+    std::optional<std::string> path;
+    std::function<void(ErrorOr<std::string> reply)> reply;
+  };
+  std::mutex pictures_mutex_;
+  std::vector<Picture> pictures_;
+  static void OnPictureTask(void* user_data);
+  void ReplyPictures();
+  static void Reply(Picture picture);
 
   // The stream showing on |texture_id|, or null.
   [[nodiscard]] std::shared_ptr<camera_stream> FindStream(

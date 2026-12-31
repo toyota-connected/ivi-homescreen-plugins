@@ -27,12 +27,17 @@
 #include <string>
 #include <thread>
 
+#include "camera/device_orientation.h"
+#include "camera/flash_led.h"
 #include "engine.h"
-#include "flash_led.h"
 #include "libcamera_still.h"
 #include "picture.h"
 
 namespace camera_plugin {
+
+using plugin_common_camera::DeviceOrientation;
+using plugin_common_camera::DeviceOrientationWatcher;
+using plugin_common_camera::FlashLed;
 
 // The platform interface's flash modes.
 enum class FlashMode { kOff, kAuto, kAlways, kTorch };

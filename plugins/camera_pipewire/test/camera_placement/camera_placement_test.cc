@@ -37,16 +37,56 @@ TEST(PlaceCamera, IsExternalWithoutALocation) {
 }
 
 TEST(PlaceCamera, TakesLibcamerasRotation) {
+  // Counterclockwise there, clockwise here.
   EXPECT_EQ(PlaceCamera("back", "0").sensor_orientation, 0);
-  EXPECT_EQ(PlaceCamera("back", "90").sensor_orientation, 90);
+  EXPECT_EQ(PlaceCamera("back", "90").sensor_orientation, 270);
   EXPECT_EQ(PlaceCamera("back", "180").sensor_orientation, 180);
-  EXPECT_EQ(PlaceCamera("back", "270").sensor_orientation, 270);
+  EXPECT_EQ(PlaceCamera("back", "270").sensor_orientation, 90);
 }
 
 TEST(PlaceCamera, TakesAnyOtherRotationAsNone) {
   EXPECT_EQ(PlaceCamera("back", "45").sensor_orientation, 0);
   EXPECT_EQ(PlaceCamera("back", "-90").sensor_orientation, 0);
   EXPECT_EQ(PlaceCamera("back", "90x").sensor_orientation, 0);
+}
+
+using plugin_common_camera::DeviceOrientation;
+
+TEST(PictureTurn, TurnsNothingOnADesktop) {
+  const CameraPlacement usb;
+  EXPECT_EQ(PictureTurn(usb, std::nullopt, std::nullopt), 0);
+  // A lock with no orientation given is for the one camera_linux reports.
+  EXPECT_EQ(PictureTurn(usb, DeviceOrientation::kLandscapeRight, std::nullopt),
+            0);
+  EXPECT_EQ(PictureTurn(usb, DeviceOrientation::kLandscapeLeft, std::nullopt),
+            180);
+  // The device's own accelerometer is not the camera's.
+  EXPECT_EQ(PictureTurn(usb, std::nullopt, DeviceOrientation::kPortraitDown),
+            0);
+}
+
+TEST(PictureTurn, TurnsForAPhone) {
+  // The PinePhone Pro's cameras.
+  const CameraPlacement back = PlaceCamera("back", "270");
+  const CameraPlacement front = PlaceCamera("front", "90");
+  EXPECT_EQ(PictureTurn(back, std::nullopt, std::nullopt), 270);
+  EXPECT_EQ(PictureTurn(front, std::nullopt, std::nullopt), 90);
+  EXPECT_EQ(PictureTurn(back, std::nullopt, DeviceOrientation::kLandscapeRight),
+            180);
+  EXPECT_EQ(
+      PictureTurn(front, std::nullopt, DeviceOrientation::kLandscapeRight),
+      180);
+  // A lock goes over the way it is held.
+  EXPECT_EQ(PictureTurn(back, DeviceOrientation::kPortraitUp,
+                        DeviceOrientation::kLandscapeRight),
+            270);
+}
+
+TEST(PictureTurn, LeavesAnUpsideDownSensorToLibcamera) {
+  const CameraPlacement tablet = PlaceCamera("back", "180");
+  EXPECT_EQ(PictureTurn(tablet, std::nullopt, std::nullopt), 0);
+  EXPECT_EQ(PictureTurn(tablet, std::nullopt, DeviceOrientation::kPortraitDown),
+            180);
 }
 
 TEST(LensDirectionName, NamesThemAsCameraLinuxReadsThem) {

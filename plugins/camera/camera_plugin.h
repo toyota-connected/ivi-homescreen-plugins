@@ -25,8 +25,6 @@
 #include <optional>
 
 #include "camera_context.h"
-#include "device_orientation.h"
-#include "flash_led.h"
 
 #include "event_channel.h"
 #include "messages.h"

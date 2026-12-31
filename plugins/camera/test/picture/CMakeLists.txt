@@ -18,15 +18,11 @@
 add_executable(camera_picture_test
         picture_test.cc
         ../../picture.cc
-        ../../flash_led.cc
-        ../../device_orientation.cc
-        ../../exposure_settler.cc
 )
 target_include_directories(camera_picture_test PRIVATE ../.. ${JPEG_INCLUDE_DIRS})
 target_link_libraries(camera_picture_test PRIVATE
         toolchain::toolchain
         gtest_main
-        PkgConfig::GIO
         ${JPEG_LIBRARIES}
 )
 ihs_target_add_logging(camera_picture_test)

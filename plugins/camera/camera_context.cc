@@ -16,6 +16,8 @@
 
 #include "camera_context.h"
 
+#include "camera/exposure.h"
+
 #include <cerrno>
 #include <cstring>
 #include <memory>
@@ -179,7 +181,7 @@ CameraContext::PictureResult CameraContext::Capture(
     frame = still_->Capture(options_, &result.error);
     if (frame && mode == FlashMode::kAuto && flash_) {
       const double luma = LumaMean(*frame);
-      const bool dark = IsDark(luma, frame->gain);
+      const bool dark = plugin_common_camera::IsDark(luma, frame->gain);
       ihs::log::debug("[camera_plugin] luma {:.1f}, gain {:.1f}: {}", luma,
                       frame->gain.value_or(0.0),
                       dark ? "dark, again with the flash" : "no flash");
@@ -202,7 +204,7 @@ CameraContext::PictureResult CameraContext::Capture(
     return result;
   }
   // What libcamera left to turn, and the device's turn.
-  const int rotation = PictureRotation(
+  const int rotation = plugin_common_camera::PictureRotation(
       frame->rotation, info_.lens_facing == "front", orientation);
 
   const auto directory =

@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_FLASH_LED_H_
-#define PLUGINS_CAMERA_FLASH_LED_H_
+#ifndef PLUGINS_COMMON_CAMERA_FLASH_LED_H_
+#define PLUGINS_COMMON_CAMERA_FLASH_LED_H_
 
 #include <filesystem>
 #include <optional>
 
-namespace camera_plugin {
+namespace plugin_common_camera {
 
 // A camera flash LED in /sys/class/leds, lit through its brightness: on a
 // flash LED that is its torch.
@@ -43,6 +43,6 @@ class FlashLed {
   int max_;
 };
 
-}  // namespace camera_plugin
+}  // namespace plugin_common_camera
 
-#endif  // PLUGINS_CAMERA_FLASH_LED_H_
+#endif  // PLUGINS_COMMON_CAMERA_FLASH_LED_H_

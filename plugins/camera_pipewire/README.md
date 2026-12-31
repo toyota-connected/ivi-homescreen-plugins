@@ -33,7 +33,7 @@ images from one camera at a time.
   is shown by its USB product number, as `0825 (V4L2)`.  `create` also takes
   a PipeWire node number, as camera names were before.
 - Says which way each camera faces: front or back where libcamera knows it
-  from the firmware, with its rotation as the sensor orientation, and
+  from the firmware, with its rotation, made clockwise, as the sensor orientation, and
   external for every other camera, USB ones among them.  `camera_linux` reads
   it with `getCameraDescriptions`, and from older plugins takes every camera
   as a front one.
@@ -53,7 +53,17 @@ images from one camera at a time.
   on auto only 0 is taken, and other offsets fail with
   `EXPOSURE_OFFSET_ERROR`; a camera without these controls has 0 only.
 - Saves a picture from the preview as a JPEG file in the user's pictures
-  directory.
+  directory, turned upright: by the camera's rotation, and for the orientation
+  the app locked, or else the way the device is held, from iio-sensor-proxy's
+  accelerometer.  An external camera's pictures are turned only by a lock.
+  On a device whose cameras are not mounted sideways, `landscapeRight` is no
+  turn, as `camera_linux` always reports it.
+- Lights a flash LED for back cameras: `torch` until it is turned off, `always`
+  for each picture, once the exposure has settled with it, and `auto` when
+  the preview is dark.  PipeWire does not give the sensor's gain, so dark is
+  a mean brightness under 35 of 255.  It is the first LED in
+  `/sys/class/leds` named `*:flash`, and its `brightness` must be writable.
+  Other cameras fail with `FLASH_ERROR`.
 - Streams images to the app, each camera on a channel of its own, so several
   can stream at once.
 - Shows one camera more than once.  Each `create` has a preview of its own, but
@@ -88,13 +98,15 @@ stream gives I420 in BT.601 video range, from YUY2 or NV12 as the camera sends
 it, or from MJPEG through RGB.
 
 Recording a video is not implemented.  `startVideoRecording` and
-`stopVideoRecording` fail with the error `not_implemented`.  Flash, exposure and
-focus points, and locking the capture orientation are not implemented either.
+`stopVideoRecording` fail with the error `not_implemented`.  Exposure and
+focus points are not implemented either, and the preview is not turned for the
+device's orientation.
 
 ## Build
 
 It is off by default.  Turn it on with `-DBUILD_PLUGIN_CAMERA_PIPEWIRE=ON`.  It
-needs the development files of `libpipewire-0.3`, `glib-2.0` and `libjpeg`.
+needs the development files of `libpipewire-0.3`, `glib-2.0`, `gio-2.0` and
+`libjpeg`.
 
 Each camera draws its preview with a GL context of its own that shares textures
 with the shell's, so cameras and other plugins do not wait for one another.
@@ -121,6 +133,7 @@ and never does.
 - `CAMERA_OUTPUT_FORMAT` takes only `YUY2`, only `NV12` or only `MJPEG` from
   the camera.  Without it the plugin takes the one that suits the size and
   rate, in that order if more than one does.
+- `CAMERA_FLASH_LED` names another LED for the flash, or `none`.
 - `CAMERA_SHARED_CONTEXT=1` takes the shell's texture context anyway.
 - `CAMERA_DMABUF=0` copies each picture instead of drawing from the camera's
   dma-bufs.

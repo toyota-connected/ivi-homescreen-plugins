@@ -83,4 +83,38 @@ void PictureToRgb(const CameraFormat format,
   }
 }
 
+std::vector<uint8_t> TurnRgb(std::vector<uint8_t> rgb,
+                             const int width,
+                             const int height,
+                             const int rotation) {
+  if (rotation != 90 && rotation != 180 && rotation != 270) {
+    return rgb;
+  }
+  const auto w = static_cast<size_t>(width);
+  const auto h = static_cast<size_t>(height);
+  std::vector<uint8_t> out(rgb.size());
+  uint8_t* to = out.data();
+  const size_t rows = rotation == 180 ? h : w;
+  const size_t columns = rotation == 180 ? w : h;
+  for (size_t y = 0; y < rows; ++y) {
+    for (size_t x = 0; x < columns; ++x) {
+      // The pixel that comes to (x, y).
+      size_t from_x = w - 1 - x;
+      size_t from_y = h - 1 - y;
+      if (rotation == 90) {
+        from_x = w - 1 - y;
+        from_y = x;
+      } else if (rotation == 270) {
+        from_x = y;
+        from_y = h - 1 - x;
+      }
+      const uint8_t* from = rgb.data() + (from_y * w + from_x) * 3;
+      *to++ = from[0];
+      *to++ = from[1];
+      *to++ = from[2];
+    }
+  }
+  return out;
+}
+
 }  // namespace camera_plugin

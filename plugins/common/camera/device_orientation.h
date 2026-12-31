@@ -14,17 +14,46 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_DEVICE_ORIENTATION_H_
-#define PLUGINS_CAMERA_DEVICE_ORIENTATION_H_
+#ifndef PLUGINS_COMMON_CAMERA_DEVICE_ORIENTATION_H_
+#define PLUGINS_COMMON_CAMERA_DEVICE_ORIENTATION_H_
 
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
 
-#include "picture.h"
+namespace plugin_common_camera {
 
-namespace camera_plugin {
+// The platform interface's device orientations.
+enum class DeviceOrientation {
+  kPortraitUp,
+  kLandscapeLeft,
+  kPortraitDown,
+  kLandscapeRight,
+};
+
+// From and to the names the platform interface sends ("portraitUp", ...).
+std::optional<DeviceOrientation> ParseDeviceOrientation(std::string_view name);
+const char* DeviceOrientationName(DeviceOrientation orientation);
+
+// How far the device is turned clockwise from portrait up.  As Flutter has
+// it, landscapeLeft is the device turned a quarter counterclockwise (270),
+// landscapeRight a quarter clockwise (90).
+int ClockwiseDegrees(DeviceOrientation orientation);
+
+// The counterclockwise turn that makes a picture upright for a device held
+// in |orientation|, from libcamera's |sensor_rotation|.  A front camera faces
+// the other way, so turning the device turns its pictures the other way.
+int PictureRotation(int sensor_rotation,
+                    bool front,
+                    DeviceOrientation orientation);
+// The same for a device turned |device_clockwise| degrees from its natural
+// orientation.
+int PictureRotation(int sensor_rotation, bool front, int device_clockwise);
+
+// The platform interface's sensorOrientation: the clockwise turn that makes
+// pictures upright on the device in its natural orientation.
+int SensorOrientation(int sensor_rotation);
 
 // The device orientation from iio-sensor-proxy's accelerometer: "normal",
 // "bottom-up", "left-up" or "right-up".  Empty for "undefined" and anything
@@ -47,6 +76,6 @@ class DeviceOrientationWatcher {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace camera_plugin
+}  // namespace plugin_common_camera
 
-#endif  // PLUGINS_CAMERA_DEVICE_ORIENTATION_H_
+#endif  // PLUGINS_COMMON_CAMERA_DEVICE_ORIENTATION_H_

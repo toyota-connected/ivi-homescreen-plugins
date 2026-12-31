@@ -14,12 +14,12 @@
  * limitations under the License.
  */
 
-#include "exposure_settler.h"
+#include "exposure.h"
 
 #include <algorithm>
 #include <numeric>
 
-namespace camera_plugin {
+namespace plugin_common_camera {
 
 namespace {
 
@@ -46,4 +46,30 @@ bool ExposureSettler::Add(const double luma,
          Steady(exposures_, 0.0);
 }
 
-}  // namespace camera_plugin
+bool IsDark(const double luma, const std::optional<double> gain) {
+  constexpr double kDarkLuma = 50.0;
+  constexpr double kRaisedGain = 4.0;
+  constexpr double kDarkLumaAlone = 35.0;
+  return gain ? luma < kDarkLuma && *gain >= kRaisedGain
+              : luma < kDarkLumaAlone;
+}
+
+double SampleLuma(const uint8_t* data,
+                  const size_t stride,
+                  const size_t step,
+                  const uint32_t width,
+                  const uint32_t height) {
+  uint64_t sum = 0;
+  uint64_t count = 0;
+  for (size_t row = 0; row < height; row += 16) {
+    const uint8_t* luma = data + row * stride;
+    for (size_t x = 0; x < width; x += 8) {
+      sum += luma[x * step];
+      ++count;
+    }
+  }
+  return count == 0 ? 0.0
+                    : static_cast<double>(sum) / static_cast<double>(count);
+}
+
+}  // namespace plugin_common_camera
