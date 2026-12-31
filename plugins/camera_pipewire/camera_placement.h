@@ -27,7 +27,8 @@ enum class LensDirection { kFront, kBack, kExternal };
 
 struct CameraPlacement {
   LensDirection lens_direction = LensDirection::kExternal;
-  // Degrees clockwise, as the platform interface's sensorOrientation.
+  // The clockwise turn that makes pictures upright, as the platform
+  // interface's sensorOrientation.
   int32_t sensor_orientation = 0;
 };
 
@@ -35,8 +36,9 @@ struct CameraPlacement {
 // api.libcamera.location and api.libcamera.rotation that PipeWire gives on
 // a libcamera device, empty where there are none.  Only libcamera knows
 // front or back, from the firmware; any other camera, a USB one through V4L2
-// among them, is external.  A rotation that is not 0, 90, 180 or 270 is
-// taken as 0.
+// among them, is external.  libcamera's rotation is the counterclockwise turn
+// that makes pictures upright, so 90 is 270 here.  One that is not 0, 90, 180
+// or 270 is taken as 0.
 CameraPlacement PlaceCamera(std::string_view location,
                             std::string_view rotation);
 

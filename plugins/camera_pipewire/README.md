@@ -33,7 +33,7 @@ images from one camera at a time.
   is shown by its USB product number, as `0825 (V4L2)`.  `create` also takes
   a PipeWire node number, as camera names were before.
 - Says which way each camera faces: front or back where libcamera knows it
-  from the firmware, with its rotation as the sensor orientation, and
+  from the firmware, with its rotation, made clockwise, as the sensor orientation, and
   external for every other camera, USB ones among them.  `camera_linux` reads
   it with `getCameraDescriptions`, and from older plugins takes every camera
   as a front one.

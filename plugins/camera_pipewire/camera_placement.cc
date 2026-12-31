@@ -26,12 +26,13 @@ CameraPlacement PlaceCamera(const std::string_view location,
   } else if (location == "back") {
     placement.lens_direction = LensDirection::kBack;
   }
+  // libcamera's is counterclockwise.
   if (rotation == "90") {
-    placement.sensor_orientation = 90;
+    placement.sensor_orientation = 270;
   } else if (rotation == "180") {
     placement.sensor_orientation = 180;
   } else if (rotation == "270") {
-    placement.sensor_orientation = 270;
+    placement.sensor_orientation = 90;
   }
   return placement;
 }

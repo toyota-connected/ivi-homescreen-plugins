@@ -37,10 +37,11 @@ TEST(PlaceCamera, IsExternalWithoutALocation) {
 }
 
 TEST(PlaceCamera, TakesLibcamerasRotation) {
+  // Counterclockwise there, clockwise here.
   EXPECT_EQ(PlaceCamera("back", "0").sensor_orientation, 0);
-  EXPECT_EQ(PlaceCamera("back", "90").sensor_orientation, 90);
+  EXPECT_EQ(PlaceCamera("back", "90").sensor_orientation, 270);
   EXPECT_EQ(PlaceCamera("back", "180").sensor_orientation, 180);
-  EXPECT_EQ(PlaceCamera("back", "270").sensor_orientation, 270);
+  EXPECT_EQ(PlaceCamera("back", "270").sensor_orientation, 90);
 }
 
 TEST(PlaceCamera, TakesAnyOtherRotationAsNone) {
