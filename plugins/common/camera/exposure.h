@@ -35,7 +35,8 @@ class ExposureSettler {
   static constexpr size_t kFrames = 6;
 
   // Adds a frame: the mean of its luma, 0 to 255, and its exposure time
-  // times its gain, in any unit, if known.  True if the exposure has settled.
+  // times its gain, in any unit, if known.  True if the exposure has settled:
+  // never with a nearly white picture whose exposure is not known.
   bool Add(double luma, std::optional<double> exposure);
 
  private:

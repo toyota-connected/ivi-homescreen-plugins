@@ -26,6 +26,9 @@ namespace {
 constexpr double kTolerance = 0.05;
 // A dark picture's luma is a few levels, and noise moves it by one.
 constexpr double kLumaNoise = 1.0;
+// Nearly white, where the brightness holds still however far the exposure has
+// yet to come down.
+constexpr double kWashedOutLuma = 200.0;
 
 bool Steady(const std::array<double, ExposureSettler::kFrames>& values,
             const double least) {
@@ -42,6 +45,9 @@ bool ExposureSettler::Add(const double luma,
   lumas_.at(count_ % kFrames) = luma;
   exposures_.at(count_ % kFrames) = exposure.value_or(0.0);
   ++count_;
+  if (!exposure && luma >= kWashedOutLuma) {
+    return false;
+  }
   return count_ >= kFrames && Steady(lumas_, kLumaNoise) &&
          Steady(exposures_, 0.0);
 }

@@ -79,6 +79,20 @@ TEST(Exposure, SettlesWithoutAnExposureAndInTheDark) {
   EXPECT_TRUE(settled);
 }
 
+TEST(Exposure, DoesNotSettleWashedOutWithoutAnExposure) {
+  ExposureSettler unknown;
+  ExposureSettler known;
+  for (size_t i = 0; i < 3 * ExposureSettler::kFrames; ++i) {
+    EXPECT_FALSE(unknown.Add(228.0, std::nullopt));
+    EXPECT_EQ(known.Add(228.0, 100.0), i + 1 >= ExposureSettler::kFrames);
+  }
+  // It settles once the exposure has come down.
+  for (size_t i = 1; i < ExposureSettler::kFrames; ++i) {
+    EXPECT_FALSE(unknown.Add(80.0, std::nullopt));
+  }
+  EXPECT_TRUE(unknown.Add(80.0, std::nullopt));
+}
+
 TEST(Orientation, NamesRoundTrip) {
   for (const auto o :
        {DeviceOrientation::kPortraitUp, DeviceOrientation::kLandscapeLeft,

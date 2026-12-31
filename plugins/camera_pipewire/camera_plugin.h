@@ -131,7 +131,7 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
     std::optional<plugin_common_camera::DeviceOrientation> locked;
     // Only back cameras have one.
     std::optional<plugin_common_camera::FlashLed> flash;
-    // Read on the thread of a flash picture too.
+    // Read on the thread of a picture under way too.
     std::shared_ptr<std::atomic<FlashMode>> flash_mode =
         std::make_shared<std::atomic<FlashMode>>(FlashMode::kOff);
   };
@@ -147,7 +147,7 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   // The counterclockwise turn for a picture taken now.
   [[nodiscard]] int TurnFor(const Capture& capture) const;
 
-  // A flash picture's outcome, to be given to the app on the platform thread.
+  // A picture's outcome, to be given to the app on the platform thread.
   struct Picture {
     std::optional<std::string> path;
     std::function<void(ErrorOr<std::string> reply)> reply;

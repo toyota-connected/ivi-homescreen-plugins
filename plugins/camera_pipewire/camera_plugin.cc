@@ -607,22 +607,29 @@ void CameraPlugin::TakePicture(
         FlutterError("camera_not_found", "No camera for this texture id.")));
     return;
   }
-  if (stream->taking_flash_picture()) {
+  if (stream->taking_picture()) {
     result(ErrorOr<std::string>(FlutterError(
         "capture_in_progress", "A picture is being taken already.")));
     return;
   }
   const Capture& capture = captures_[texture_id];
   const int rotation = TurnFor(capture);
-  const FlashMode mode = *capture.flash_mode;
-  if (capture.flash && stream->showing() &&
-      (mode == FlashMode::kAuto || mode == FlashMode::kAlways)) {
+  using Flash = camera_stream::Flash;
+  Flash flash = Flash::kOff;
+  if (capture.flash && *capture.flash_mode == FlashMode::kAuto) {
+    flash = Flash::kAuto;
+  } else if (capture.flash && *capture.flash_mode == FlashMode::kAlways) {
+    flash = Flash::kAlways;
+  }
+  if (stream->showing() && (flash != Flash::kOff || !stream->exposed())) {
     if (CanPostToPlatformThread()) {
-      stream->takeFlashPicture(
-          mode == FlashMode::kAuto, rotation,
-          [flash = *capture.flash, now = capture.flash_mode](const bool on) {
+      stream->takeSettledPicture(
+          flash, rotation,
+          [led = capture.flash, now = capture.flash_mode](const bool on) {
             // Off after the picture, unless the torch was set meanwhile.
-            flash.Set(on || *now == FlashMode::kTorch);
+            if (led) {
+              led->Set(on || *now == FlashMode::kTorch);
+            }
           },
           [this, result](std::optional<std::string> path) {
             {
@@ -636,8 +643,8 @@ void CameraPlugin::TakePicture(
       return;
     }
     ihs::log::warn(
-        "[camera_plugin] this shell cannot bring a flash picture back: taken "
-        "without the flash.");
+        "[camera_plugin] this shell cannot bring a later picture back: taken "
+        "at once, without the flash.");
   }
   Reply({stream->takePicture(rotation), result});
 }
