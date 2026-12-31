@@ -57,6 +57,13 @@ int SensorOrientation(int sensor_rotation);
 // The mean of the picture's luma, 0 to 255.
 double LumaMean(const StillFrame& frame);
 
+// Whether a picture of this mean luma was taken in too little light, for the
+// auto flash.  Auto exposure holds the brightness at about the same level in
+// good light and in poor, so |gain|, in times the sensor's lowest, must be
+// raised as well.  Without a gain it is dark when exposure fell well short of
+// that level.
+bool IsDark(double luma, std::optional<double> gain);
+
 // Writes |frame| as a JPEG, turned |rotation| degrees counterclockwise (0,
 // 90, 180 or 270).  False, with the reason in |error|, on failure.
 bool WritePictureJpeg(std::FILE* out,

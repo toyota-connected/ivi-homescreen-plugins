@@ -106,6 +106,14 @@ int SensorOrientation(const int sensor_rotation) {
   return Normalized(-sensor_rotation);
 }
 
+bool IsDark(const double luma, const std::optional<double> gain) {
+  constexpr double kDarkLuma = 50.0;
+  constexpr double kRaisedGain = 4.0;
+  constexpr double kDarkLumaAlone = 35.0;
+  return gain ? luma < kDarkLuma && *gain >= kRaisedGain
+              : luma < kDarkLumaAlone;
+}
+
 double LumaMean(const StillFrame& frame) {
   if (frame.y.empty()) {
     return 0.0;

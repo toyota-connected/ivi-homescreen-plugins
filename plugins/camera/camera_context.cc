@@ -35,9 +35,6 @@ namespace {
 // Frames to run at least before a picture with the flash on: exposure has
 // to come down from where it was without it.
 constexpr int kFlashMinFrames = 20;
-// A picture darker than this, in mean luma, is taken again with the flash in
-// auto mode.
-constexpr double kDarkLuma = 50.0;
 constexpr int kJpegQuality = 90;
 
 // The size asked for at each resolution preset; libcamera takes the nearest
@@ -182,9 +179,11 @@ CameraContext::PictureResult CameraContext::Capture(
     frame = still_->Capture(options_, &result.error);
     if (frame && mode == FlashMode::kAuto && flash_) {
       const double luma = LumaMean(*frame);
-      if (luma < kDarkLuma) {
-        ihs::log::debug("[camera_plugin] dark ({:.1f}): again with the flash",
-                        luma);
+      const bool dark = IsDark(luma, frame->gain);
+      ihs::log::debug("[camera_plugin] luma {:.1f}, gain {:.1f}: {}", luma,
+                      frame->gain.value_or(0.0),
+                      dark ? "dark, again with the flash" : "no flash");
+      if (dark) {
         StillOptions lit = options_;
         lit.min_frames = std::max(lit.min_frames, kFlashMinFrames);
         LightFlash(true);

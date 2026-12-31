@@ -52,6 +52,8 @@ struct StillFrame {
   int rotation{};
   // Y 0 to 255, as JPEG wants, rather than 16 to 235.
   bool full_range{};
+  // The sensor's gain, in times its lowest, where libcamera gives it.
+  std::optional<double> gain;
 };
 
 struct StillOptions {
