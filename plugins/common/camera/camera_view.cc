@@ -785,7 +785,7 @@ constexpr std::chrono::seconds kExposureWait{4};
 
 void CameraView::AddLuma(const double luma, const CameraPicture& picture) {
   const std::lock_guard lock(luma_mutex_);
-  settled_ = settler_.Add(luma, picture.exposure);
+  settled_ = settler_.Add(luma, picture.exposure, picture.gain);
   settled_ = picture.settled.value_or(settled_);
   gain_ = picture.gain;
   luma_ = luma;

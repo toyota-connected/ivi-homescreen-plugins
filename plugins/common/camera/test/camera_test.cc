@@ -93,6 +93,25 @@ TEST(Exposure, DoesNotSettleWashedOutWithoutAnExposure) {
   EXPECT_TRUE(unknown.Add(80.0, std::nullopt));
 }
 
+TEST(Exposure, DoesNotSettleOverexposedWithTheGainRaised) {
+  // As a PinePhone Pro's back camera is when the flash is lit in the dark.
+  ExposureSettler settler;
+  for (size_t i = 0; i < 4 * ExposureSettler::kFrames; ++i) {
+    EXPECT_FALSE(settler.Add(195.0, 527520.0, 16.0));
+  }
+  for (size_t i = 1; i < ExposureSettler::kFrames; ++i) {
+    EXPECT_FALSE(settler.Add(52.0, 18900.0, 1.0));
+  }
+  EXPECT_TRUE(settler.Add(52.0, 18900.0, 1.0));
+  // A bright scene, with nothing left to take away.
+  ExposureSettler bright;
+  bool settled = false;
+  for (size_t i = 0; i < ExposureSettler::kFrames; ++i) {
+    settled = bright.Add(195.0, 100.0, 1.0);
+  }
+  EXPECT_TRUE(settled);
+}
+
 TEST(Orientation, NamesRoundTrip) {
   for (const auto o :
        {DeviceOrientation::kPortraitUp, DeviceOrientation::kLandscapeLeft,

@@ -29,6 +29,10 @@ constexpr double kLumaNoise = 1.0;
 // Nearly white, where the brightness holds still however far the exposure has
 // yet to come down.
 constexpr double kWashedOutLuma = 200.0;
+// Brighter than auto exposure aims for, by far, so a gain above the sensor's
+// lowest is still to come down.
+constexpr double kOverexposedLuma = 150.0;
+constexpr double kLowestGain = 1.5;
 
 bool Steady(const std::array<double, ExposureSettler::kFrames>& values,
             const double least) {
@@ -41,11 +45,17 @@ bool Steady(const std::array<double, ExposureSettler::kFrames>& values,
 }  // namespace
 
 bool ExposureSettler::Add(const double luma,
-                          const std::optional<double> exposure) {
+                          const std::optional<double> exposure,
+                          const std::optional<double> gain) {
   lumas_.at(count_ % kFrames) = luma;
   exposures_.at(count_ % kFrames) = exposure.value_or(0.0);
   ++count_;
   if (!exposure && luma >= kWashedOutLuma) {
+    return false;
+  }
+  // A PinePhone Pro's auto exposure stays at its most for over 20 frames once
+  // the flash is lit, before it starts down.
+  if (gain && *gain > kLowestGain && luma >= kOverexposedLuma) {
     return false;
   }
   return count_ >= kFrames && Steady(lumas_, kLumaNoise) &&
