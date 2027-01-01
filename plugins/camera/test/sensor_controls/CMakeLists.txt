@@ -17,3 +17,7 @@ target_link_libraries(camera_sensor_controls_test PRIVATE
 )
 add_sanitizers(camera_sensor_controls_test)
 add_test(NAME camera_sensor_controls_test COMMAND camera_sensor_controls_test)
+# For a libcamera outside the loader's folders, whose libcamera.so does not find
+# its own libcamera-base.so.
+set_tests_properties(camera_sensor_controls_test PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${CAMERA_LIBDIR}")
