@@ -19,6 +19,10 @@ pkg_check_modules(GLIB IMPORTED_TARGET REQUIRED glib-2.0)
 pkg_check_modules(PIPEWIRE IMPORTED_TARGET REQUIRED libpipewire-0.3)
 pkg_check_modules(JPEG IMPORTED_TARGET REQUIRED libjpeg)
 pkg_check_modules(EGL IMPORTED_TARGET REQUIRED egl glesv2)
+# Encodes and writes recorded videos.  Without it there is no recording.
+pkg_check_modules(CAMERA_GST IMPORTED_TARGET
+        gstreamer-1.0>=1.20 gstreamer-app-1.0 gstreamer-audio-1.0
+        gstreamer-video-1.0)
 
 add_library(plugin_camera_pipewire STATIC
         camera_plugin_c_api.cc
@@ -40,6 +44,16 @@ add_library(plugin_camera_pipewire STATIC
         camera_names.h
         camera_placement.cc
         camera_placement.h
+        camera_recording.cc
+        camera_recording.h
+        recording_timeline.cc
+        recording_timeline.h
+        sound_capture.cc
+        sound_capture.h
+        mp4_turn.cc
+        mp4_turn.h
+        video_recorder.cc
+        video_recorder.h
         i420.cc
         i420.h
         nv12.cc
@@ -76,6 +90,14 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
         plugin_common_glib
 )
 
+if (CAMERA_GST_FOUND)
+    target_compile_definitions(plugin_camera_pipewire PRIVATE
+            CAMERA_PIPEWIRE_GSTREAMER)
+    target_link_libraries(plugin_camera_pipewire PUBLIC PkgConfig::CAMERA_GST)
+else ()
+    message(STATUS "camera_pipewire: no GStreamer, so no video recording")
+endif ()
+
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/camera_controls)
     add_subdirectory(test/camera_modes)
@@ -86,5 +108,7 @@ if (BUILD_UNIT_TESTS)
     add_subdirectory(test/nv12)
     add_subdirectory(test/picture_rgb)
     add_subdirectory(test/preview_gl)
+    add_subdirectory(test/recording_timeline)
+    add_subdirectory(test/video_recorder)
     add_subdirectory(test/vk_preview)
 endif ()

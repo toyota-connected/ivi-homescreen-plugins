@@ -17,6 +17,7 @@
 #include "nv12.h"
 
 #include <cstring>
+#include <vector>
 
 namespace camera_plugin {
 
@@ -113,9 +114,14 @@ void Nv12ToI420(const Nv12Picture& picture,
                 static_cast<size_t>(width));
   }
   const int pairs = (width + 1) / 2;
+  // Each row is copied before it is taken apart: a camera's buffer may be
+  // memory that is not cached, where reading single bytes is slow.
+  std::vector<uint8_t> row(static_cast<size_t>(pairs) * 2);
+  const uint8_t* uv = row.data();
   for (int r = 0; r < ChromaRows(height); ++r) {
-    const uint8_t* uv =
-        picture.uv.data + static_cast<ptrdiff_t>(picture.uv.stride) * r;
+    std::memcpy(row.data(),
+                picture.uv.data + static_cast<ptrdiff_t>(picture.uv.stride) * r,
+                row.size());
     uint8_t* u = dst_u + static_cast<ptrdiff_t>(u_stride) * r;
     uint8_t* v = dst_v + static_cast<ptrdiff_t>(v_stride) * r;
     for (int i = 0; i < pairs; ++i) {

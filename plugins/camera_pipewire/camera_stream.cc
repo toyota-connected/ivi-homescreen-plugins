@@ -16,6 +16,7 @@
 
 #include "camera_stream.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -29,6 +30,7 @@
 #include <optional>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 #include <GLES2/gl2.h>
 #include <jpeglib.h>
@@ -549,11 +551,22 @@ static void YUY2ToI420Planes(const uint8_t* src,
                              int u_stride,
                              uint8_t* dst_v,
                              int v_stride) {
+  // Each pair of rows is copied before it is converted: a camera's buffer may
+  // be memory that is not cached, where reading single bytes is slow.
+  const size_t row_bytes = (static_cast<size_t>(width) + 1) / 2 * 4;
+  const size_t readable = std::min(row_bytes, static_cast<size_t>(src_stride));
+  std::vector<uint8_t> rows(row_bytes * 2);
   // Process 2 rows at a time (because I420 is 4:2:0)
   for (int j = 0; j < height; j += 2) {
-    const uint8_t* row0 = src + j * src_stride;
-    const uint8_t* row1 =
-        (j + 1 < height) ? (src + (j + 1) * src_stride) : row0;
+    std::memcpy(rows.data(), src + static_cast<ptrdiff_t>(j) * src_stride,
+                readable);
+    const uint8_t* row0 = rows.data();
+    const uint8_t* row1 = row0;
+    if (j + 1 < height) {
+      std::memcpy(rows.data() + row_bytes,
+                  src + static_cast<ptrdiff_t>(j + 1) * src_stride, readable);
+      row1 = rows.data() + row_bytes;
+    }
 
     uint8_t* y0 = dst_y + j * y_stride;
     uint8_t* y1 = dst_y + (j + 1) * y_stride;
@@ -593,6 +606,23 @@ static void YUY2ToI420Planes(const uint8_t* src,
 //------------------------------------------------------------------------------
 // Private method: called each time there's a new MJPEG frame
 //------------------------------------------------------------------------------
+int64_t camera_stream::FrameTime() {
+  // Cameras take longer than this only when something is wrong.
+  constexpr int64_t kLate = SPA_NSEC_PER_SEC;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  int64_t time = now;
+  if (pw_time cycle{};
+      pw_stream_get_time_n(pw_stream_, &cycle, sizeof(cycle)) == 0 &&
+      cycle.now > cycle_time_ && cycle.now <= now && cycle.now > now - kLate) {
+    // Not every source that drives its own cycles tells their time.
+    time = cycle.now;
+    cycle_time_ = cycle.now;
+  }
+  return time;
+}
+
 void camera_stream::HandleProcess() {
   if (!pw_stream_)
     return;
@@ -635,6 +665,7 @@ void camera_stream::HandleProcess() {
       spa_buf->datas[0].type == SPA_DATA_DmaBuf && dmabuf_ &&
       (mode_.format == CameraFormat::kYuy2 || spa_buf->n_datas < 2 ||
        spa_buf->datas[1].type == SPA_DATA_DmaBuf);
+  const int64_t frame_time = FrameTime();
   // NV12's planes, as mapped.
   std::optional<camera_plugin::Nv12Picture> nv12;
   int ret = -1;
@@ -662,6 +693,7 @@ void camera_stream::HandleProcess() {
                        frame.v.data(), frame.v_stride);
       // The pair's second row is not part of the picture.
       frame.y.resize(static_cast<size_t>(frame.y_stride) * height_);
+      frame.time = frame_time;
       on_image_frame(std::move(frame));
     }
   } else if (mode_.format == CameraFormat::kNv12) {
@@ -704,6 +736,7 @@ void camera_stream::HandleProcess() {
         camera_plugin::Nv12ToI420(
             *nv12, width_, height_, frame.y.data(), frame.y_stride,
             frame.u.data(), frame.u_stride, frame.v.data(), frame.v_stride);
+        frame.time = frame_time;
         on_image_frame(std::move(frame));
       }
     }
@@ -725,6 +758,7 @@ void camera_stream::HandleProcess() {
       camera_plugin::RgbToI420(next_buffer_.get(), width_ * 3, width_, height_,
                                frame.y.data(), frame.y_stride, frame.u.data(),
                                frame.u_stride, frame.v.data(), frame.v_stride);
+      frame.time = frame_time;
       on_image_frame(std::move(frame));
     }
   }

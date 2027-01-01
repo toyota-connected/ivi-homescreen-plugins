@@ -98,6 +98,10 @@ class camera_stream {
   [[nodiscard]] std::string camera_id() const { return camera_id_; }
   [[nodiscard]] int camera_width() const { return width_; }
   [[nodiscard]] int camera_height() const { return height_; }
+  // In frames a second: 0 if the camera does not say.
+  [[nodiscard]] double rate() const {
+    return mode_.rate ? mode_.rate->value() : 0.0;
+  }
   // Saves the current frame as a JPEG in the user's Pictures directory and
   // returns its path, or nullopt, after logging, if it could not be saved.
   // It is turned |rotation| degrees counterclockwise first: 0, 90, 180 or 270.
@@ -128,6 +132,8 @@ class camera_stream {
     std::vector<uint8_t> y;
     std::vector<uint8_t> u;
     std::vector<uint8_t> v;
+    // When PipeWire had it, in CLOCK_MONOTONIC's nanoseconds.
+    int64_t time{};
   };
   // Called on PipeWire's thread.
   std::function<void(I420Frame frame)> on_image_frame;
@@ -191,6 +197,10 @@ class camera_stream {
 
   // Private methods
   void HandleProcess();
+  // When PipeWire had the picture being handled, in CLOCK_MONOTONIC's
+  // nanoseconds.
+  int64_t FrameTime();
+  int64_t cycle_time_{};
 
   // Runs frames until the exposure has settled, |least| at least, and gives
   // the last one's mean luma: empty if none came, or on Stop().
