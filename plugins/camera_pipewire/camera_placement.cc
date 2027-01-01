@@ -60,6 +60,26 @@ int PictureTurn(
       placement.lens_direction == LensDirection::kFront, device);
 }
 
+plugin_common_camera::DeviceOrientation ReportedOrientation(
+    const bool made_for_portrait,
+    const plugin_common_camera::DeviceOrientation held) {
+  using plugin_common_camera::DeviceOrientation;
+  if (made_for_portrait) {
+    return held;
+  }
+  switch (held) {
+    case DeviceOrientation::kPortraitUp:
+      return DeviceOrientation::kLandscapeRight;
+    case DeviceOrientation::kLandscapeRight:
+      return DeviceOrientation::kPortraitDown;
+    case DeviceOrientation::kPortraitDown:
+      return DeviceOrientation::kLandscapeLeft;
+    case DeviceOrientation::kLandscapeLeft:
+      break;
+  }
+  return DeviceOrientation::kPortraitUp;
+}
+
 const char* LensDirectionName(const LensDirection direction) {
   switch (direction) {
     case LensDirection::kFront:

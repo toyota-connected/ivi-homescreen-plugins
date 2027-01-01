@@ -139,11 +139,18 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   // Puts out a torch left on.
   void ForgetCapture(int64_t texture_id);
   // How the device is held, from its accelerometer once a built-in camera is
-  // used.  -1 until it is known.  Written on the watcher's thread, so it
+  // found.  -1 until it is known.  Written on the watcher's thread, so it
   // comes before that.
   std::atomic<int> held_{-1};
   std::unique_ptr<plugin_common_camera::DeviceOrientationWatcher>
       orientation_watcher_;
+  // Starts that watcher for a built-in camera: |placement| tells how the device
+  // is made to be held.
+  void WatchOrientation(const CameraPlacement& placement);
+  bool made_for_portrait_{false};
+  // Tells camera_linux how the device is held, once that is known.
+  void SendOrientation();
+  static void OnOrientationTask(void* user_data);
   // The counterclockwise turn for a picture taken now.
   [[nodiscard]] int TurnFor(const Capture& capture) const;
 

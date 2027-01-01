@@ -89,6 +89,28 @@ TEST(PictureTurn, LeavesAnUpsideDownSensorToLibcamera) {
             180);
 }
 
+TEST(ReportedOrientation, IsTheOneThatTurnsPicturesTheSame) {
+  using plugin_common_camera::DeviceOrientation;
+  EXPECT_EQ(ReportedOrientation(true, DeviceOrientation::kPortraitUp),
+            DeviceOrientation::kPortraitUp);
+  EXPECT_EQ(ReportedOrientation(false, DeviceOrientation::kPortraitUp),
+            DeviceOrientation::kLandscapeRight);
+  for (const char* rotation : {"0", "90", "270"}) {
+    for (const char* location : {"front", "back"}) {
+      const CameraPlacement placement = PlaceCamera(location, rotation);
+      for (const auto held :
+           {DeviceOrientation::kPortraitUp, DeviceOrientation::kLandscapeLeft,
+            DeviceOrientation::kPortraitDown,
+            DeviceOrientation::kLandscapeRight}) {
+        const auto reported =
+            ReportedOrientation(placement.sensor_orientation % 180 != 0, held);
+        EXPECT_EQ(PictureTurn(placement, reported, std::nullopt),
+                  PictureTurn(placement, std::nullopt, held));
+      }
+    }
+  }
+}
+
 TEST(LensDirectionName, NamesThemAsCameraLinuxReadsThem) {
   EXPECT_STREQ(LensDirectionName(LensDirection::kFront), "front");
   EXPECT_STREQ(LensDirectionName(LensDirection::kBack), "back");

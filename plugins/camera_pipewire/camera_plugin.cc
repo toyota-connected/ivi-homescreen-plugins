@@ -213,7 +213,62 @@ CameraPlugin::CameraPlugin(flutter::PluginRegistrarDesktop* plugin_registrar,
         }
         DisposeAll();
         result->Success();
+        // The new Dart code has not been told.
+        SendOrientation();
       });
+}
+
+void CameraPlugin::WatchOrientation(const CameraPlacement& placement) {
+  if (placement.lens_direction == LensDirection::kExternal) {
+    return;
+  }
+  if (placement.sensor_orientation % 180 != 0) {
+    made_for_portrait_ = true;
+  }
+  if (orientation_watcher_) {
+    return;
+  }
+  orientation_watcher_ =
+      std::make_unique<plugin_common_camera::DeviceOrientationWatcher>(
+          [this](const plugin_common_camera::DeviceOrientation held) {
+            held_ = static_cast<int>(held);
+            if (ihs_pv_post_platform_task != nullptr) {
+              // NOLINTNEXTLINE(performance-no-int-to-ptr)
+              ihs_pv_post_platform_task(&OnOrientationTask,
+                                        reinterpret_cast<void*>(token_));
+            }
+          });
+}
+
+// static
+void CameraPlugin::OnOrientationTask(void* user_data) {
+  CameraPlugin* plugin = nullptr;
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    const auto it = g_plugins.find(reinterpret_cast<uintptr_t>(user_data));
+    if (it != g_plugins.end()) {
+      plugin = it->second;
+    }
+  }
+  // The plugin is destroyed on this thread, so it cannot go in between.
+  if (plugin) {
+    plugin->SendOrientation();
+  }
+}
+
+void CameraPlugin::SendOrientation() {
+  const int held = held_;
+  if (held < 0) {
+    return;
+  }
+  const char* name =
+      plugin_common_camera::DeviceOrientationName(ReportedOrientation(
+          made_for_portrait_,
+          static_cast<plugin_common_camera::DeviceOrientation>(held)));
+  ihs::log::debug("[camera_plugin] device orientation: {}", name);
+  lifecycle_channel_->InvokeMethod(
+      "deviceOrientation",
+      std::make_unique<flutter::EncodableValue>(std::string(name)));
 }
 
 void CameraPlugin::DisposeAll() {
@@ -359,6 +414,7 @@ ErrorOr<flutter::EncodableList> CameraPlugin::GetCameraDescriptions() {
   for (size_t i = 0; i < named.size(); ++i) {
     std::string api = "no device";
     const CameraPlacement placement = PlaceNode(nodes[i], &api);
+    WatchOrientation(placement);
     ihs::log::debug("[camera_plugin] detected camera: {} (node {}, {}), {}, {}",
                     named[i].name, named[i].id, api,
                     LensDirectionName(placement.lens_direction),
@@ -523,14 +579,7 @@ void CameraPlugin::Create(
   if (capture.placement.lens_direction == LensDirection::kBack) {
     capture.flash = plugin_common_camera::FlashLed::Find();
   }
-  if (capture.placement.lens_direction != LensDirection::kExternal &&
-      !orientation_watcher_) {
-    orientation_watcher_ =
-        std::make_unique<plugin_common_camera::DeviceOrientationWatcher>(
-            [this](const plugin_common_camera::DeviceOrientation held) {
-              held_ = static_cast<int>(held);
-            });
-  }
+  WatchOrientation(capture.placement);
   AddImageStream(texture_id, std::move(listened));
   ihs::log::debug("[camera_plugin] camera_id {}'s texture_id: {}", camera_id,
                   texture_id);
