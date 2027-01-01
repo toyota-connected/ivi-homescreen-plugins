@@ -324,11 +324,11 @@ bool CameraPlugin::Connect() {
     for (const auto& [id, stream] : TextureId_CameraStream) {
       stream->Stop();
     }
+    // One that is beginning may be looking for its source of sound there.
     for (auto& [id, entry] : recordings_) {
       if (entry.worker.joinable()) {
         entry.worker.join();
       }
-      entry.recording->StopSound();
     }
     for (std::thread& thread : finishing_) {
       thread.join();

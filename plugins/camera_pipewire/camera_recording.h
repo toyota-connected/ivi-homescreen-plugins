@@ -39,14 +39,12 @@ class CameraRecording {
   // reason if it cannot record.
   std::optional<std::string> Begin();
 
-  // Called on PipeWire's thread.
+  // Called on the camera's thread.
   void AddPicture(const VideoRecorder::I420Picture& picture, int64_t time) {
     recorder_->AddPicture(picture, time);
   }
   void Pause();
   void Resume();
-  // Goes on in silence: for when the PipeWire connection is to go.
-  void StopSound();
   // Stops the sound and writes the file, or deletes it and gives the reason if
   // there is no whole video in it.  Takes a moment.  Does nothing the second
   // time.
@@ -59,7 +57,7 @@ class CameraRecording {
 
   VideoRecorder::Settings settings_;
   std::unique_ptr<VideoRecorder> recorder_;
-  // Set on PipeWire's thread.
+  // Set on the sound's thread.
   std::mutex sound_mutex_;
   std::condition_variable sound_changed_;
   bool sound_came_{false};

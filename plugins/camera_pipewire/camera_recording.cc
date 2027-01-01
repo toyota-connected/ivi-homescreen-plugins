@@ -72,7 +72,7 @@ bool CameraRecording::StartSound() {
     // It may be a serial number, or of a class that is not listed.
     ihs::log::debug("[CameraRecording] no sound node is named {}", source);
   }
-  if (!sound_.Start(graph.threadLoop(), graph.core(), source, sink,
+  if (!sound_.Start(source, sink,
                     [this](const int16_t* samples, const int64_t frames,
                            const int64_t time) {
                       if (recording_) {
@@ -120,10 +120,6 @@ void CameraRecording::Pause() {
 
 void CameraRecording::Resume() {
   recorder_->Resume(Now());
-}
-
-void CameraRecording::StopSound() {
-  sound_.Stop();
 }
 
 std::optional<std::string> CameraRecording::Finish() {
