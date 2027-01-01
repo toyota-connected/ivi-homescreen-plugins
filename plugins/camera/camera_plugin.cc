@@ -90,6 +90,11 @@ std::shared_ptr<CameraView> CameraPlugin::MakeView(const std::string& id,
                                          std::move(camera), id, fitted);
 }
 
+CameraControls* CameraPlugin::Controls(const CameraView& view) {
+  const auto* shown = dynamic_cast<const LibcameraView*>(&view);
+  return shown != nullptr ? shown->controls() : nullptr;
+}
+
 std::unique_ptr<SoundSource> CameraPlugin::MakeSound() {
 #ifdef CAMERA_ALSA
   return std::make_unique<AlsaSound>();

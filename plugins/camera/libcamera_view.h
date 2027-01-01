@@ -22,6 +22,7 @@
 
 #include <flutter/texture_registrar.h>
 
+#include "camera/camera_controls.h"
 #include "camera/camera_view.h"
 
 namespace libcamera {
@@ -48,6 +49,8 @@ class LibcameraView final : public CameraView {
   static CameraMode FitMode(libcamera::Camera& camera, CameraMode mode);
 
   [[nodiscard]] std::string camera_id() const override { return id_; }
+  // Its zoom, exposure and focus.
+  [[nodiscard]] CameraControls* controls() const;
   bool Start() override;
   void Stop() override;
   // The camera goes on, so that its exposure does.

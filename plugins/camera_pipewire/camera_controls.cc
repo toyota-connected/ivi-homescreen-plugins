@@ -17,7 +17,6 @@
 #include "camera_controls.h"
 
 #include <algorithm>
-#include <cmath>
 
 #include <spa/param/props.h>
 #include <spa/pod/iter.h>
@@ -26,13 +25,6 @@
 static_assert(camera_plugin::kExposureControl == SPA_PROP_exposure);
 
 namespace camera_plugin {
-
-namespace {
-
-// The levels across a range whose least is not above 0.
-constexpr double kUnscaledMaxLevel = 4.0;
-
-}  // namespace
 
 std::optional<Control> ReadControl(const spa_pod* prop_info) {
   if (prop_info == nullptr ||
@@ -113,17 +105,6 @@ std::optional<Control> ReadControl(const spa_pod* prop_info) {
   return control;
 }
 
-const Control* FindControl(const std::vector<Control>& controls,
-                           const uint32_t id,
-                           const Control::Kind kind) {
-  for (const Control& control : controls) {
-    if (control.id == id && control.kind == kind) {
-      return &control;
-    }
-  }
-  return nullptr;
-}
-
 std::map<uint32_t, int32_t> ReadControlValues(const spa_pod* props) {
   std::map<uint32_t, int32_t> values;
   if (props == nullptr ||
@@ -141,78 +122,6 @@ std::map<uint32_t, int32_t> ReadControlValues(const spa_pod* props) {
     }
   }
   return values;
-}
-
-double MaxZoomLevel(const ControlRange& range) {
-  if (range.max <= range.min) {
-    return 1.0;
-  }
-  if (range.min > 0) {
-    return static_cast<double>(range.max) / range.min;
-  }
-  return kUnscaledMaxLevel;
-}
-
-int32_t ZoomValue(const ControlRange& range, const double level) {
-  if (range.max <= range.min) {
-    return range.min;
-  }
-  double value = 0;
-  if (range.min > 0) {
-    value = level * range.min;
-  } else {
-    value = range.min + (level - 1.0) / (kUnscaledMaxLevel - 1.0) *
-                            (static_cast<double>(range.max) - range.min);
-  }
-  // To the nearest step from the least.
-  const double steps = std::round((value - range.min) / range.step);
-  const double snapped = range.min + steps * range.step;
-  return static_cast<int32_t>(std::clamp(
-      snapped, static_cast<double>(range.min), static_cast<double>(range.max)));
-}
-
-namespace {
-
-bool HasMode(const Control& menu, const int32_t mode) {
-  return std::find(menu.menu.begin(), menu.menu.end(), mode) != menu.menu.end();
-}
-
-}  // namespace
-
-std::optional<int32_t> AutoExposureMode(const Control& menu) {
-  for (const int32_t mode :
-       {kExposureAperturePriority, kExposureAuto, kExposureShutterPriority}) {
-    if (HasMode(menu, mode)) {
-      return mode;
-    }
-  }
-  return std::nullopt;
-}
-
-std::optional<int32_t> ManualExposureMode(const Control& menu) {
-  if (HasMode(menu, kExposureManual)) {
-    return kExposureManual;
-  }
-  return std::nullopt;
-}
-
-double RoundExposureOffset(const double offset) {
-  const double steps = std::round(offset / kExposureOffsetStep);
-  return std::clamp(steps * kExposureOffsetStep, -kMaxExposureOffset,
-                    kMaxExposureOffset);
-}
-
-int32_t ExposureValue(const ControlRange& range,
-                      const int32_t base,
-                      const double offset) {
-  if (range.max <= range.min) {
-    return range.min;
-  }
-  const double value = base * std::exp2(offset);
-  const double steps = std::round((value - range.min) / range.step);
-  const double snapped = range.min + steps * range.step;
-  return static_cast<int32_t>(std::clamp(
-      snapped, static_cast<double>(range.min), static_cast<double>(range.max)));
 }
 
 }  // namespace camera_plugin

@@ -16,6 +16,8 @@
 
 #include "camera_host.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -528,8 +530,14 @@ void CameraHost::Initialize(
 
   ihs::log::debug("[camera_plugin] start the stream for camera_id: {}",
                   view->camera_id());
-  ResetControls(texture_id);
-  if (!Connect() || !view->Start()) {
+  const bool connected = Connect();
+  if (connected) {
+    // The camera chooses its exposure and focus, as the app is told.
+    if (CameraControls* controls = Controls(*view)) {
+      controls->Reset();
+    }
+  }
+  if (!connected || !view->Start()) {
     result(ErrorOr<PlatformSize>(
         FlutterError("initialize_failed", "Could not start the camera.")));
     return;
@@ -932,24 +940,48 @@ void CameraHost::OnTask(void* user_data) {
   }
 }
 
-// What a camera without controls answers: a plugin that reaches them overrides
-// these.
+namespace {
+
+FlutterError NoCamera() {
+  return FlutterError("camera_not_found", "No camera for this texture id.");
+}
+
+}  // namespace
 
 ErrorOr<double> CameraHost::GetMinZoomLevel(const int64_t texture_id) {
-  return WithoutControl(texture_id, 1.0);
+  if (!FindView(texture_id)) {
+    return ErrorOr<double>(NoCamera());
+  }
+  return ErrorOr<double>(1.0);
 }
 
 ErrorOr<double> CameraHost::GetMaxZoomLevel(const int64_t texture_id) {
-  return WithoutControl(texture_id, 1.0);
+  const auto view = FindView(texture_id);
+  if (!view) {
+    return ErrorOr<double>(NoCamera());
+  }
+  CameraControls* controls = Controls(*view);
+  return ErrorOr<double>(controls != nullptr ? controls->MaxZoom() : 1.0);
 }
 
 std::optional<FlutterError> CameraHost::SetZoomLevel(const int64_t texture_id,
                                                      const double zoom) {
-  if (!FindView(texture_id)) {
-    return FlutterError("camera_not_found", "No camera for this texture id.");
+  const auto view = FindView(texture_id);
+  if (!view) {
+    return NoCamera();
   }
-  if (!(std::abs(zoom - 1.0) <= 1e-6)) {
-    return FlutterError("ZOOM_ERROR", "This camera has no zoom.");
+  CameraControls* controls = Controls(*view);
+  const double max = controls != nullptr ? controls->MaxZoom() : 1.0;
+  // A little over, as the level is a double the app may have worked out.
+  if (!(zoom >= 1.0 - 1e-6 && zoom <= max + 1e-6)) {
+    return FlutterError(
+        "ZOOM_ERROR",
+        fmt::format("Zoom level {} is not from 1 to {}.", zoom, max));
+  }
+  if (controls != nullptr) {
+    if (const char* why = controls->SetZoom(std::clamp(zoom, 1.0, max))) {
+      return FlutterError("ZOOM_ERROR", why);
+    }
   }
   return std::nullopt;
 }
@@ -957,55 +989,87 @@ std::optional<FlutterError> CameraHost::SetZoomLevel(const int64_t texture_id,
 std::optional<FlutterError> CameraHost::SetExposureLocked(
     const int64_t texture_id,
     const bool locked) {
-  if (!FindView(texture_id)) {
-    return FlutterError("camera_not_found", "No camera for this texture id.");
+  const auto view = FindView(texture_id);
+  if (!view) {
+    return NoCamera();
   }
-  if (locked) {
-    return FlutterError("EXPOSURE_ERROR",
-                        "This camera's exposure cannot be locked.");
+  CameraControls* controls = Controls(*view);
+  const char* why = controls != nullptr ? controls->LockExposure(locked)
+                    : locked ? "This camera's exposure cannot be locked."
+                             : nullptr;
+  if (why != nullptr) {
+    return FlutterError("EXPOSURE_ERROR", why);
   }
   return std::nullopt;
 }
 
+ErrorOr<double> CameraHost::MaxOffset(const int64_t texture_id) {
+  const auto view = FindView(texture_id);
+  if (!view) {
+    return ErrorOr<double>(NoCamera());
+  }
+  CameraControls* controls = Controls(*view);
+  return ErrorOr<double>(controls != nullptr && controls->TakesOffsets()
+                             ? kMaxExposureOffset
+                             : 0.0);
+}
+
 ErrorOr<double> CameraHost::GetMinExposureOffset(const int64_t texture_id) {
-  return WithoutControl(texture_id, 0.0);
+  ErrorOr<double> max = MaxOffset(texture_id);
+  if (max.has_error() || max.value() == 0.0) {
+    return max;
+  }
+  return ErrorOr<double>(-max.value());
 }
 
 ErrorOr<double> CameraHost::GetMaxExposureOffset(const int64_t texture_id) {
-  return WithoutControl(texture_id, 0.0);
+  return MaxOffset(texture_id);
 }
 
 ErrorOr<double> CameraHost::GetExposureOffsetStepSize(
     const int64_t texture_id) {
-  return WithoutControl(texture_id, 0.0);
+  ErrorOr<double> max = MaxOffset(texture_id);
+  if (max.has_error() || max.value() == 0.0) {
+    return max;
+  }
+  return ErrorOr<double>(kExposureOffsetStep);
 }
 
 ErrorOr<double> CameraHost::SetExposureOffset(const int64_t texture_id,
                                               const double offset) {
-  if (FindView(texture_id) && !(std::abs(offset) <= 1e-6)) {
-    return ErrorOr<double>(FlutterError(
-        "EXPOSURE_OFFSET_ERROR", "This camera takes no exposure offset."));
+  ErrorOr<double> max = MaxOffset(texture_id);
+  if (max.has_error()) {
+    return max;
   }
-  return WithoutControl(texture_id, 0.0);
-}
-
-std::optional<FlutterError> CameraHost::SetFocusLocked(
-    const int64_t texture_id,
-    const bool /* locked */) {
-  if (!FindView(texture_id)) {
-    return FlutterError("camera_not_found", "No camera for this texture id.");
-  }
-  // A fixed focus is as good as either.
-  return std::nullopt;
-}
-
-ErrorOr<double> CameraHost::WithoutControl(const int64_t texture_id,
-                                           const double value) const {
-  if (!FindView(texture_id)) {
+  // A little over, as the offset is a double the app may have worked out.
+  if (!(std::abs(offset) <= max.value() + 1e-6)) {
     return ErrorOr<double>(
-        FlutterError("camera_not_found", "No camera for this texture id."));
+        FlutterError("EXPOSURE_OFFSET_ERROR",
+                     fmt::format("Exposure offset {} is not from {} to {}.",
+                                 offset, -max.value(), max.value())));
   }
-  return ErrorOr<double>(value);
+  if (max.value() == 0.0) {
+    return ErrorOr<double>(0.0);
+  }
+  const double rounded = RoundExposureOffset(offset);
+  if (const char* why = Controls(*FindView(texture_id))->SetOffset(rounded)) {
+    return ErrorOr<double>(FlutterError("EXPOSURE_OFFSET_ERROR", why));
+  }
+  return ErrorOr<double>(rounded);
+}
+
+std::optional<FlutterError> CameraHost::SetFocusLocked(const int64_t texture_id,
+                                                       const bool locked) {
+  const auto view = FindView(texture_id);
+  if (!view) {
+    return NoCamera();
+  }
+  if (CameraControls* controls = Controls(*view)) {
+    if (const char* why = controls->LockFocus(locked)) {
+      return FlutterError("FOCUS_ERROR", why);
+    }
+  }
+  return std::nullopt;
 }
 
 void CameraHost::PausePreview(

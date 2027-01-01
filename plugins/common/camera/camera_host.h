@@ -34,6 +34,7 @@
 #include <flutter/method_channel.h>
 #include <flutter/plugin_registrar.h>
 
+#include "camera_controls.h"
 #include "camera_modes.h"
 #include "camera_placement.h"
 #include "camera_recording.h"
@@ -140,9 +141,10 @@ class CameraHost : public flutter::Plugin, public CameraApi {
                                                const CameraMode& mode) = 0;
   // Called before a camera is started: false if none can be.
   virtual bool Connect() = 0;
-  // Lets the camera choose its exposure and focus, as initialize() tells the
-  // app.  Before it is started.
-  virtual void ResetControls(int64_t /* texture_id */) {}
+  // The zoom, exposure and focus of the camera |view| shows: null for none.
+  virtual CameraControls* Controls(const CameraView& /* view */) {
+    return nullptr;
+  }
   // Where a recording's sound comes from: null for none.
   virtual std::unique_ptr<SoundSource> MakeSound() { return nullptr; }
 
@@ -161,9 +163,8 @@ class CameraHost : public flutter::Plugin, public CameraApi {
   }
 
  private:
-  // |value|, or an error if there is no such camera.
-  [[nodiscard]] ErrorOr<double> WithoutControl(int64_t texture_id,
-                                               double value) const;
+  // The most an exposure offset of the camera can be: 0 if it takes none.
+  ErrorOr<double> MaxOffset(int64_t texture_id);
 
   // Read on the camera's thread.
   std::atomic<bool> image_stream_active_{false};

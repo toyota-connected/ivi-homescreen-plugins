@@ -17,8 +17,11 @@
 add_executable(camera_pipewire_camera_controls_test
         camera_controls_test.cc
         ../../camera_controls.cc
+        ../../../common/camera/device_controls.cc
 )
-target_include_directories(camera_pipewire_camera_controls_test PRIVATE ../..)
+target_include_directories(camera_pipewire_camera_controls_test PRIVATE
+        ../..
+        ../../../common)
 target_link_libraries(camera_pipewire_camera_controls_test PRIVATE
         toolchain::toolchain
         gtest_main

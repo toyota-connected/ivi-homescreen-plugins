@@ -17,6 +17,7 @@
 add_executable(camera_pipewire_find_cameras_test
         find_cameras_test.cc
         ../../camera_controls.cc
+        ../../../common/camera/device_controls.cc
         ../../camera_offers.cc
         ../../pipewire_graph.cc
 )
