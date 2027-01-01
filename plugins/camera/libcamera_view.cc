@@ -33,6 +33,8 @@
 
 #include "libcamera_formats.h"
 #include "logging/logging.h"
+#include "sensor_controls.h"
+#include "v4l2_controls.h"
 
 namespace camera_plugin {
 
@@ -85,6 +87,9 @@ struct LibcameraView::Impl {
   // Empty: libcamera is not asked for a rate.
   std::optional<int64_t> frame_duration;
   std::atomic<bool> paused{false};
+  SensorControls sensor;
+  // Instead of |sensor|, for a USB camera.
+  std::unique_ptr<DeviceControls> device;
 
   // Waits for the first picture, to report that none came.
   std::mutex watch_mutex;
@@ -98,7 +103,8 @@ struct LibcameraView::Impl {
   void OnDisconnected();
   // |request| is not const: its metadata() is not before 0.5.
   void Show(libcamera::Request& request, const libcamera::FrameBuffer& buffer);
-  void Limit(libcamera::Request* request) const;
+  // Puts the rate and what the app set in |request|.
+  void Control(libcamera::Request* request);
   void EndWatch();
 };
 
@@ -126,12 +132,15 @@ bool LibcameraView::Impl::Map(const libcamera::FrameBuffer& buffer) {
   return !list.empty();
 }
 
-void LibcameraView::Impl::Limit(libcamera::Request* request) const {
+void LibcameraView::Impl::Control(libcamera::Request* request) {
   if (frame_duration) {
     // An initializer list: the control is a libcamera::Span before 0.8, a
     // std::span from then on.
     request->controls().set(libcamera::controls::FrameDurationLimits,
                             {*frame_duration, *frame_duration});
+  }
+  if (!device) {
+    sensor.Apply(request->controls());
   }
 }
 
@@ -151,7 +160,7 @@ void LibcameraView::Impl::OnRequest(libcamera::Request* request) {
     Show(*request, *buffer);
   }
   request->reuse(libcamera::Request::ReuseBuffers);
-  Limit(request);
+  Control(request);
   camera->queueRequest(request);
 }
 
@@ -196,6 +205,7 @@ void LibcameraView::Impl::Show(libcamera::Request& request,
   }
   if (time && gain) {
     picture.exposure = static_cast<double>(*time) * static_cast<double>(*gain);
+    sensor.Told({static_cast<double>(*time), static_cast<double>(*gain)});
   }
   // AeState from 0.5 on, AeLocked before.
 #if LIBCAMERA_VERSION_MAJOR == 0 && LIBCAMERA_VERSION_MINOR < 5
@@ -230,6 +240,22 @@ LibcameraView::LibcameraView(flutter::TextureRegistrar* textures,
       id_(std::move(id)),
       impl_(std::make_unique<Impl>(this)) {
   impl_->camera = std::move(camera);
+  if (!impl_->camera) {
+    return;
+  }
+  for (const int fd : OpenDevices(*impl_->camera)) {
+    auto device = V4l2Controls::Make(fd);
+    if (device && !impl_->device) {
+      impl_->device = std::make_unique<DeviceControls>(std::move(device));
+    }
+  }
+}
+
+CameraControls* LibcameraView::controls() const {
+  if (impl_->device) {
+    return impl_->device.get();
+  }
+  return &impl_->sensor;
 }
 
 LibcameraView::~LibcameraView() {
@@ -293,6 +319,7 @@ const char* LibcameraView::StartCamera() {
     s.frame_duration = static_cast<int64_t>(1e6 / mode().rate->value());
   }
   s.min_gain = MinGain(*s.camera);
+  s.sensor.Configure(s.camera->controls(), s.frame_duration);
   for (const auto& buffer : s.allocator->buffers(stream.stream())) {
     if (!s.Map(*buffer)) {
       return "its buffers cannot be read";
@@ -302,7 +329,7 @@ const char* LibcameraView::StartCamera() {
       return "it takes no requests";
     }
     // In the requests: rkisp1 ignores the controls given to start().
-    s.Limit(request.get());
+    s.Control(request.get());
     s.requests.push_back(std::move(request));
   }
   s.camera->requestCompleted.connect(&s, &Impl::OnRequest);

@@ -26,8 +26,6 @@
 namespace camera_plugin {
 namespace {
 
-constexpr ControlRange kBrio{100, 400, 1, 100};
-
 TEST(ReadControl, ReadsAStepAndARange) {
   std::array<uint8_t, 1024> buffer{};
   spa_pod_builder b{};
@@ -145,62 +143,6 @@ TEST(ReadControlValues, ReadsIntsAndBools) {
   EXPECT_EQ(values.at(kExposureControl), 156);
   EXPECT_EQ(values.at(kAutoFocusControl), 1);
   EXPECT_TRUE(ReadControlValues(nullptr).empty());
-}
-
-TEST(Exposure, OffsetsScaleTheLockedTime) {
-  // As the MX Brio's exposure time.
-  const ControlRange brio{3, 2047, 1, 156};
-  EXPECT_EQ(ExposureValue(brio, 156, 0.0), 156);
-  EXPECT_EQ(ExposureValue(brio, 156, 1.0), 312);
-  EXPECT_EQ(ExposureValue(brio, 156, -2.0), 39);
-  EXPECT_EQ(ExposureValue(brio, 156, 1.0 / 3.0), 197);
-  // Kept in range.
-  EXPECT_EQ(ExposureValue(brio, 1500, 2.0), 2047);
-  EXPECT_EQ(ExposureValue(brio, 4, -2.0), 3);
-  // To the step.
-  const ControlRange tens{10, 1000, 10, 100};
-  EXPECT_EQ(ExposureValue(tens, 100, 1.0 / 3.0), 130);
-}
-
-TEST(Exposure, OffsetsAreThirdsFromMinusTwoToTwo) {
-  EXPECT_DOUBLE_EQ(RoundExposureOffset(0.0), 0.0);
-  EXPECT_DOUBLE_EQ(RoundExposureOffset(0.3), 1.0 / 3.0);
-  EXPECT_DOUBLE_EQ(RoundExposureOffset(-0.7), -2.0 / 3.0);
-  EXPECT_DOUBLE_EQ(RoundExposureOffset(2.0), 2.0);
-  EXPECT_DOUBLE_EQ(RoundExposureOffset(5.0), 2.0);
-  EXPECT_DOUBLE_EQ(RoundExposureOffset(-5.0), -2.0);
-}
-
-TEST(Zoom, IsTheValueOverTheLeast) {
-  EXPECT_DOUBLE_EQ(MaxZoomLevel(kBrio), 4.0);
-  EXPECT_EQ(ZoomValue(kBrio, 1.0), 100);
-  EXPECT_EQ(ZoomValue(kBrio, 2.5), 250);
-  EXPECT_EQ(ZoomValue(kBrio, 4.0), 400);
-  EXPECT_EQ(ZoomValue(kBrio, 1.234), 123);
-}
-
-TEST(Zoom, KeepsToTheRangeAndTheStep) {
-  EXPECT_EQ(ZoomValue(kBrio, 0.5), 100);
-  EXPECT_EQ(ZoomValue(kBrio, 9.0), 400);
-  // Steps of 10 from 100.
-  const ControlRange tens{100, 500, 10, 100};
-  EXPECT_DOUBLE_EQ(MaxZoomLevel(tens), 5.0);
-  EXPECT_EQ(ZoomValue(tens, 1.234), 120);
-  EXPECT_EQ(ZoomValue(tens, 1.26), 130);
-}
-
-TEST(Zoom, SpreadsARangeFromZeroOverOneToFour) {
-  const ControlRange from_zero{0, 30, 1, 0};
-  EXPECT_DOUBLE_EQ(MaxZoomLevel(from_zero), 4.0);
-  EXPECT_EQ(ZoomValue(from_zero, 1.0), 0);
-  EXPECT_EQ(ZoomValue(from_zero, 2.5), 15);
-  EXPECT_EQ(ZoomValue(from_zero, 4.0), 30);
-}
-
-TEST(Zoom, IsOneLevelWithoutAControl) {
-  const ControlRange none{};
-  EXPECT_DOUBLE_EQ(MaxZoomLevel(none), 1.0);
-  EXPECT_EQ(ZoomValue(none, 1.0), 0);
 }
 
 }  // namespace

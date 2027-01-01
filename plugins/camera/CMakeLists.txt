@@ -20,6 +20,8 @@ pkg_check_modules(CAMERA IMPORTED_TARGET REQUIRED libcamera)
 add_library(plugin_camera_libcamera STATIC
         libcamera_list.cc
         libcamera_view.cc
+        sensor_controls.cc
+        v4l2_controls.cc
 )
 set_target_properties(plugin_camera_libcamera PROPERTIES CXX_STANDARD 20)
 target_link_libraries(plugin_camera_libcamera PRIVATE
@@ -58,4 +60,8 @@ if (CAMERA_ALSA_FOUND)
     endif ()
 else ()
     message(STATUS "camera plugin: no ALSA, so videos have no sound")
+endif ()
+
+if (BUILD_UNIT_TESTS)
+    add_subdirectory(test/sensor_controls)
 endif ()

@@ -60,25 +60,6 @@ std::vector<CameraRate> DeviceRates(const std::vector<int>& devices,
   return rates;
 }
 
-std::vector<int> OpenDevices(const libcamera::Camera& camera) {
-  std::vector<int> fds;
-  const auto numbers =
-      camera.properties().get(libcamera::properties::SystemDevices);
-  if (!numbers) {
-    return fds;
-  }
-  for (const int64_t number : *numbers) {
-    const auto device = static_cast<dev_t>(number);
-    const std::string path = "/dev/char/" + std::to_string(major(device)) +
-                             ":" + std::to_string(minor(device));
-    if (const int fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        fd >= 0) {
-      fds.push_back(fd);
-    }
-  }
-  return fds;
-}
-
 std::string Location(const libcamera::Camera& camera) {
   const auto location =
       camera.properties().get(libcamera::properties::Location);
@@ -97,6 +78,25 @@ std::string Location(const libcamera::Camera& camera) {
 }
 
 }  // namespace
+
+std::vector<int> OpenDevices(const libcamera::Camera& camera) {
+  std::vector<int> fds;
+  const auto numbers =
+      camera.properties().get(libcamera::properties::SystemDevices);
+  if (!numbers) {
+    return fds;
+  }
+  for (const int64_t number : *numbers) {
+    const auto device = static_cast<dev_t>(number);
+    const std::string path = "/dev/char/" + std::to_string(major(device)) +
+                             ":" + std::to_string(minor(device));
+    if (const int fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        fd >= 0) {
+      fds.push_back(fd);
+    }
+  }
+  return fds;
+}
 
 LibcameraList::LibcameraList() = default;
 

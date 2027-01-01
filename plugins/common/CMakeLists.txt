@@ -139,6 +139,7 @@ if (TARGET plugin_common_camera_view)
             camera/camera_names.cc
             camera/camera_placement.cc
             camera/camera_recording.cc
+            camera/device_controls.cc
             camera/messages.g.cc
     )
     target_include_directories(plugin_common_camera_host PUBLIC . ${PROJECT_BINARY_DIR})
@@ -155,6 +156,7 @@ if (BUILD_UNIT_TESTS)
     add_subdirectory(camera/test/camera_names)
     add_subdirectory(camera/test/camera_placement)
     add_subdirectory(camera/test/camera_view)
+    add_subdirectory(camera/test/device_controls)
     add_subdirectory(camera/test/i420)
     add_subdirectory(camera/test/nv12)
     add_subdirectory(camera/test/picture_rgb)

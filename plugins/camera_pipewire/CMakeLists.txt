@@ -29,6 +29,8 @@ add_library(plugin_camera_pipewire STATIC
         camera_controls.h
         camera_offers.cc
         camera_offers.h
+        node_controls.cc
+        node_controls.h
         pipewire_sound.cc
         pipewire_sound.h
         sound_capture.cc

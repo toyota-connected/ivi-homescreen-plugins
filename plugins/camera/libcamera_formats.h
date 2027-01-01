@@ -46,6 +46,9 @@ std::unique_ptr<libcamera::CameraConfiguration> Configure(
     libcamera::Camera& camera,
     const CameraMode& mode);
 
+// |camera|'s V4L2 devices, for the caller to close.
+std::vector<int> OpenDevices(const libcamera::Camera& camera);
+
 }  // namespace camera_plugin
 
 #endif  // PLUGINS_CAMERA_LIBCAMERA_FORMATS_H_
