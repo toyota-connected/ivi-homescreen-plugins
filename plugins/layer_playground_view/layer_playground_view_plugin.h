@@ -32,7 +32,7 @@
 // GetDmabuf) is gated on BUILD_COMPOSITOR (defined by the generated
 // config/common.h above). Built without it, the plugin compiles to an inert
 // stub — it registers but produces no native content — matching the other
-// compositor plugins (comp_surf, comp_region). A hard #error here would break
+// compositor plugins (comp_region). A hard #error here would break
 // the CI static-analysis build (clang-tidy / CodeQL configure the compositor
 // off), so the graceful #if BUILD_COMPOSITOR gating below is the convention.
 
