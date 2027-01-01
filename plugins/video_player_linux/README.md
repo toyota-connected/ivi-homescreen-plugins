@@ -233,13 +233,14 @@ videos at 30 fps keep their size there.
 
 Environment variables:
 
-* `VIDEO_PLAYER_HTTP_TIMEOUT` is how many seconds a source may take to answer
-  (default 30).  `0` waits for good.  The probe before it still gives up after
-  10 s.
+* `VIDEO_PLAYER_HTTP_TIMEOUT` is how many seconds an HTTP source may take to
+  answer (default 30).  `0` waits for good.  The probe before it still gives up
+  after 10 s.
 * `VIDEO_PLAYER_USER_AGENT` and `VIDEO_PLAYER_PROXY` set the user agent and the
   proxy of an HTTP source.
 * `VIDEO_PLAYER_RTSP_LATENCY` is how many milliseconds of an RTSP stream are
-  buffered (default 200).
+  buffered (default 200).  The stream comes over UDP.  Where no packet arrives
+  within 1 s, as behind a firewall, it turns to TCP.
 * `VIDEO_PLAYER_CONNECTION_SPEED` is the speed of the network in kbit/s
   (default 10000), from which an adaptive stream picks its quality.
 * `VIDEO_PLAYER_BUFFER_SIZE` in bytes and `VIDEO_PLAYER_BUFFER_DURATION` in
