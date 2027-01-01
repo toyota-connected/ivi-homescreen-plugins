@@ -32,6 +32,14 @@ target_link_libraries(plugin_camera_libcamera PRIVATE
 )
 ihs_target_add_logging(plugin_camera_libcamera)
 
+# A static build has a libc++ of its own, and libcamera, where Clang built it, a
+# shared one.  The linker exports what both have, so that the shared one would
+# use half of the other's, and crash.
+if (ENABLE_STATIC_LINK AND STDLIB STREQUAL "libc++")
+    set(CAMERA_LINK_OPTIONS "LINKER:--exclude-libs,libc++.a:libc++abi.a")
+    target_link_options(plugin_camera_libcamera INTERFACE ${CAMERA_LINK_OPTIONS})
+endif ()
+
 add_library(plugin_camera STATIC
         camera_plugin_c_api.cc
         camera_plugin.cc

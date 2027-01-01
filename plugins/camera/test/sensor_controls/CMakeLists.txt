@@ -15,6 +15,7 @@ target_link_libraries(camera_sensor_controls_test PRIVATE
         gtest_main
         toolchain::toolchain
 )
+target_link_options(camera_sensor_controls_test PRIVATE ${CAMERA_LINK_OPTIONS})
 add_sanitizers(camera_sensor_controls_test)
 add_test(NAME camera_sensor_controls_test COMMAND camera_sensor_controls_test)
 # For a libcamera outside the loader's folders, whose libcamera.so does not find
