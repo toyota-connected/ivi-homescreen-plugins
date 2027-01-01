@@ -72,6 +72,17 @@ class CameraView {
   CameraView(const CameraView&) = delete;
   CameraView& operator=(const CameraView&) = delete;
 
+  // What the plugin knows the camera by.
+  [[nodiscard]] virtual std::string camera_id() const = 0;
+  // Starts the camera, again if it is running.  False if it cannot be tried:
+  // how it went otherwise comes to |on_change|.
+  virtual bool Start() = 0;
+  // Returns once no more pictures come.  Nothing if it is not running.
+  virtual void Stop() = 0;
+  // Holds the preview where it is, and lets it go on.
+  virtual void PauseStream() const = 0;
+  virtual void ResumeStream() const = 0;
+
   /**
    * How a Start() went.  Called on the camera's thread: with null once the
    * first picture is up, and with the reason if there is none in ten seconds or

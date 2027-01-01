@@ -14,25 +14,28 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_CAMERA_RECORDING_H
-#define PLUGINS_CAMERA_PIPEWIRE_CAMERA_RECORDING_H
+#ifndef PLUGINS_COMMON_CAMERA_CAMERA_RECORDING_H
+#define PLUGINS_COMMON_CAMERA_CAMERA_RECORDING_H
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 
-#include "camera/video_recorder.h"
-#include "sound_capture.h"
+#include "sound_source.h"
+#include "video_recorder.h"
 
 namespace camera_plugin {
 
-// A recording under way: the pictures it is given, and sound from PipeWire.
+// A recording under way: the pictures it is given, and sound.
 class CameraRecording {
  public:
-  explicit CameraRecording(VideoRecorder::Settings settings);
+  // Without sound if |sound| is null.
+  CameraRecording(VideoRecorder::Settings settings,
+                  std::unique_ptr<SoundSource> sound);
 
   // Starts the sound, if it is asked for, and the encoders.  Takes a moment,
   // so not on the platform thread.  Without sound if none comes.  Gives the
@@ -63,9 +66,9 @@ class CameraRecording {
   bool sound_came_{false};
   std::atomic<bool> recording_{false};
   // Last, so that it stops first.
-  SoundCapture sound_;
+  std::unique_ptr<SoundSource> sound_;
 };
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_CAMERA_RECORDING_H
+#endif  // PLUGINS_COMMON_CAMERA_CAMERA_RECORDING_H
