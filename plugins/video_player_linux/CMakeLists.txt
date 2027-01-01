@@ -68,6 +68,7 @@ if (BUILD_UNIT_TESTS)
     add_subdirectory(test/convert_budget)
     add_subdirectory(test/discovery)
     add_subdirectory(test/seeking)
+    add_subdirectory(test/source_timeout)
 endif ()
 
 # The GLES 2 renderer must not import GLES 3 entry points; see

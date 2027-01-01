@@ -18,6 +18,7 @@
 #include "audio_sink.h"
 #include "gl/shell_egl.h"
 #include "seeking.h"
+#include "source_timeout.h"
 #include "vk_frame_ring.h"
 
 #include <flutter/event_channel.h>
@@ -2859,19 +2860,16 @@ void VideoPlayer::OnSourceSetup(GstElement* /*playbin*/,
     return;
   GObjectClass* klass = G_OBJECT_GET_CLASS(source);
 
-  // HTTP timeout (souphttpsrc): default 30s prevents indefinite hangs.
-  if (g_object_class_find_property(klass, "timeout")) {
-    guint timeout = 30;
-    if (const char* env = std::getenv("VIDEO_PLAYER_HTTP_TIMEOUT")) {
-      char* end = nullptr;
-      const long val = std::strtol(env, &end, 10);
-      if (end != env && val >= 0 && val < 3600) {
-        timeout = static_cast<guint>(val);
-      }
+  // HTTP: default 30s prevents indefinite hangs.
+  guint timeout = 30;
+  if (const char* env = std::getenv("VIDEO_PLAYER_HTTP_TIMEOUT")) {
+    char* end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (end != env && val >= 0 && val < 3600) {
+      timeout = static_cast<guint>(val);
     }
-    g_object_set(source, "timeout", timeout, nullptr);
-    IHS_DEBUG("[VideoPlayer] source timeout={}s", timeout);
   }
+  SetSourceTimeout(source, timeout);
   if (g_object_class_find_property(klass, "user-agent")) {
     if (const char* ua = std::getenv("VIDEO_PLAYER_USER_AGENT")) {
       g_object_set(source, "user-agent", ua, nullptr);
