@@ -23,7 +23,7 @@
 
 #include <fmt/format.h>
 
-#include "camera_names.h"
+#include "camera/camera_names.h"
 #include "camera_stream.h"
 #include "logging/logging.h"
 #include "pipewire_graph.h"

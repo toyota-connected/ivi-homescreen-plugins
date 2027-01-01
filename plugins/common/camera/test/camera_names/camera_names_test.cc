@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "camera_names.h"
+#include "camera/camera_names.h"
 
 #include <gtest/gtest.h>
 

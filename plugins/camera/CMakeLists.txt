@@ -15,18 +15,17 @@
 #
 
 pkg_check_modules(CAMERA IMPORTED_TARGET REQUIRED libcamera)
-find_package(JPEG REQUIRED)
 
-# libcamera's headers use std::span, from 0.6 on, so the code that includes
-# them is C++20; Flutter's EncodableValue cannot be a map key under C++20, so
-# the rest stays C++17 and sees no libcamera header.
+# Apart, as libcamera's headers need C++20.
 add_library(plugin_camera_libcamera STATIC
-        libcamera_still.cc
+        libcamera_list.cc
+        libcamera_view.cc
 )
 set_target_properties(plugin_camera_libcamera PROPERTIES CXX_STANDARD 20)
 target_link_libraries(plugin_camera_libcamera PRIVATE
         PkgConfig::CAMERA
-        plugin_common_camera
+        flutter
+        plugin_common_camera_view
         toolchain::toolchain
 )
 ihs_target_add_logging(plugin_camera_libcamera)
@@ -34,26 +33,16 @@ ihs_target_add_logging(plugin_camera_libcamera)
 add_library(plugin_camera STATIC
         camera_plugin_c_api.cc
         camera_plugin.cc
-        messages.cc
-        camera_context.cc
-        picture.cc
 )
 
 target_include_directories(plugin_camera PUBLIC
         include
-        ${JPEG_INCLUDE_DIRS}
 )
 
 target_link_libraries(plugin_camera PUBLIC
         plugin_camera_libcamera
-        ${JPEG_LIBRARIES}
         flutter
         platform_homescreen
         plugin_common
-        plugin_common_camera
-        plugin_common_glib
+        plugin_common_camera_host
 )
-
-if (BUILD_UNIT_TESTS)
-    add_subdirectory(test/picture)
-endif ()

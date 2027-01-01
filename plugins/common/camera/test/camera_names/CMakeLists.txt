@@ -14,15 +14,15 @@
 # limitations under the License.
 #
 
-add_executable(camera_pipewire_camera_names_test
+add_executable(common_camera_names_test
         camera_names_test.cc
         ../../camera_names.cc
 )
-target_include_directories(camera_pipewire_camera_names_test PRIVATE ../..)
-target_link_libraries(camera_pipewire_camera_names_test PRIVATE
+target_include_directories(common_camera_names_test PRIVATE ../../..)
+target_link_libraries(common_camera_names_test PRIVATE
         toolchain::toolchain
         gtest_main
 )
-add_sanitizers(camera_pipewire_camera_names_test)
-add_test(NAME camera_pipewire_camera_names_test
-        COMMAND camera_pipewire_camera_names_test)
+add_sanitizers(common_camera_names_test)
+add_test(NAME common_camera_names_test
+        COMMAND common_camera_names_test)

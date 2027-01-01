@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_CAMERA_NAMES_H
-#define PLUGINS_CAMERA_PIPEWIRE_CAMERA_NAMES_H
+#ifndef PLUGINS_COMMON_CAMERA_CAMERA_NAMES_H
+#define PLUGINS_COMMON_CAMERA_CAMERA_NAMES_H
 
 #include <cstdint>
 #include <optional>
@@ -24,11 +24,13 @@
 
 namespace camera_plugin {
 
-// A camera node as PipeWire lists it.
+// A camera as its plugin lists it.
 struct CameraNode {
   uint32_t id{};
-  std::string name;         // node.name: where it is plugged in, unreadable
-  std::string description;  // node.description, such as "MX Brio (V4L2)"
+  // Where it is plugged in, unreadable: PipeWire's node.name, libcamera's id.
+  std::string name;
+  // Such as "MX Brio (V4L2)": PipeWire's node.description, libcamera's model.
+  std::string description;
 };
 
 struct NamedCamera {
@@ -37,16 +39,16 @@ struct NamedCamera {
 };
 
 // The names the app is given, in the order of |cameras|: each camera's
-// description, or its node.name or number where it has none.  Cameras that
-// share one get " (2)", " (3)" and so on, in the order of their node.name, so
+// description, or its |name| or number where it has none.  Cameras that
+// share one get " (2)", " (3)" and so on, in the order of their |name|, so
 // that each keeps its name when it is plugged in again at the same place.
 std::vector<NamedCamera> NameCameras(const std::vector<CameraNode>& cameras);
 
-// The node |name| stands for among |cameras|: a name NameCameras gave, or a
-// node number, as callers before these names give.
+// The one |name| stands for among |cameras|: a name NameCameras gave, or an
+// |id|, as callers before these names give.
 std::optional<uint32_t> FindCamera(const std::vector<CameraNode>& cameras,
                                    const std::string& name);
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_CAMERA_NAMES_H
+#endif  // PLUGINS_COMMON_CAMERA_CAMERA_NAMES_H

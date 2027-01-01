@@ -29,8 +29,6 @@ add_library(plugin_camera_pipewire STATIC
         camera_controls.h
         camera_offers.cc
         camera_offers.h
-        camera_names.cc
-        camera_names.h
         pipewire_sound.cc
         pipewire_sound.h
         sound_capture.cc
@@ -72,7 +70,6 @@ target_link_libraries(plugin_camera_pipewire PUBLIC
 
 if (BUILD_UNIT_TESTS)
     add_subdirectory(test/camera_controls)
-    add_subdirectory(test/camera_names)
     add_subdirectory(test/camera_offers)
     add_subdirectory(test/find_cameras)
 endif ()

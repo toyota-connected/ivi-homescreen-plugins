@@ -136,6 +136,7 @@ add_sanitizers(plugin_common_camera_recorder)
 if (TARGET plugin_common_camera_view)
     add_library(plugin_common_camera_host STATIC
             camera/camera_host.cc
+            camera/camera_names.cc
             camera/camera_placement.cc
             camera/camera_recording.cc
             camera/messages.g.cc
@@ -151,6 +152,7 @@ endif ()
 if (BUILD_UNIT_TESTS)
     add_subdirectory(curl_client/test)
     add_subdirectory(camera/test/camera_modes)
+    add_subdirectory(camera/test/camera_names)
     add_subdirectory(camera/test/camera_placement)
     add_subdirectory(camera/test/camera_view)
     add_subdirectory(camera/test/i420)
