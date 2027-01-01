@@ -46,6 +46,7 @@ class CameraPlugin final : public CameraHost {
       const std::string& id) override;
   std::shared_ptr<CameraView> MakeView(const std::string& id,
                                        const CameraMode& mode) override;
+  std::unique_ptr<SoundSource> MakeSound() override;
   // Starts libcamera, which takes a moment: not before an app uses a camera.
   bool Connect() override { return cameras_.Start(); }
 

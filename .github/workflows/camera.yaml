@@ -57,3 +57,7 @@ jobs:
       name: "camera"
       libcamera-enable: true
       libcamera-version: "0.4.0"
+      # For the sound of videos.
+      apt-packages: "libasound2-dev"
+      # Against ALSA's null device: no camera or sound card needed.
+      unit-tests: true

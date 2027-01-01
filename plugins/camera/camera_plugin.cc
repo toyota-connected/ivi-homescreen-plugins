@@ -19,6 +19,9 @@
 #include <utility>
 
 #include "camera/camera_names.h"
+#ifdef CAMERA_ALSA
+#include "alsa_sound.h"
+#endif
 #include "libcamera_view.h"
 
 namespace camera_plugin {
@@ -85,6 +88,14 @@ std::shared_ptr<CameraView> CameraPlugin::MakeView(const std::string& id,
       camera ? LibcameraView::FitMode(*camera, mode) : mode;
   return std::make_shared<LibcameraView>(registrar()->texture_registrar(),
                                          std::move(camera), id, fitted);
+}
+
+std::unique_ptr<SoundSource> CameraPlugin::MakeSound() {
+#ifdef CAMERA_ALSA
+  return std::make_unique<AlsaSound>();
+#else
+  return nullptr;
+#endif
 }
 
 }  // namespace camera_plugin
