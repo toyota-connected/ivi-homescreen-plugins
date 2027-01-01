@@ -16,6 +16,7 @@
 
 #include "camera_stream.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -29,6 +30,7 @@
 #include <optional>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 #include <GLES2/gl2.h>
 #include <jpeglib.h>
@@ -549,11 +551,22 @@ static void YUY2ToI420Planes(const uint8_t* src,
                              int u_stride,
                              uint8_t* dst_v,
                              int v_stride) {
+  // Each pair of rows is copied before it is converted: a camera's buffer may
+  // be memory that is not cached, where reading single bytes is slow.
+  const size_t row_bytes = (static_cast<size_t>(width) + 1) / 2 * 4;
+  const size_t readable = std::min(row_bytes, static_cast<size_t>(src_stride));
+  std::vector<uint8_t> rows(row_bytes * 2);
   // Process 2 rows at a time (because I420 is 4:2:0)
   for (int j = 0; j < height; j += 2) {
-    const uint8_t* row0 = src + j * src_stride;
-    const uint8_t* row1 =
-        (j + 1 < height) ? (src + (j + 1) * src_stride) : row0;
+    std::memcpy(rows.data(), src + static_cast<ptrdiff_t>(j) * src_stride,
+                readable);
+    const uint8_t* row0 = rows.data();
+    const uint8_t* row1 = row0;
+    if (j + 1 < height) {
+      std::memcpy(rows.data() + row_bytes,
+                  src + static_cast<ptrdiff_t>(j + 1) * src_stride, readable);
+      row1 = rows.data() + row_bytes;
+    }
 
     uint8_t* y0 = dst_y + j * y_stride;
     uint8_t* y1 = dst_y + (j + 1) * y_stride;
