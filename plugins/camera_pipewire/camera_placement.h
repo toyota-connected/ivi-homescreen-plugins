@@ -58,6 +58,14 @@ int PictureTurn(const CameraPlacement& placement,
                 std::optional<plugin_common_camera::DeviceOrientation> locked,
                 std::optional<plugin_common_camera::DeviceOrientation> held);
 
+// How a device is held as the app is told it, from |held|, what its
+// accelerometer gives.  A device made for landscape, whose built-in cameras
+// are not mounted sideways, is at landscapeRight when held as it is made to
+// be.  Locking the capture to this orientation turns pictures as |held| does.
+plugin_common_camera::DeviceOrientation ReportedOrientation(
+    bool made_for_portrait,
+    plugin_common_camera::DeviceOrientation held);
+
 // "front", "back" or "external", as camera_linux reads it.
 const char* LensDirectionName(LensDirection direction);
 

@@ -101,8 +101,12 @@ it, or from MJPEG through RGB.
 
 Recording a video is not implemented.  `startVideoRecording` and
 `stopVideoRecording` fail with the error `not_implemented`.  Exposure and
-focus points are not implemented either, and the preview is not turned for the
-device's orientation.
+focus points are not implemented either.
+
+The preview is not turned here but in `camera_linux`, which is told how the
+device is held: from iio-sensor-proxy's accelerometer, once a built-in camera
+is listed or opened.  A device whose cameras are not mounted sideways is taken
+as made for landscape, and is at `landscapeRight` when held that way.
 
 ## Build
 
