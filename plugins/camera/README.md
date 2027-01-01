@@ -9,7 +9,7 @@ It needs libcamera 0.4 or later.
 - **Preview** on the OpenGL and Vulkan backends, drawn from the camera's dma-bufs where the GPU takes them.  It takes YUYV, NV12 and MJPEG, in the size nearest to the resolution preset.
 - **Rates** of a USB camera are read from its V4L2 device, as libcamera does not tell them: a camera whose uncompressed pictures are slow in a size gives MJPEG.
 - **Pictures** are saved as JPEG in the user's pictures folder (`XDG_PICTURES_DIR`), in the preview's size, once the exposure has settled, and turned upright for the device's orientation or the locked one.
-- **Image streams** and **videos**.  Videos need GStreamer when the plugin is built, and have no sound yet.
+- **Image streams** and **videos**.  Videos need GStreamer when the plugin is built, and ALSA for their sound.  The sound is from ALSA's `default` device, which is PulseAudio or PipeWire on a system that has them; `CAMERA_SOUND_SOURCE` names another, such as `plughw:CARD=Brio`.  Without a device that works, a video has no sound.
 - **The flash** is the first LED in `/sys/class/leds` named `*:flash`, given to back cameras only.  Set `CAMERA_FLASH_LED` to another LED's name, or to `none`.  `auto` lights it when the picture is dark and, where libcamera gives the sensor's gain, that is well above its lowest.  It needs write access to the LED's `brightness`.
 - **The device's orientation** comes from iio-sensor-proxy's accelerometer, and is sent to the app as it changes.
 

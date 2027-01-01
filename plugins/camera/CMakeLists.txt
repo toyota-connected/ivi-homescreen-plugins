@@ -46,3 +46,16 @@ target_link_libraries(plugin_camera PUBLIC
         plugin_common
         plugin_common_camera_host
 )
+
+# The sound of videos: they have none without it.
+pkg_check_modules(CAMERA_ALSA IMPORTED_TARGET alsa)
+if (CAMERA_ALSA_FOUND)
+    target_sources(plugin_camera PRIVATE alsa_sound.cc)
+    target_compile_definitions(plugin_camera PRIVATE CAMERA_ALSA)
+    target_link_libraries(plugin_camera PRIVATE PkgConfig::CAMERA_ALSA)
+    if (BUILD_UNIT_TESTS)
+        add_subdirectory(test/alsa_sound)
+    endif ()
+else ()
+    message(STATUS "camera plugin: no ALSA, so videos have no sound")
+endif ()
