@@ -29,6 +29,7 @@
 #include "camera/flash_led.h"
 #include "camera_controls.h"
 #include "camera_placement.h"
+#include "camera_recording.h"
 #include "camera_stream.h"
 #include "event_channel.h"
 #include "messages.g.h"
@@ -85,14 +86,16 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
   void TakePicture(
       int64_t texture_id,
       std::function<void(ErrorOr<std::string> reply)> result) override;
+  std::optional<FlutterError> PauseVideoRecording(int64_t texture_id) override;
+  std::optional<FlutterError> ResumeVideoRecording(int64_t texture_id) override;
   // Starts recording video with the given camera.
   void StartVideoRecording(
-      int64_t camera_id,
+      int64_t texture_id,
       std::function<void(std::optional<FlutterError> reply)> result) override;
   // Finishes recording video with the given camera, and returns the path to
   // the resulting file.
   void StopVideoRecording(
-      int64_t camera_id,
+      int64_t texture_id,
       std::function<void(ErrorOr<std::string> reply)> result) override;
   // Starts the preview stream for the given camera.
   void PausePreview(
@@ -136,6 +139,42 @@ class CameraPlugin final : public flutter::Plugin, public CameraApi {
         std::make_shared<std::atomic<FlashMode>>(FlashMode::kOff);
   };
   std::map<int64_t, Capture> captures_;
+
+  // The recording that a camera's pictures go to: null while there is none.
+  // Shared with the stream's callbacks, on PipeWire's thread.
+  struct RecordingSlot {
+    std::mutex mutex;
+    std::shared_ptr<CameraRecording> recording;
+  };
+  // A camera's recording, from its start until its file is written.
+  struct Recording {
+    std::shared_ptr<CameraRecording> recording;
+    // Begins or finishes it.
+    std::thread worker;
+    bool busy{true};
+  };
+  // What a camera was created with for its videos.
+  struct VideoOptions {
+    bool sound{};
+    int64_t video_bitrate{};
+    int64_t sound_bitrate{};
+    std::shared_ptr<RecordingSlot> slot = std::make_shared<RecordingSlot>();
+  };
+  // By texture id.
+  std::map<int64_t, VideoOptions> video_options_;
+  std::map<int64_t, Recording> recordings_;
+  // Finish the recordings of cameras that were disposed of.
+  std::vector<std::thread> finishing_;
+  // Ends the recording of a camera that is going, and keeps its file.
+  void ForgetRecording(int64_t texture_id);
+  // The recording under way on |texture_id|, or null.
+  Recording* FindRecording(int64_t texture_id);
+
+  // Runs |task| on the platform thread, unless the plugin has gone by then.
+  void Post(std::function<void()> task);
+  static void OnTask(void* user_data);
+  std::mutex tasks_mutex_;
+  std::vector<std::function<void()>> tasks_;
   // Puts out a torch left on.
   void ForgetCapture(int64_t texture_id);
   // How the device is held, from its accelerometer once a built-in camera is

@@ -263,6 +263,12 @@ class CameraApi {
   // Sets the given camera's flash, by the name of its FlashMode.
   virtual std::optional<FlutterError> SetFlashMode(int64_t camera_id,
                                                    const std::string& mode) = 0;
+  // Leaves out of the given camera's video what comes until it is resumed.
+  virtual std::optional<FlutterError> PauseVideoRecording(
+      int64_t camera_id) = 0;
+  // Goes on with the given camera's video after a pause.
+  virtual std::optional<FlutterError> ResumeVideoRecording(
+      int64_t camera_id) = 0;
 
   // The codec used by CameraApi.
   static const flutter::StandardMessageCodec& GetCodec();

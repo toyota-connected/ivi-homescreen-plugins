@@ -41,6 +41,7 @@
 #include "camera_controls.h"
 #include "camera_names.h"
 #include "gl/shell_egl.h"
+#include "glib/user_files.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
 
@@ -296,6 +297,13 @@ CameraPlugin::~CameraPlugin() {
   }
   // The streams stop on the PipeWire loop, so they go before it does.
   TextureId_CameraStream.clear();
+  // As do the recordings, which are written to the end.
+  while (!recordings_.empty()) {
+    ForgetRecording(recordings_.begin()->first);
+  }
+  for (std::thread& thread : finishing_) {
+    thread.join();
+  }
   while (!captures_.empty()) {
     ForgetCapture(captures_.begin()->first);
   }
@@ -316,6 +324,16 @@ bool CameraPlugin::Connect() {
     for (const auto& [id, stream] : TextureId_CameraStream) {
       stream->Stop();
     }
+    for (auto& [id, entry] : recordings_) {
+      if (entry.worker.joinable()) {
+        entry.worker.join();
+      }
+      entry.recording->StopSound();
+    }
+    for (std::thread& thread : finishing_) {
+      thread.join();
+    }
+    finishing_.clear();
     mgr.shutdown();
   }
   return mgr.initialize();
@@ -547,14 +565,42 @@ void CameraPlugin::Create(
   }
   auto new_camera = std::make_shared<camera_stream>(registrar_, node, *mode);
   auto listened = std::make_shared<std::atomic<bool>>(false);
-  new_camera->wants_image_frames = [this, texture_id = new_camera->texture_id(),
-                                    listened] {
+  VideoOptions video;
+  video.sound = settings.enable_audio();
+  if (const int64_t* bitrate = settings.video_bitrate()) {
+    video.video_bitrate = *bitrate;
+  }
+  if (const int64_t* bitrate = settings.audio_bitrate()) {
+    video.sound_bitrate = *bitrate;
+  }
+  const auto wants_images = [this, texture_id = new_camera->texture_id(),
+                             listened] {
     return listened->load() || SharedStreamWants(texture_id);
   };
+  new_camera->wants_image_frames = [wants_images, slot = video.slot] {
+    if (wants_images()) {
+      return true;
+    }
+    const std::lock_guard lock(slot->mutex);
+    return slot->recording != nullptr;
+  };
 
-  new_camera->on_image_frame = [this, texture_id = new_camera->texture_id()](
+  new_camera->on_image_frame = [this, texture_id = new_camera->texture_id(),
+                                wants_images, slot = video.slot](
                                    camera_stream::I420Frame frame) {
-    OnImageFrame(texture_id, std::move(frame));
+    std::shared_ptr<CameraRecording> recording;
+    {
+      const std::lock_guard lock(slot->mutex);
+      recording = slot->recording;
+    }
+    if (recording) {
+      recording->AddPicture({frame.y.data(), frame.u.data(), frame.v.data(),
+                             frame.y_stride, frame.u_stride, frame.v_stride},
+                            frame.time);
+    }
+    if (wants_images()) {
+      OnImageFrame(texture_id, std::move(frame));
+    }
   };
 
   if (new_camera->texture_id() < 0) {
@@ -569,6 +615,7 @@ void CameraPlugin::Create(
   };
   const int64_t texture_id = new_camera->texture_id();
   TextureId_CameraStream.insert({texture_id, std::move(new_camera)});
+  video_options_[texture_id] = std::move(video);
   Capture& capture = captures_[texture_id];
   for (const NodeInfo& info : pipewire_graph::instance().getCameraNodes()) {
     if (std::to_string(info.id) == node) {
@@ -638,6 +685,8 @@ std::optional<FlutterError> CameraPlugin::Dispose(const int64_t texture_id) {
     reply(ErrorOr<PlatformSize>(
         FlutterError("disposed", "The camera was disposed of.")));
   }
+  ForgetRecording(texture_id);
+  video_options_.erase(texture_id);
   RemoveImageStream(texture_id);
   ForgetCapture(texture_id);
   // Forget the stream, which gives its texture back.
@@ -813,16 +862,203 @@ std::optional<FlutterError> CameraPlugin::SetFlashMode(
   return std::nullopt;
 }
 
+CameraPlugin::Recording* CameraPlugin::FindRecording(const int64_t texture_id) {
+  const auto it = recordings_.find(texture_id);
+  return it == recordings_.end() ? nullptr : &it->second;
+}
+
 void CameraPlugin::StartVideoRecording(
-    const int64_t /*camera_id*/,
+    const int64_t texture_id,
     const std::function<void(std::optional<FlutterError> reply)> result) {
-  result(RecordingNotImplemented());
+  const auto stream = FindStream(texture_id);
+  if (!stream) {
+    result(FlutterError("camera_not_found", "No camera for this texture id."));
+    return;
+  }
+  if (!VideoRecorder::Available() || !CanPostToPlatformThread()) {
+    result(RecordingNotImplemented());
+    return;
+  }
+  if (FindRecording(texture_id) != nullptr) {
+    result(FlutterError("recording_in_progress",
+                        "A video is being recorded already."));
+    return;
+  }
+  if (!stream->showing()) {
+    result(FlutterError("recording_failed", "The camera is not running."));
+    return;
+  }
+  const VideoOptions& options = video_options_[texture_id];
+  const auto directory =
+      plugin_common_glib::UserDirectory(G_USER_DIRECTORY_VIDEOS);
+  std::error_code error;
+  const auto file = plugin_common_glib::CreateUserFile(
+      directory,
+      "VideoCapture_" + plugin_common::TimeTools::GetCurrentTimeString(), "mp4",
+      error);
+  if (!file) {
+    result(FlutterError("recording_failed", "Cannot create a file in " +
+                                                directory.string() + ": " +
+                                                error.message()));
+    return;
+  }
+  VideoRecorder::Settings settings;
+  settings.path = file->path().string();
+  settings.width = stream->camera_width();
+  settings.height = stream->camera_height();
+  if (stream->rate() > 0) {
+    settings.fps = stream->rate();
+  }
+  // As the device is held now: a file has one turn.
+  settings.rotation = TurnFor(captures_[texture_id]);
+  settings.sound = options.sound;
+  settings.video_bitrate = options.video_bitrate;
+  settings.sound_bitrate = options.sound_bitrate;
+
+  const auto recording = std::make_shared<CameraRecording>(std::move(settings));
+  Recording& entry = recordings_[texture_id];
+  entry.recording = recording;
+  entry.worker = std::thread([this, texture_id, recording, result] {
+    auto why = recording->Begin();
+    Post([this, texture_id, recording, result, why = std::move(why)] {
+      Recording* now = FindRecording(texture_id);
+      if (now == nullptr || now->recording != recording) {
+        result(FlutterError("disposed", "The camera was disposed of."));
+        return;
+      }
+      if (now->worker.joinable()) {
+        now->worker.join();
+      }
+      now->busy = false;
+      if (why) {
+        recordings_.erase(texture_id);
+        result(FlutterError("recording_failed",
+                            "Could not start recording: " + *why + "."));
+        return;
+      }
+      const auto& slot = video_options_[texture_id].slot;
+      {
+        const std::lock_guard lock(slot->mutex);
+        slot->recording = recording;
+      }
+      result(std::nullopt);
+    });
+  });
 }
 
 void CameraPlugin::StopVideoRecording(
-    const int64_t /*camera_id*/,
+    const int64_t texture_id,
     const std::function<void(ErrorOr<std::string> reply)> result) {
-  result(ErrorOr<std::string>(RecordingNotImplemented()));
+  Recording* entry = FindRecording(texture_id);
+  if (entry == nullptr || entry->busy) {
+    result(ErrorOr<std::string>(
+        FlutterError("not_recording", "No video is being recorded.")));
+    return;
+  }
+  const auto& slot = video_options_[texture_id].slot;
+  {
+    const std::lock_guard lock(slot->mutex);
+    slot->recording.reset();
+  }
+  entry->busy = true;
+  entry->worker = std::thread([this, texture_id, recording = entry->recording,
+                               result] {
+    auto why = recording->Finish();
+    Post([this, texture_id, recording, result, why = std::move(why)] {
+      if (Recording* now = FindRecording(texture_id);
+          now != nullptr && now->recording == recording) {
+        if (now->worker.joinable()) {
+          now->worker.join();
+        }
+        recordings_.erase(texture_id);
+      }
+      if (why) {
+        result(ErrorOr<std::string>(FlutterError(
+            "recording_failed", "Could not save the video: " + *why + ".")));
+        return;
+      }
+      ihs::log::debug("[camera_plugin] video saved to {}", recording->path());
+      result(ErrorOr<std::string>(recording->path()));
+    });
+  });
+}
+
+std::optional<FlutterError> CameraPlugin::PauseVideoRecording(
+    const int64_t texture_id) {
+  const Recording* entry = FindRecording(texture_id);
+  if (entry == nullptr || entry->busy) {
+    return FlutterError("not_recording", "No video is being recorded.");
+  }
+  entry->recording->Pause();
+  return std::nullopt;
+}
+
+std::optional<FlutterError> CameraPlugin::ResumeVideoRecording(
+    const int64_t texture_id) {
+  const Recording* entry = FindRecording(texture_id);
+  if (entry == nullptr || entry->busy) {
+    return FlutterError("not_recording", "No video is being recorded.");
+  }
+  entry->recording->Resume();
+  return std::nullopt;
+}
+
+void CameraPlugin::ForgetRecording(const int64_t texture_id) {
+  const auto it = recordings_.find(texture_id);
+  if (it == recordings_.end()) {
+    return;
+  }
+  if (const auto options = video_options_.find(texture_id);
+      options != video_options_.end()) {
+    const std::lock_guard lock(options->second.slot->mutex);
+    options->second.slot->recording.reset();
+  }
+  // Not on this thread: writing the file takes a moment.
+  finishing_.emplace_back([recording = it->second.recording,
+                           worker = std::move(it->second.worker),
+                           running = !it->second.busy]() mutable {
+    if (worker.joinable()) {
+      worker.join();
+    }
+    // Does nothing where the worker finished it.
+    if (const auto why = recording->Finish(); why && running) {
+      ihs::log::error("[camera_plugin] the video was not saved: {}", *why);
+    }
+  });
+  recordings_.erase(it);
+}
+
+void CameraPlugin::Post(std::function<void()> task) {
+  {
+    const std::lock_guard lock(tasks_mutex_);
+    tasks_.push_back(std::move(task));
+  }
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  ihs_pv_post_platform_task(&OnTask, reinterpret_cast<void*>(token_));
+}
+
+// static
+void CameraPlugin::OnTask(void* user_data) {
+  CameraPlugin* plugin = nullptr;
+  {
+    const std::lock_guard lock(g_plugins_mutex);
+    const auto it = g_plugins.find(reinterpret_cast<uintptr_t>(user_data));
+    if (it != g_plugins.end()) {
+      plugin = it->second;
+    }
+  }
+  // The plugin is destroyed on this thread, so it cannot go in between.
+  if (!plugin) {
+    return;
+  }
+  std::vector<std::function<void()>> tasks;
+  {
+    const std::lock_guard lock(plugin->tasks_mutex_);
+    tasks.swap(plugin->tasks_);
+  }
+  for (const auto& task : tasks) {
+    task();
+  }
 }
 
 std::optional<std::vector<Control>> CameraPlugin::Controls(

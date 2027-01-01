@@ -66,6 +66,9 @@ images from one camera at a time.
   a mean brightness under 35 of 255.  It is the first LED in
   `/sys/class/leds` named `*:flash`, and its `brightness` must be writable.
   Other cameras fail with `FLASH_ERROR`.
+- Records videos as MP4 files with H.264, and AAC for the sound, in the user's
+  videos directory.  They can be paused, and go on while images are streamed.
+  See [Video](#video).
 - Streams images to the app, each camera on a channel of its own, so several
   can stream at once.
 - Shows one camera more than once.  Each `create` has a preview of its own, but
@@ -99,20 +102,45 @@ rows' length; otherwise they are copied, as MJPEG is.  The image
 stream gives I420 in BT.601 video range, from YUY2 or NV12 as the camera sends
 it, or from MJPEG through RGB.
 
-Recording a video is not implemented.  `startVideoRecording` and
-`stopVideoRecording` fail with the error `not_implemented`.  Exposure and
-focus points are not implemented either.
+Exposure and focus points are not implemented.
 
 The preview is not turned here but in `camera_linux`, which is told how the
 device is held: from iio-sensor-proxy's accelerometer, once a built-in camera
 is listed or opened.  A device whose cameras are not mounted sideways is taken
 as made for landscape, and is at `landscapeRight` when held that way.
 
+## Video
+
+PipeWire gives the picture and the sound, and GStreamer encodes them and writes
+the file.
+
+- Any PipeWire `Video/Source` node that is listed can be recorded, not only
+  cameras.
+- The sound comes from PipeWire's default source, if the app asks for sound
+  with `enableAudio`.  `CAMERA_SOUND_SOURCE` names another node; an
+  `Audio/Sink` gives what it plays.  If no sound comes in 1.5 seconds, the
+  video is recorded without, which is logged.
+- The H.264 encoder is the first of these that works for the size:
+  `v4l2h264enc`, `vah264enc`, `vah264lpenc`, `x264enc`, `openh264enc`.  For AAC
+  it is `fdkaacenc`, `avenc_aac`, `voaacenc` or `faac`.  `mp4mux`, `h264parse`
+  and `videoconvert` are needed too.
+- `videoBitrate` is a tenth of a bit for each pixel if the app does not say, so
+  6 Mbit/s for 1920x1080 at 30 frames a second.  `audioBitrate` is 128 kbit/s.
+- The file says how players are to turn it, for the orientation locked or held
+  when the recording started.
+- Pictures that the encoder has no time for are left out.
+- Disposing of a camera that is recording ends the recording and keeps the
+  file.
+
+Without GStreamer, or without an encoder, `startVideoRecording` fails with
+`not_implemented` or `recording_failed`.
+
 ## Build
 
 It is off by default.  Turn it on with `-DBUILD_PLUGIN_CAMERA_PIPEWIRE=ON`.  It
 needs the development files of `libpipewire-0.3`, `glib-2.0`, `gio-2.0` and
-`libjpeg`.
+`libjpeg`.  Recording videos also needs those of GStreamer 1.20 or later and its
+base plugins; it is left out without them.
 
 Each camera draws its preview with a GL context of its own that shares textures
 with the shell's, so cameras and other plugins do not wait for one another.
