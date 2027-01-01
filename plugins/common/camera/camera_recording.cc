@@ -17,13 +17,11 @@
 #include "camera_recording.h"
 
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
 #include <system_error>
 #include <utility>
 
-#include "pipewire_graph.h"
-#include "plugins/common/common.h"
+#include "logging/logging.h"
 
 namespace camera_plugin {
 
@@ -32,7 +30,7 @@ namespace {
 // How long a source may take to give its first sound.
 constexpr std::chrono::milliseconds kSoundWait{1500};
 
-// CLOCK_MONOTONIC, as PipeWire's times.
+// CLOCK_MONOTONIC, as the sources' times.
 int64_t Now() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -41,57 +39,33 @@ int64_t Now() {
 
 }  // namespace
 
-CameraRecording::CameraRecording(VideoRecorder::Settings settings)
-    : settings_(std::move(settings)) {
-  settings_.sound_rate = SoundCapture::kRate;
-  settings_.sound_channels = SoundCapture::kChannels;
+CameraRecording::CameraRecording(VideoRecorder::Settings settings,
+                                 std::unique_ptr<SoundSource> sound)
+    : settings_(std::move(settings)), sound_(std::move(sound)) {
+  settings_.sound_rate = SoundSource::kRate;
+  settings_.sound_channels = SoundSource::kChannels;
 }
 
 bool CameraRecording::StartSound() {
-  auto& graph = pipewire_graph::instance();
-  if (!graph.initialize()) {
-    return false;
-  }
-  const char* wanted = std::getenv("CAMERA_SOUND_SOURCE");
-  const std::string source = wanted != nullptr ? wanted : "";
-  bool sink = false;
-  bool found = false;
-  for (const NodeInfo& node : graph.getAudioNodes()) {
-    const bool is_sink = node.media_class == "Audio/Sink";
-    if (source.empty() ? !is_sink : node.name == source) {
-      found = true;
-      sink = is_sink;
-      break;
-    }
-  }
-  if (!found) {
-    if (source.empty()) {
-      ihs::log::warn("[CameraRecording] PipeWire has no source of sound");
-      return false;
-    }
-    // It may be a serial number, or of a class that is not listed.
-    ihs::log::debug("[CameraRecording] no sound node is named {}", source);
-  }
-  if (!sound_.Start(source, sink,
-                    [this](const int16_t* samples, const int64_t frames,
-                           const int64_t time) {
-                      if (recording_) {
-                        recorder_->AddSound(samples, frames, time);
-                        return;
-                      }
-                      const std::lock_guard lock(sound_mutex_);
-                      sound_came_ = true;
-                      sound_changed_.notify_all();
-                    })) {
+  if (!sound_ ||
+      !sound_->Start([this](const int16_t* samples, const int64_t frames,
+                            const int64_t time) {
+        if (recording_) {
+          recorder_->AddSound(samples, frames, time);
+          return;
+        }
+        const std::lock_guard lock(sound_mutex_);
+        sound_came_ = true;
+        sound_changed_.notify_all();
+      })) {
     return false;
   }
   std::unique_lock lock(sound_mutex_);
   if (!sound_changed_.wait_for(lock, kSoundWait,
                                [this] { return sound_came_; })) {
     lock.unlock();
-    ihs::log::warn("[CameraRecording] no sound came from {}",
-                   source.empty() ? "the default source" : source);
-    sound_.Stop();
+    ihs::log::warn("[CameraRecording] no sound came");
+    sound_->Stop();
     return false;
   }
   return true;
@@ -105,7 +79,9 @@ std::optional<std::string> CameraRecording::Begin() {
   recorder_ = std::make_unique<VideoRecorder>(settings_);
   auto why = recorder_->Begin();
   if (why) {
-    sound_.Stop();
+    if (sound_) {
+      sound_->Stop();
+    }
     std::error_code ignored;
     std::filesystem::remove(settings_.path, ignored);
     return why;
@@ -123,7 +99,9 @@ void CameraRecording::Resume() {
 }
 
 std::optional<std::string> CameraRecording::Finish() {
-  sound_.Stop();
+  if (sound_) {
+    sound_->Stop();
+  }
   if (!recording_.exchange(false)) {
     return std::nullopt;  // never began, or is finished
   }

@@ -58,6 +58,12 @@ struct CameraPicture {
   std::optional<DmaBuf> dmabuf;
   // When it was captured, in CLOCK_MONOTONIC's nanoseconds.
   int64_t time{};
+  // What the camera tells of its exposure, if it does: the time times the gain,
+  // in any unit, the gain in times the sensor's lowest, and whether it has
+  // settled.
+  std::optional<double> exposure;
+  std::optional<double> gain;
+  std::optional<bool> settled;
 };
 
 // What an app sees of a camera: its preview, in a Flutter texture, the
@@ -71,6 +77,17 @@ class CameraView {
   virtual ~CameraView();
   CameraView(const CameraView&) = delete;
   CameraView& operator=(const CameraView&) = delete;
+
+  // What the plugin knows the camera by.
+  [[nodiscard]] virtual std::string camera_id() const = 0;
+  // Starts the camera, again if it is running.  False if it cannot be tried:
+  // how it went otherwise comes to |on_change|.
+  virtual bool Start() = 0;
+  // Returns once no more pictures come.  Nothing if it is not running.
+  virtual void Stop() = 0;
+  // Holds the preview where it is, and lets it go on.
+  virtual void PauseStream() const = 0;
+  virtual void ResumeStream() const = 0;
 
   /**
    * How a Start() went.  Called on the camera's thread: with null once the
@@ -217,7 +234,7 @@ class CameraView {
   // Runs frames until the exposure has settled, |least| at least, and gives
   // the last one's mean luma: empty if none came, or on Stop().
   std::optional<double> WaitForExposure(int least);
-  void AddLuma(double luma);
+  void AddLuma(double luma, const CameraPicture& picture);
   // As exposed() tells.  Show() measures the frames until then.
   std::atomic<bool> exposed_{false};
   std::optional<std::string> SettledPicture(
@@ -235,6 +252,7 @@ class CameraView {
   plugin_common_camera::ExposureSettler settler_;
   int measured_{};
   double luma_{};
+  std::optional<double> gain_;
   bool settled_{false};
 
   std::atomic<int> run_{0};

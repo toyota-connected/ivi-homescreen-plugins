@@ -142,6 +142,15 @@ class TestView : public CameraView {
   using CameraView::Ended;
   using CameraView::ReportFailed;
   using CameraView::Show;
+
+  [[nodiscard]] std::string camera_id() const override { return "test"; }
+  bool Start() override {
+    Began();
+    return true;
+  }
+  void Stop() override { Ended(); }
+  void PauseStream() const override {}
+  void ResumeStream() const override {}
 };
 
 constexpr int kWidth = 64;

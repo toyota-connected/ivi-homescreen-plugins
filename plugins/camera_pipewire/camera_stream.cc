@@ -33,11 +33,10 @@
 //------------------------------------------------------------------------------
 // Constructor
 //------------------------------------------------------------------------------
-camera_stream::camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
+camera_stream::camera_stream(flutter::TextureRegistrar* textures,
                              std::string camera_id,
                              const CameraMode& mode)
-    : CameraView(plugin_registrar->texture_registrar(), mode),
-      camera_id_(std::move(camera_id)) {}
+    : CameraView(textures, mode), camera_id_(std::move(camera_id)) {}
 
 //------------------------------------------------------------------------------
 // Destructor
@@ -53,7 +52,7 @@ camera_stream::~camera_stream() {
 //------------------------------------------------------------------------------
 // Start capturing from the given node ID
 //------------------------------------------------------------------------------
-bool camera_stream::Start(const std::string& camera_id) {
+bool camera_stream::Start() {
   Stop();
 
   // 1) Ensure the manager is running
@@ -82,7 +81,7 @@ bool camera_stream::Start(const std::string& camera_id) {
     // Create the pw_stream
     pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
-        PW_KEY_MEDIA_ROLE, "Camera", "node.target", camera_id.c_str(),
+        PW_KEY_MEDIA_ROLE, "Camera", "node.target", camera_id_.c_str(),
         // This camera or none: without these the session manager shows another
         // one when this one is unplugged or is not there.
         "node.dont-reconnect", "true", "node.dont-fallback", "true", nullptr);
@@ -137,12 +136,12 @@ bool camera_stream::Start(const std::string& camera_id) {
     }
     const spa_pod* params[1] = {
         static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &frame))};
-    ihs::log::info("[CameraStream] camera {}: {} {}x{} at {:.2f}", camera_id,
+    ihs::log::info("[CameraStream] camera {}: {} {}x{} at {:.2f}", camera_id_,
                    CameraFormatName(mode().format), camera_width(),
                    camera_height(), mode().rate ? mode().rate->value() : 0.0);
 
     // Actually connect the stream
-    ihs::log::debug("[CameraStream] connecting to camera_id: {}", camera_id);
+    ihs::log::debug("[CameraStream] connecting to camera_id: {}", camera_id_);
     if (int res = pw_stream_connect(
             pw_stream_, PW_DIRECTION_INPUT, PW_ID_ANY,
             static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |

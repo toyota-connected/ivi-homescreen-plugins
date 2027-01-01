@@ -14,6 +14,10 @@ on:
       - "plugins/*.cc.in"
       # plugin path
       - "plugins/camera/**"
+      # the camera code, and the GL and Vulkan helpers, it shares
+      - "plugins/common/camera/**"
+      - "plugins/common/gl/**"
+      - "plugins/common/vulkan/**"
       # patches
       - "patches/**/*.patch"
       # workflow definition itself
@@ -35,6 +39,10 @@ on:
       - "plugins/*.cc.in"
       # plugin path
       - "plugins/camera/**"
+      # the camera code, and the GL and Vulkan helpers, it shares
+      - "plugins/common/camera/**"
+      - "plugins/common/gl/**"
+      - "plugins/common/vulkan/**"
       # patches
       - "patches/**/*.patch"
       # workflow definition itself
@@ -49,5 +57,3 @@ jobs:
       name: "camera"
       libcamera-enable: true
       libcamera-version: "0.4.0"
-      # The picture, orientation and flash LED code: no camera needed.
-      unit-tests: true

@@ -1,26 +1,24 @@
-# Camera Plugin [WIP]
+# Camera Plugin
 
-This plugin is used with the pub.dev package `camera`
-https://pub.dev/packages/camera
+The cameras that [libcamera](https://libcamera.org) lists, for the pub.dev package [camera](https://pub.dev/packages/camera), without PipeWire.  The Dart side is `camera_linux`, the same as for `camera_pipewire`: both answer the same calls, so an image has one plugin or the other.  What they share is in `plugins/common/camera`.
 
-This file contains the development plan for the Camera Plugin project.
+It needs libcamera 0.4 or later.
 
-## Current Progress
+## What it does
 
-The Camera Plugin handles `availableCameras`, `create`, `initialize`, `takePicture`, `setFlashMode`, and `lockCaptureOrientation` / `unlockCaptureOrientation`.  It needs libcamera 0.4 or later.
+- **Preview** on the OpenGL and Vulkan backends, drawn from the camera's dma-bufs where the GPU takes them.  It takes YUYV, NV12 and MJPEG, in the size nearest to the resolution preset.
+- **Rates** of a USB camera are read from its V4L2 device, as libcamera does not tell them: a camera whose uncompressed pictures are slow in a size gives MJPEG.
+- **Pictures** are saved as JPEG in the user's pictures folder (`XDG_PICTURES_DIR`), in the preview's size, once the exposure has settled, and turned upright for the device's orientation or the locked one.
+- **Image streams** and **videos**.  Videos need GStreamer when the plugin is built, and have no sound yet.
+- **The flash** is the first LED in `/sys/class/leds` named `*:flash`, given to back cameras only.  Set `CAMERA_FLASH_LED` to another LED's name, or to `none`.  `auto` lights it when the picture is dark and, where libcamera gives the sensor's gain, that is well above its lowest.  It needs write access to the LED's `brightness`.
+- **The device's orientation** comes from iio-sensor-proxy's accelerometer, and is sent to the app as it changes.
 
-- A picture is one still from the camera, NV12 or (from a USB camera) YUYV, saved as a JPEG in the user's pictures folder (`XDG_PICTURES_DIR`).  It is taken once the exposure has settled, after 10 to 120 frames (judged from the frames where libcamera does not report it), and turned upright for the device's orientation, or the locked one.
-- The flash is the first LED in `/sys/class/leds` named `*:flash`, given to back cameras only.  Set `CAMERA_FLASH_LED` to another LED's name, or to `none`.  `torch` lights it, `always` lights it for the picture, and `auto` takes the picture again with it lit when the first is dark and, where libcamera gives the sensor's gain, that is well above its lowest.  It needs write access to the LED's `brightness`.
-- The device's orientation comes from iio-sensor-proxy's accelerometer, claimed at the first `create`, and is sent to the app as it changes.  Without iio-sensor-proxy it stays portrait up.
-- The `max` preset takes the camera's largest still size.  Disposing a camera ends a picture being taken.
+`CAMERA_OUTPUT_FORMAT` (`YUY2`, `NV12` or `MJPEG`) asks for one format only.
 
-Recording a video is not implemented: those calls fail with the error `not_implemented`.  There is no preview either: the camera's texture stays blank.
+## What it does not do yet
 
-## Future Development
-
-The following aspects are still under development:
-
-- Session and FrameSink classes: These classes need to be created to handle different parts of the camera's operation.
+- Zoom, and locking or offsetting the exposure and focus.
+- One camera twice: libcamera lets one user at a time have it, so a second `initialize` fails with "it is in use".
 
 ## Build libcamera
 

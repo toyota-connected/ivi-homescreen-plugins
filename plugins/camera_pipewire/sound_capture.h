@@ -21,11 +21,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
 
 #include <pipewire/pipewire.h>
+
+#include "camera/sound_source.h"
 
 namespace camera_plugin {
 
@@ -35,13 +36,11 @@ namespace camera_plugin {
 // copies the sound into a queue, so none is lost when this one is late.
 class SoundCapture {
  public:
-  static constexpr int kRate = 48000;
-  static constexpr int kChannels = 2;
+  static constexpr int kRate = SoundSource::kRate;
+  static constexpr int kChannels = SoundSource::kChannels;
 
-  // |frames| captured from |time| on, in CLOCK_MONOTONIC's nanoseconds.  Called
-  // on this object's thread.
-  using OnSound =
-      std::function<void(const int16_t* samples, int64_t frames, int64_t time)>;
+  // Called on this object's thread.
+  using OnSound = SoundSource::OnSound;
 
   SoundCapture() = default;
   ~SoundCapture();

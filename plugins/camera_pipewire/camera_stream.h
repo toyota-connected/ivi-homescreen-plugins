@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <string>
 
-#include <flutter/plugin_registrar_homescreen.h>
+#include <flutter/texture_registrar.h>
 #include <pipewire/pipewire.h>
 
 #include "camera/camera_modes.h"
@@ -33,12 +33,11 @@ class camera_stream : public camera_plugin::CameraView {
  public:
   /**
    * Create a new CameraStream.
-   * @param plugin_registrar  A Flutter TextureRegistrar used to create and
-   * update a Flutter texture.
+   * @param textures  Used to create and update the Flutter texture.
    * @param camera_id The id of the camera
    * @param mode      What to ask the camera for.
    */
-  camera_stream(flutter::PluginRegistrarDesktop* plugin_registrar,
+  camera_stream(flutter::TextureRegistrar* textures,
                 std::string camera_id,
                 const CameraMode& mode);
 
@@ -48,20 +47,19 @@ class camera_stream : public camera_plugin::CameraView {
   ~camera_stream() override;
 
   /**
-   * Start capturing from the given PipeWire node ID (camera).
-   * @param camera_id  The PipeWire node ID to capture from (e.g. "42").
+   * Start capturing from the PipeWire node the stream was made for.
    * @return true if successful, false otherwise.
    */
-  bool Start(const std::string& camera_id);
+  bool Start() override;
 
   /**
    * Stop capturing if the stream is running.
    */
-  void Stop();
+  void Stop() override;
 
-  void PauseStream() const;
-  void ResumeStream() const;
-  [[nodiscard]] std::string camera_id() const { return camera_id_; }
+  void PauseStream() const override;
+  void ResumeStream() const override;
+  [[nodiscard]] std::string camera_id() const override { return camera_id_; }
 
  private:
   pw_stream* pw_stream_ = nullptr;

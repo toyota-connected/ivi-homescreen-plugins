@@ -131,9 +131,29 @@ endif ()
 ihs_target_add_logging(plugin_common_camera_recorder)
 add_sanitizers(plugin_common_camera_recorder)
 
+# What answers camera_linux, the Dart side, for a plugin to derive from
+# (camera/camera_host.h).
+if (TARGET plugin_common_camera_view)
+    add_library(plugin_common_camera_host STATIC
+            camera/camera_host.cc
+            camera/camera_names.cc
+            camera/camera_placement.cc
+            camera/camera_recording.cc
+            camera/messages.g.cc
+    )
+    target_include_directories(plugin_common_camera_host PUBLIC . ${PROJECT_BINARY_DIR})
+    target_link_libraries(plugin_common_camera_host PUBLIC
+            plugin_common_camera_recorder
+            plugin_common_camera_view)
+    ihs_target_add_logging(plugin_common_camera_host)
+    add_sanitizers(plugin_common_camera_host)
+endif ()
+
 if (BUILD_UNIT_TESTS)
     add_subdirectory(curl_client/test)
     add_subdirectory(camera/test/camera_modes)
+    add_subdirectory(camera/test/camera_names)
+    add_subdirectory(camera/test/camera_placement)
     add_subdirectory(camera/test/camera_view)
     add_subdirectory(camera/test/i420)
     add_subdirectory(camera/test/nv12)

@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_CAMERA_PLACEMENT_H
-#define PLUGINS_CAMERA_PIPEWIRE_CAMERA_PLACEMENT_H
+#ifndef PLUGINS_COMMON_CAMERA_CAMERA_PLACEMENT_H
+#define PLUGINS_COMMON_CAMERA_CAMERA_PLACEMENT_H
 
 #include <cstdint>
 #include <optional>
 #include <string_view>
 
-#include "camera/device_orientation.h"
+#include "device_orientation.h"
 
 namespace camera_plugin {
 
@@ -71,4 +71,4 @@ const char* LensDirectionName(LensDirection direction);
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_CAMERA_PLACEMENT_H
+#endif  // PLUGINS_COMMON_CAMERA_CAMERA_PLACEMENT_H

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "camera_placement.h"
+#include "camera/camera_placement.h"
 
 #include <gtest/gtest.h>
 

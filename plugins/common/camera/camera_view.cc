@@ -623,16 +623,19 @@ void CameraView::Show(const CameraPicture& picture) {
       const auto rows = static_cast<uint32_t>(height_);
       if (nv12) {
         AddLuma(plugin_common_camera::SampleLuma(
-            nv12->y.data, static_cast<size_t>(nv12->y.stride), 1, columns,
-            rows));
+                    nv12->y.data, static_cast<size_t>(nv12->y.stride), 1,
+                    columns, rows),
+                picture);
       } else if (mode_.format == CameraFormat::kYuy2) {
         AddLuma(plugin_common_camera::SampleLuma(
-            data, static_cast<size_t>(stride), 2, columns, rows));
+                    data, static_cast<size_t>(stride), 2, columns, rows),
+                picture);
       } else {
         // RGB: green is most of the luma.  Only this thread swaps the buffer.
         AddLuma(plugin_common_camera::SampleLuma(
-            decoded_buffer_.get() + 1, static_cast<size_t>(width_) * 3, 3,
-            columns, rows));
+                    decoded_buffer_.get() + 1, static_cast<size_t>(width_) * 3,
+                    3, columns, rows),
+                picture);
       }
     }
     if (broken) {
@@ -780,9 +783,11 @@ constexpr int kStartMinFrames = 10;
 // How long exposure may take to settle.  The picture is taken anyway then.
 constexpr std::chrono::seconds kExposureWait{4};
 
-void CameraView::AddLuma(const double luma) {
+void CameraView::AddLuma(const double luma, const CameraPicture& picture) {
   const std::lock_guard lock(luma_mutex_);
-  settled_ = settler_.Add(luma, std::nullopt);
+  settled_ = settler_.Add(luma, picture.exposure, picture.gain);
+  settled_ = picture.settled.value_or(settled_);
+  gain_ = picture.gain;
   luma_ = luma;
   ++measured_;
   if (!exposed_ && settled_ && measured_ >= kStartMinFrames) {
@@ -825,8 +830,12 @@ std::optional<std::string> CameraView::SettledPicture(
     luma = WaitForExposure(exposed_ ? 1 : kStartMinFrames);
   }
   if (flash == Flash::kAuto) {
-    // PipeWire does not give the sensor's gain.
-    lit = luma && plugin_common_camera::IsDark(*luma, std::nullopt);
+    std::optional<double> gain;
+    {
+      const std::lock_guard lock(luma_mutex_);
+      gain = gain_;
+    }
+    lit = luma && plugin_common_camera::IsDark(*luma, gain);
     ihs::log::debug("[CameraView] {}",
                     lit ? "dark: with the flash" : "light enough: no flash");
   }
