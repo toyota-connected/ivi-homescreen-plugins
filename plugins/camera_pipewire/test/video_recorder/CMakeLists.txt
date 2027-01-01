@@ -22,6 +22,7 @@ endif ()
 add_executable(camera_pipewire_video_recorder_test
         video_recorder_test.cc
         ../../recording_timeline.cc
+        ../../mp4_turn.cc
         ../../video_recorder.cc
 )
 target_compile_definitions(camera_pipewire_video_recorder_test PRIVATE

@@ -31,8 +31,11 @@
 #include <gst/pbutils/pbutils.h>
 #include <gtest/gtest.h>
 
+#include "mp4_turn.h"
+
 namespace {
 
+using camera_plugin::TurnMp4;
 using camera_plugin::VideoRecorder;
 
 constexpr int64_t kMs = 1'000'000;
@@ -229,6 +232,22 @@ TEST_F(VideoRecorderTest, SaysHowFarToTurnIt) {
     ASSERT_EQ(recorder.Finish(), std::nullopt);
     EXPECT_EQ(Read().turn, turn);
   }
+}
+
+// A sound track has no size, and a file cut short no header.
+TEST_F(VideoRecorderTest, TurnsOnlyAWholeVideo) {
+  EXPECT_FALSE(TurnMp4(settings_.path + ".missing", 90));
+  VideoRecorder recorder(settings_);
+  if (!Begin(recorder)) {
+    GTEST_SKIP() << "no encoder";
+  }
+  Add(recorder, 0, 200, false);
+  ASSERT_EQ(recorder.Finish(), std::nullopt);
+  EXPECT_TRUE(TurnMp4(settings_.path, 90));
+  EXPECT_EQ(Read().turn, "rotate-90");
+  std::filesystem::resize_file(settings_.path,
+                               std::filesystem::file_size(settings_.path) / 2);
+  EXPECT_FALSE(TurnMp4(settings_.path, 90));
 }
 
 // Each that is there and works: they are set up differently.

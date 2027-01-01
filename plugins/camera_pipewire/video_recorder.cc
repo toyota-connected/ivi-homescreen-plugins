@@ -31,6 +31,7 @@
 #include <gst/gst.h>
 #include <gst/video/video.h>
 
+#include "mp4_turn.h"
 #include "plugins/common/common.h"
 #include "recording_timeline.h"
 #endif
@@ -336,15 +337,6 @@ std::optional<std::string> VideoRecorder::Begin() {
     d.silence.reset(gst_buffer_new_allocate(nullptr, bytes, nullptr));
     gst_buffer_memset(d.silence.get(), 0, 0, bytes);
   }
-  if (s.rotation != 0) {
-    // The tag says how far to turn it clockwise.
-    const std::string turn =
-        "rotate-" + std::to_string((360 - s.rotation) % 360);
-    gst_element_send_event(
-        GST_ELEMENT(d.video),
-        gst_event_new_tag(gst_tag_list_new(GST_TAG_IMAGE_ORIENTATION,
-                                           turn.c_str(), nullptr)));
-  }
   if (gst_element_set_state(pipeline.get(), GST_STATE_PLAYING) ==
       GST_STATE_CHANGE_FAILURE) {
     why = WaitForEnd(pipeline.get(), 0).value_or("GStreamer did not start");
@@ -476,6 +468,11 @@ std::optional<std::string> VideoRecorder::Finish() {
   auto why = pictures == 0 ? std::optional<std::string>("no picture came")
                            : WaitForEnd(pipeline.get(), kFinishTimeout);
   gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+  const int clockwise = (360 - d.settings.rotation) % 360;
+  if (!why && clockwise != 0 && !TurnMp4(d.settings.path, clockwise)) {
+    ihs::log::warn("[VideoRecorder] could not write the turn into {}",
+                   d.settings.path);
+  }
   return why;
 }
 

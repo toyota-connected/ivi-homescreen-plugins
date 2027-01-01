@@ -50,6 +50,8 @@ add_library(plugin_camera_pipewire STATIC
         recording_timeline.h
         sound_capture.cc
         sound_capture.h
+        mp4_turn.cc
+        mp4_turn.h
         video_recorder.cc
         video_recorder.h
         i420.cc
