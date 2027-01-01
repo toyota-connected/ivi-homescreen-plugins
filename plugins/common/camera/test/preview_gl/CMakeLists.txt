@@ -17,26 +17,25 @@
 pkg_check_modules(EGL IMPORTED_TARGET egl)
 pkg_check_modules(GLESV2 IMPORTED_TARGET glesv2)
 if (NOT EGL_FOUND OR NOT GLESV2_FOUND)
-    message(STATUS "camera_pipewire_preview_gl_test needs EGL and GLESv2")
+    message(STATUS "common_camera_preview_gl_test needs EGL and GLESv2")
     return()
 endif ()
 
-add_executable(camera_pipewire_preview_gl_test
+add_executable(common_camera_preview_gl_test
         preview_gl_test.cc
         ../../preview_gl.cc
 )
 # The include path only: linking platform_homescreen takes the whole shell.
-target_include_directories(camera_pipewire_preview_gl_test PRIVATE
+target_include_directories(common_camera_preview_gl_test PRIVATE
         ../..
         $<TARGET_PROPERTY:platform_homescreen,INTERFACE_INCLUDE_DIRECTORIES>)
-target_link_libraries(camera_pipewire_preview_gl_test PRIVATE
+target_link_libraries(common_camera_preview_gl_test PRIVATE
         PkgConfig::EGL
         PkgConfig::GLESV2
-        PkgConfig::PIPEWIRE
         toolchain::toolchain
         gtest_main
 )
-ihs_target_add_logging(camera_pipewire_preview_gl_test)
-add_sanitizers(camera_pipewire_preview_gl_test)
-add_test(NAME camera_pipewire_preview_gl_test
-        COMMAND camera_pipewire_preview_gl_test)
+ihs_target_add_logging(common_camera_preview_gl_test)
+add_sanitizers(common_camera_preview_gl_test)
+add_test(NAME common_camera_preview_gl_test
+        COMMAND common_camera_preview_gl_test)

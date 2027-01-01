@@ -14,7 +14,7 @@
 # limitations under the License.
 #
 
-add_executable(camera_pipewire_vk_preview_test
+add_executable(common_camera_vk_preview_test
         vk_preview_test.cc
         ../../camera_modes.cc
         ../../nv12.cc
@@ -22,20 +22,19 @@ add_executable(camera_pipewire_vk_preview_test
         ../../vk_preview.cc
 )
 # The include path only: linking platform_homescreen takes the whole shell.
-target_include_directories(camera_pipewire_vk_preview_test PRIVATE
+target_include_directories(common_camera_vk_preview_test PRIVATE
         ../..
         ${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include
         ${CMAKE_SOURCE_DIR}/shared/include
         ${CMAKE_BINARY_DIR}/shared/include
         $<TARGET_PROPERTY:platform_homescreen,INTERFACE_INCLUDE_DIRECTORIES>)
-target_link_libraries(camera_pipewire_vk_preview_test PRIVATE
-        PkgConfig::PIPEWIRE
+target_link_libraries(common_camera_vk_preview_test PRIVATE
         plugin_common_vulkan
         toolchain::toolchain
         ${CMAKE_DL_LIBS}
         gtest_main
 )
-ihs_target_add_logging(camera_pipewire_vk_preview_test)
-add_sanitizers(camera_pipewire_vk_preview_test)
-add_test(NAME camera_pipewire_vk_preview_test
-        COMMAND camera_pipewire_vk_preview_test)
+ihs_target_add_logging(common_camera_vk_preview_test)
+add_sanitizers(common_camera_vk_preview_test)
+add_test(NAME common_camera_vk_preview_test
+        COMMAND common_camera_vk_preview_test)

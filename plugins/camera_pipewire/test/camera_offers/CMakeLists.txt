@@ -1,5 +1,5 @@
 #
-# Copyright 2026 Toyota Connected North America
+# Copyright 2023-2024 Toyota Connected North America
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,15 +14,17 @@
 # limitations under the License.
 #
 
-add_executable(camera_pipewire_nv12_test
-        nv12_test.cc
-        ../../nv12.cc
+add_executable(camera_pipewire_camera_offers_test
+        camera_offers_test.cc
+        ../../camera_offers.cc
 )
-target_include_directories(camera_pipewire_nv12_test PRIVATE ../..)
-target_link_libraries(camera_pipewire_nv12_test PRIVATE
+target_include_directories(camera_pipewire_camera_offers_test PRIVATE ../..)
+target_link_libraries(camera_pipewire_camera_offers_test PRIVATE
+        PkgConfig::PIPEWIRE
+        plugin_common_camera
         toolchain::toolchain
         gtest_main
 )
-add_sanitizers(camera_pipewire_nv12_test)
-add_test(NAME camera_pipewire_nv12_test
-        COMMAND camera_pipewire_nv12_test)
+add_sanitizers(camera_pipewire_camera_offers_test)
+add_test(NAME camera_pipewire_camera_offers_test
+        COMMAND camera_pipewire_camera_offers_test)

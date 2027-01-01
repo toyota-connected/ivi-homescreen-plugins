@@ -14,16 +14,14 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_CAMERA_MODES_H
-#define PLUGINS_CAMERA_PIPEWIRE_CAMERA_MODES_H
+#ifndef PLUGINS_COMMON_CAMERA_CAMERA_MODES_H
+#define PLUGINS_COMMON_CAMERA_CAMERA_MODES_H
 
 #include <cstdint>
 #include <optional>
 #include <vector>
 
-struct spa_pod;
-
-// The picture formats the plugin can show.
+// The picture formats that can be shown.
 enum class CameraFormat { kYuy2, kNv12, kMjpeg };
 
 // "YUY2", "NV12" or "MJPEG".
@@ -79,10 +77,6 @@ struct CameraWish {
   uint32_t limit{UINT32_MAX};
 };
 
-// Adds the offers in |param|, one of a node's EnumFormat, to |offers|.  Formats
-// the plugin cannot show add none.
-void AddCameraOffers(const spa_pod* param, std::vector<CameraOffer>& offers);
-
 // The size asked for, or else the largest that fits in it, or else the
 // smallest.  In that size the lowest rate that is at least the one asked for,
 // or else the highest; at the same rate YUY2, then NV12, then MJPEG, which
@@ -91,4 +85,4 @@ std::optional<CameraMode> ChooseCameraMode(
     const std::vector<CameraOffer>& offers,
     const CameraWish& wish);
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_CAMERA_MODES_H
+#endif  // PLUGINS_COMMON_CAMERA_CAMERA_MODES_H

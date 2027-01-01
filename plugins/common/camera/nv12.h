@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_NV12_H
-#define PLUGINS_CAMERA_PIPEWIRE_NV12_H
+#ifndef PLUGINS_COMMON_CAMERA_NV12_H
+#define PLUGINS_COMMON_CAMERA_NV12_H
 
 #include <cstddef>
 #include <cstdint>
@@ -67,4 +67,4 @@ void Nv12ToI420(const Nv12Picture& picture,
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_NV12_H
+#endif  // PLUGINS_COMMON_CAMERA_NV12_H

@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_I420_H
-#define PLUGINS_CAMERA_PIPEWIRE_I420_H
+#ifndef PLUGINS_COMMON_CAMERA_I420_H
+#define PLUGINS_COMMON_CAMERA_I420_H
 
 #include <cstdint>
 
@@ -39,4 +39,4 @@ void RgbToI420(const uint8_t* rgb,
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_I420_H
+#endif  // PLUGINS_COMMON_CAMERA_I420_H

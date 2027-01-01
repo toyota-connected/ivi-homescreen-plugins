@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_PICTURE_RGB_H
-#define PLUGINS_CAMERA_PIPEWIRE_PICTURE_RGB_H
+#ifndef PLUGINS_COMMON_CAMERA_PICTURE_RGB_H
+#define PLUGINS_COMMON_CAMERA_PICTURE_RGB_H
 
 #include <array>
 #include <cstdint>
@@ -49,4 +49,4 @@ std::vector<uint8_t> TurnRgb(std::vector<uint8_t> rgb,
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_PICTURE_RGB_H
+#endif  // PLUGINS_COMMON_CAMERA_PICTURE_RGB_H

@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_RECORDING_TIMELINE_H
-#define PLUGINS_CAMERA_PIPEWIRE_RECORDING_TIMELINE_H
+#ifndef PLUGINS_COMMON_CAMERA_RECORDING_TIMELINE_H
+#define PLUGINS_COMMON_CAMERA_RECORDING_TIMELINE_H
 
 #include <cstdint>
 #include <optional>
@@ -64,4 +64,4 @@ class RecordingTimeline {
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_RECORDING_TIMELINE_H
+#endif  // PLUGINS_COMMON_CAMERA_RECORDING_TIMELINE_H

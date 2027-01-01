@@ -30,6 +30,7 @@
 #include <spa/param/props.h>
 #include <spa/pod/builder.h>
 
+#include "camera_offers.h"
 #include "logging/logging.h"
 
 pipewire_graph& pipewire_graph::instance() {

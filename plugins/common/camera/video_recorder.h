@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_VIDEO_RECORDER_H
-#define PLUGINS_CAMERA_PIPEWIRE_VIDEO_RECORDER_H
+#ifndef PLUGINS_COMMON_CAMERA_VIDEO_RECORDER_H
+#define PLUGINS_COMMON_CAMERA_VIDEO_RECORDER_H
 
 #include <cstdint>
 #include <memory>
@@ -88,4 +88,4 @@ class VideoRecorder {
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_VIDEO_RECORDER_H
+#endif  // PLUGINS_COMMON_CAMERA_VIDEO_RECORDER_H

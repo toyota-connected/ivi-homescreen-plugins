@@ -14,7 +14,9 @@ on:
       - "plugins/*.cc.in"
       # plugin path
       - "plugins/camera_pipewire/**"
-      # the Vulkan helpers it shares (plugins/common/vulkan)
+      # the camera code, and the GL and Vulkan helpers, it shares
+      - "plugins/common/camera/**"
+      - "plugins/common/gl/**"
       - "plugins/common/vulkan/**"
       # patches
       - "patches/**/*.patch"
@@ -37,7 +39,9 @@ on:
       - "plugins/*.cc.in"
       # plugin path
       - "plugins/camera_pipewire/**"
-      # the Vulkan helpers it shares (plugins/common/vulkan)
+      # the camera code, and the GL and Vulkan helpers, it shares
+      - "plugins/common/camera/**"
+      - "plugins/common/gl/**"
       - "plugins/common/vulkan/**"
       # patches
       - "patches/**/*.patch"
@@ -52,13 +56,8 @@ jobs:
     with:
       name: "camera_pipewire"
       libcamera-version: 
-      # The tests start a PipeWire daemon of their own and use its tools, and
-      # draw with Mesa's OpenGL and Vulkan on the CPU.  GStreamer's plugins are
-      # for recording videos: the encoders, the MP4 writer and its reader.
-      apt-packages: "pipewire-bin libpipewire-0.3-modules libspa-0.2-modules libgl1-mesa-dri libegl-mesa0 libvulkan1 mesa-vulkan-drivers gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav"
+      # The tests start a PipeWire daemon of their own and use its tools.
+      apt-packages: "pipewire-bin libpipewire-0.3-modules libspa-0.2-modules"
       unit-tests: true
-      # Need /dev/udmabuf, which the runners may not open, and for Vulkan a
-      # driver that imports dma-bufs.
-      skips-allowed: 'PreviewGl\.Draws(Yuy2|Nv12)FromDmaBuf|Layouts/VkPreviewDmaBufTest\.DrawsFromTheCamerasDmaBuf/.*'
 
       

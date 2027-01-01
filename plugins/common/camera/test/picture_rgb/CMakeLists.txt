@@ -14,16 +14,15 @@
 # limitations under the License.
 #
 
-add_executable(camera_pipewire_picture_rgb_test
+add_executable(common_camera_picture_rgb_test
         picture_rgb_test.cc
         ../../picture_rgb.cc
 )
-target_include_directories(camera_pipewire_picture_rgb_test PRIVATE ../..)
-target_link_libraries(camera_pipewire_picture_rgb_test PRIVATE
-        PkgConfig::PIPEWIRE
+target_include_directories(common_camera_picture_rgb_test PRIVATE ../..)
+target_link_libraries(common_camera_picture_rgb_test PRIVATE
         toolchain::toolchain
         gtest_main
 )
-add_sanitizers(camera_pipewire_picture_rgb_test)
-add_test(NAME camera_pipewire_picture_rgb_test
-        COMMAND camera_pipewire_picture_rgb_test)
+add_sanitizers(common_camera_picture_rgb_test)
+add_test(NAME common_camera_picture_rgb_test
+        COMMAND common_camera_picture_rgb_test)

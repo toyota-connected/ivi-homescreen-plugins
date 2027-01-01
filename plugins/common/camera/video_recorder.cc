@@ -18,7 +18,7 @@
 
 #include <utility>
 
-#if defined(CAMERA_PIPEWIRE_GSTREAMER)
+#if defined(CAMERA_GSTREAMER)
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -31,14 +31,14 @@
 #include <gst/gst.h>
 #include <gst/video/video.h>
 
+#include "logging/logging.h"
 #include "mp4_turn.h"
-#include "plugins/common/common.h"
 #include "recording_timeline.h"
 #endif
 
 namespace camera_plugin {
 
-#if !defined(CAMERA_PIPEWIRE_GSTREAMER)
+#if !defined(CAMERA_GSTREAMER)
 
 struct VideoRecorder::Impl {};
 

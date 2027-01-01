@@ -41,11 +41,11 @@
 #include <spa/param/video/raw.h>
 #include <spa/pod/builder.h>
 
+#include "camera/i420.h"
+#include "camera/nv12.h"
+#include "camera/picture_rgb.h"
 #include "gl/shell_egl.h"
 #include "glib/user_files.h"
-#include "i420.h"
-#include "nv12.h"
-#include "picture_rgb.h"
 #include "pipewire_graph.h"
 #include "plugins/common/common.h"
 

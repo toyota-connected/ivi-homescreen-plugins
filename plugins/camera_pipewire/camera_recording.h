@@ -24,8 +24,8 @@
 #include <optional>
 #include <string>
 
+#include "camera/video_recorder.h"
 #include "sound_capture.h"
-#include "video_recorder.h"
 
 namespace camera_plugin {
 

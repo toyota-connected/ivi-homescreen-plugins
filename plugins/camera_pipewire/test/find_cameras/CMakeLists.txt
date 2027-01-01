@@ -17,7 +17,7 @@
 add_executable(camera_pipewire_find_cameras_test
         find_cameras_test.cc
         ../../camera_controls.cc
-        ../../camera_modes.cc
+        ../../camera_offers.cc
         ../../pipewire_graph.cc
 )
 # The include path only: linking platform_homescreen takes the whole shell.
@@ -26,6 +26,7 @@ target_include_directories(camera_pipewire_find_cameras_test PRIVATE
         $<TARGET_PROPERTY:platform_homescreen,INTERFACE_INCLUDE_DIRECTORIES>)
 target_link_libraries(camera_pipewire_find_cameras_test PRIVATE
         PkgConfig::PIPEWIRE
+        plugin_common_camera
         toolchain::toolchain
         gtest
 )

@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_VK_PREVIEW_H
-#define PLUGINS_CAMERA_PIPEWIRE_VK_PREVIEW_H
+#ifndef PLUGINS_COMMON_CAMERA_VK_PREVIEW_H
+#define PLUGINS_COMMON_CAMERA_VK_PREVIEW_H
 
 #include <array>
 #include <cstdint>
@@ -184,4 +184,4 @@ class VkPreview {
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_VK_PREVIEW_H
+#endif  // PLUGINS_COMMON_CAMERA_VK_PREVIEW_H

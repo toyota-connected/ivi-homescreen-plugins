@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#ifndef PLUGINS_CAMERA_PIPEWIRE_MP4_TURN_H
-#define PLUGINS_CAMERA_PIPEWIRE_MP4_TURN_H
+#ifndef PLUGINS_COMMON_CAMERA_MP4_TURN_H
+#define PLUGINS_COMMON_CAMERA_MP4_TURN_H
 
 #include <string>
 
@@ -29,4 +29,4 @@ bool TurnMp4(const std::string& path, int clockwise);
 
 }  // namespace camera_plugin
 
-#endif  // PLUGINS_CAMERA_PIPEWIRE_MP4_TURN_H
+#endif  // PLUGINS_COMMON_CAMERA_MP4_TURN_H

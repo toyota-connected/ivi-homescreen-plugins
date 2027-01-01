@@ -33,11 +33,11 @@
 #include <flutter/texture_registrar.h>
 #include <pipewire/pipewire.h>
 
+#include "camera/camera_modes.h"
 #include "camera/exposure.h"
-#include "camera_modes.h"
+#include "camera/preview_gl.h"
+#include "camera/vk_preview.h"
 #include "gl/gl_context.h"
-#include "preview_gl.h"
-#include "vk_preview.h"
 
 /**
  * CameraStream manages a single PipeWire camera stream and its Flutter

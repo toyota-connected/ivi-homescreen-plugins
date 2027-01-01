@@ -1,5 +1,5 @@
 #
-# Copyright 2026 Toyota Connected North America
+# Copyright 2023-2024 Toyota Connected North America
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,15 +14,15 @@
 # limitations under the License.
 #
 
-add_executable(camera_pipewire_i420_test
-        i420_test.cc
-        ../../i420.cc
+add_executable(common_camera_modes_test
+        camera_modes_test.cc
+        ../../camera_modes.cc
 )
-target_include_directories(camera_pipewire_i420_test PRIVATE ../..)
-target_link_libraries(camera_pipewire_i420_test PRIVATE
+target_include_directories(common_camera_modes_test PRIVATE ../..)
+target_link_libraries(common_camera_modes_test PRIVATE
         toolchain::toolchain
         gtest_main
 )
-add_sanitizers(camera_pipewire_i420_test)
-add_test(NAME camera_pipewire_i420_test
-        COMMAND camera_pipewire_i420_test)
+add_sanitizers(common_camera_modes_test)
+add_test(NAME common_camera_modes_test
+        COMMAND common_camera_modes_test)
