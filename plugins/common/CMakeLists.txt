@@ -82,11 +82,13 @@ add_sanitizers(plugin_common_vulkan)
 
 # A camera's pictures: choosing a size and a rate, converting them, and drawing
 # the preview with OpenGL or Vulkan (camera/camera_modes.h, nv12.h, i420.h,
-# picture_rgb.h, preview_gl.h, vk_preview.h).
+# picture_rgb.h, preview_gl.h, vk_preview.h), and all of it for a plugin to
+# give a camera's pictures to (camera/camera_view.h).
 pkg_check_modules(COMMON_JPEG IMPORTED_TARGET libjpeg)
 if (COMMON_GL_FOUND AND COMMON_GIO_FOUND AND COMMON_JPEG_FOUND AND GLIB_FOUND)
     add_library(plugin_common_camera_view STATIC
             camera/camera_modes.cc
+            camera/camera_view.cc
             camera/i420.cc
             camera/nv12.cc
             camera/picture_rgb.cc
@@ -98,6 +100,7 @@ if (COMMON_GL_FOUND AND COMMON_GIO_FOUND AND COMMON_JPEG_FOUND AND GLIB_FOUND)
             PkgConfig::COMMON_GL
             PkgConfig::COMMON_JPEG
             flutter
+            plugin_common
             plugin_common_camera
             plugin_common_gl
             plugin_common_glib
@@ -131,6 +134,7 @@ add_sanitizers(plugin_common_camera_recorder)
 if (BUILD_UNIT_TESTS)
     add_subdirectory(curl_client/test)
     add_subdirectory(camera/test/camera_modes)
+    add_subdirectory(camera/test/camera_view)
     add_subdirectory(camera/test/i420)
     add_subdirectory(camera/test/nv12)
     add_subdirectory(camera/test/picture_rgb)
