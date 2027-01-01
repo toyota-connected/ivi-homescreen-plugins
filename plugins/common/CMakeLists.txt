@@ -80,6 +80,66 @@ target_link_libraries(plugin_common_vulkan PUBLIC toolchain::toolchain)
 ihs_target_add_logging(plugin_common_vulkan)
 add_sanitizers(plugin_common_vulkan)
 
+# A camera's pictures: choosing a size and a rate, converting them, and drawing
+# the preview with OpenGL or Vulkan (camera/camera_modes.h, nv12.h, i420.h,
+# picture_rgb.h, preview_gl.h, vk_preview.h), and all of it for a plugin to
+# give a camera's pictures to (camera/camera_view.h).
+pkg_check_modules(COMMON_JPEG IMPORTED_TARGET libjpeg)
+if (COMMON_GL_FOUND AND COMMON_GIO_FOUND AND COMMON_JPEG_FOUND AND GLIB_FOUND)
+    add_library(plugin_common_camera_view STATIC
+            camera/camera_modes.cc
+            camera/camera_view.cc
+            camera/i420.cc
+            camera/nv12.cc
+            camera/picture_rgb.cc
+            camera/preview_gl.cc
+            camera/vk_preview.cc
+    )
+    target_include_directories(plugin_common_camera_view PUBLIC . ${PROJECT_BINARY_DIR})
+    target_link_libraries(plugin_common_camera_view PUBLIC
+            PkgConfig::COMMON_GL
+            PkgConfig::COMMON_JPEG
+            flutter
+            plugin_common
+            plugin_common_camera
+            plugin_common_gl
+            plugin_common_glib
+            plugin_common_vulkan
+            toolchain::toolchain)
+    ihs_target_add_logging(plugin_common_camera_view)
+    add_sanitizers(plugin_common_camera_view)
+endif ()
+
+# Writes a camera's pictures and sound into an MP4 file with GStreamer
+# (camera/video_recorder.h).  Without GStreamer it only says that it cannot.
+pkg_check_modules(CAMERA_GST IMPORTED_TARGET
+        gstreamer-1.0>=1.20 gstreamer-app-1.0 gstreamer-audio-1.0
+        gstreamer-video-1.0)
+add_library(plugin_common_camera_recorder STATIC
+        camera/mp4_turn.cc
+        camera/recording_timeline.cc
+        camera/video_recorder.cc
+)
+target_include_directories(plugin_common_camera_recorder PUBLIC . ${PROJECT_BINARY_DIR})
+target_link_libraries(plugin_common_camera_recorder PUBLIC toolchain::toolchain)
+if (CAMERA_GST_FOUND)
+    target_compile_definitions(plugin_common_camera_recorder PRIVATE CAMERA_GSTREAMER)
+    target_link_libraries(plugin_common_camera_recorder PRIVATE PkgConfig::CAMERA_GST)
+else ()
+    message(STATUS "camera plugins: no GStreamer, so no video recording")
+endif ()
+ihs_target_add_logging(plugin_common_camera_recorder)
+add_sanitizers(plugin_common_camera_recorder)
+
 if (BUILD_UNIT_TESTS)
     add_subdirectory(curl_client/test)
+    add_subdirectory(camera/test/camera_modes)
+    add_subdirectory(camera/test/camera_view)
+    add_subdirectory(camera/test/i420)
+    add_subdirectory(camera/test/nv12)
+    add_subdirectory(camera/test/picture_rgb)
+    add_subdirectory(camera/test/preview_gl)
+    add_subdirectory(camera/test/recording_timeline)
+    add_subdirectory(camera/test/video_recorder)
+    add_subdirectory(camera/test/vk_preview)
 endif ()

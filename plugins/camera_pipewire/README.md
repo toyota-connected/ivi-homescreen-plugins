@@ -151,7 +151,7 @@ which (`GL context: ...`).
 
 On the Vulkan backends there is no GL: the preview is a ring of `VkImage`s on
 the shell's Vulkan device, each picture converted there by a compute shader
-(`shaders/camera_to_rgba.comp`, built into the `.inc` files beside it).  YUY2
+(`plugins/common/camera/shaders/camera_to_rgba.comp`, built into the `.inc` files beside it).  YUY2
 and NV12 are read by the shader from the camera's dma-bufs where the device
 imports them (`dma-buf import on` in the log); otherwise, and for MJPEG, each
 picture is copied to the GPU.  A picture is converted on the CPU there: from

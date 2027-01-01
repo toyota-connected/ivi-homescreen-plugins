@@ -28,8 +28,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "camera/camera_modes.h"
 #include "camera_controls.h"
-#include "camera_modes.h"
 
 struct NodeInfo {
   uint32_t id;

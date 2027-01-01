@@ -47,7 +47,12 @@ jobs:
     uses: ./.github/workflows/_plugin_cpp-ci.yaml
     with:
       name: "common"
-      # gl/gl_context's test draws with Mesa's OpenGL on the CPU.
-      apt-packages: "libgl1-mesa-dri libegl-mesa0"
+      # The tests draw with Mesa's OpenGL and Vulkan on the CPU.  GStreamer's
+      # plugins are for camera/video_recorder's: the encoders, the MP4 writer
+      # and its reader.
+      apt-packages: "libgl1-mesa-dri libegl-mesa0 libvulkan1 mesa-vulkan-drivers gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav"
       unit-tests: true
+      # Need /dev/udmabuf, which the runners may not open, and for Vulkan a
+      # driver that imports dma-bufs.
+      skips-allowed: 'PreviewGl\.Draws(Yuy2|Nv12)FromDmaBuf|Layouts/VkPreviewDmaBufTest\.DrawsFromTheCamerasDmaBuf/.*'
       
