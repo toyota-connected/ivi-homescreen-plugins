@@ -143,6 +143,11 @@ This way the stream is decoded all the time.
 The pipeline ends when the camera's stream does.  The app then gets an error as
 for an unplugged camera, and something has to start the pipeline again.
 
+If the network goes silent instead, the pictures stop and the app is not told
+at first.  They come back by themselves after a short break; 10 seconds were
+tested.  Otherwise `rtspsrc` gives up after about 30 seconds, and the pipeline
+ends as above.
+
 ## Video
 
 PipeWire gives the picture and the sound, and GStreamer encodes them and writes
