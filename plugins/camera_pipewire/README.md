@@ -114,6 +114,31 @@ device is held: from iio-sensor-proxy's accelerometer, once a built-in camera
 is listed or opened.  A device whose cameras are not mounted sideways is taken
 as made for landscape, and is at `landscapeRight` when held that way.
 
+## Network cameras
+
+The plugin opens no RTSP address itself.  GStreamer can give such a camera to
+PipeWire, where the plugin finds it by its `node.description`.  For one that
+sends H.264:
+
+```
+gst-launch-1.0 rtspsrc location="$URL" latency=100 ! rtph264depay \
+  ! avdec_h264 ! videoconvert ! videorate \
+  ! video/x-raw,format=NV12,framerate=30/1 \
+  ! identity drop-allocation=true \
+  ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
+  ! pipewiresink mode=provide sync=false \
+    stream-properties='props,media.class=Video/Source,media.role=Camera,node.description=Garage'
+```
+
+`pipewiresink` stops the pipeline while no app shows the camera, and `rtspsrc`
+then keeps all that it receives: the next app would get it at once, as a burst
+of old pictures.  The `queue` drops them instead, and `identity` is there
+because the pipeline would otherwise wait for the sink in spite of the queue.
+This way the stream is decoded all the time.
+
+The pipeline ends when the camera's stream does.  The app then gets an error as
+for an unplugged camera, and something has to start the pipeline again.
+
 ## Video
 
 PipeWire gives the picture and the sound, and GStreamer encodes them and writes
