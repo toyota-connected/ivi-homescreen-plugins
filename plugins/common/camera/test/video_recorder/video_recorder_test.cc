@@ -18,9 +18,12 @@
 
 #include "video_recorder.h"
 
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -35,6 +38,7 @@
 
 namespace {
 
+using camera_plugin::TrimMp4;
 using camera_plugin::TurnMp4;
 using camera_plugin::VideoRecorder;
 
@@ -245,9 +249,98 @@ TEST_F(VideoRecorderTest, TurnsOnlyAWholeVideo) {
   ASSERT_EQ(recorder.Finish(), std::nullopt);
   EXPECT_TRUE(TurnMp4(settings_.path, 90));
   EXPECT_EQ(Read().turn, "rotate-90");
-  std::filesystem::resize_file(settings_.path,
-                               std::filesystem::file_size(settings_.path) / 2);
+  std::filesystem::resize_file(settings_.path, 200);
   EXPECT_FALSE(TurnMp4(settings_.path, 90));
+}
+
+// Stands in for a full disk: no file of this process grows past |bytes|.
+class FileLimit {
+ public:
+  explicit FileLimit(const rlim_t bytes) {
+    handler_ = std::signal(SIGXFSZ, SIG_IGN);
+    getrlimit(RLIMIT_FSIZE, &before_);
+    const rlimit limit{bytes, before_.rlim_max};
+    setrlimit(RLIMIT_FSIZE, &limit);
+  }
+  ~FileLimit() {
+    setrlimit(RLIMIT_FSIZE, &before_);
+    std::signal(SIGXFSZ, handler_);
+  }
+  FileLimit(const FileLimit&) = delete;
+  FileLimit& operator=(const FileLimit&) = delete;
+
+ private:
+  rlimit before_{};
+  void (*handler_)(int){};
+};
+
+TEST_F(VideoRecorderTest, KeepsWhatCameBeforeTheDiskWasFull) {
+  settings_.sound = true;
+  settings_.sound_bitrate = 128000;
+  // Some need many more bytes for these pictures.
+  settings_.encoders = {"x264enc", "openh264enc", "vah264enc", "v4l2h264enc"};
+  settings_.rotation = 90;
+  std::atomic<int> stops{0};
+  settings_.on_stopped = [&](const std::string& why) {
+    EXPECT_FALSE(why.empty());
+    ++stops;
+  };
+  VideoRecorder recorder(settings_);
+  if (!Begin(recorder)) {
+    GTEST_SKIP() << "no encoder";
+  }
+  {
+    // The sound alone is 16 KB a second, so this is full in half the time.
+    const FileLimit limit(100'000);
+    Add(recorder, 0, 12000, true);
+    EXPECT_EQ(stops, 1);  // before it is asked to finish
+    EXPECT_EQ(recorder.Finish(), std::nullopt);
+  }
+  EXPECT_EQ(stops, 1);
+  const Found found = Read();
+  EXPECT_EQ(found.video, "video/x-h264");
+  EXPECT_EQ(found.sound, "audio/mpeg");
+  EXPECT_GT(found.seconds, 1.0);
+  EXPECT_LT(found.seconds, 12.0);
+  EXPECT_EQ(found.turn, "rotate-270");
+}
+
+TEST_F(VideoRecorderTest, GivesAReasonWhereNothingFits) {
+  settings_.sound = true;
+  VideoRecorder recorder(settings_);
+  if (!Begin(recorder)) {
+    GTEST_SKIP() << "no encoder";
+  }
+  const FileLimit limit(500);
+  Add(recorder, 0, 3000, true);
+  EXPECT_TRUE(recorder.Finish());
+}
+
+// As the app's end leaves it.
+TEST_F(VideoRecorderTest, PlaysAFileCutShort) {
+  settings_.sound = true;
+  VideoRecorder recorder(settings_);
+  if (!Begin(recorder)) {
+    GTEST_SKIP() << "no encoder";
+  }
+  Add(recorder, 0, 6000, true);
+  ASSERT_EQ(recorder.Finish(), std::nullopt);
+  const auto size = std::filesystem::file_size(settings_.path);
+  std::filesystem::resize_file(settings_.path, size * 3 / 4);
+  EXPECT_GT(Read().seconds, 2.0);
+  ASSERT_TRUE(TrimMp4(settings_.path));
+  // Whole pieces of a second, and not the 6 seconds it was to have.
+  EXPECT_NEAR(Read().seconds, 4.0, 1.1);
+  const auto trimmed = std::filesystem::file_size(settings_.path);
+  EXPECT_LT(trimmed, size * 3 / 4);
+  EXPECT_GT(Read().seconds, 2.0);
+  // It is whole now.
+  ASSERT_TRUE(TrimMp4(settings_.path));
+  EXPECT_EQ(std::filesystem::file_size(settings_.path), trimmed);
+  std::filesystem::resize_file(settings_.path, 200);
+  EXPECT_FALSE(TrimMp4(settings_.path));
+  EXPECT_EQ(std::filesystem::file_size(settings_.path), 200U);
+  EXPECT_FALSE(TrimMp4(settings_.path + ".missing"));
 }
 
 // Each that is there and works: they are set up differently.

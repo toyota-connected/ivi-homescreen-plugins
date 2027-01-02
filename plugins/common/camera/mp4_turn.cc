@@ -16,13 +16,18 @@
 
 #include "mp4_turn.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <map>
 #include <string_view>
+#include <system_error>
 
 namespace camera_plugin {
 
@@ -108,6 +113,121 @@ std::array<uint8_t, kMatrixBytes> Matrix(const int clockwise,
   return bytes;
 }
 
+// Reads a big-endian number of |bytes| bytes.  0 past the end of the file.
+uint64_t Read(std::fstream& file, const std::streamoff at, const int bytes) {
+  std::array<uint8_t, 8> raw{};
+  file.seekg(at);
+  if (!file.read(reinterpret_cast<char*>(raw.data()), bytes)) {
+    file.clear();
+    return 0;
+  }
+  uint64_t value = 0;
+  for (int i = 0; i < bytes; ++i) {
+    value = value << 8 | raw.at(static_cast<size_t>(i));
+  }
+  return value;
+}
+
+// In the headers of a movie, a track and its media, what follows the two times:
+// the units in a second, or the track's number.
+uint32_t AfterTimes(std::fstream& file, const std::streamoff header) {
+  const bool long_times = Read(file, header, 1) == 1;
+  return static_cast<uint32_t>(Read(file, header + (long_times ? 20 : 12), 4));
+}
+
+// The units in a second of each track, by its number.
+std::map<uint32_t, uint32_t> TrackScales(std::fstream& file,
+                                         const std::streamoff end) {
+  std::map<uint32_t, uint32_t> scales;
+  FindBox(file, 0, end, "moov", [&](const auto from, const auto to) {
+    FindBox(file, from, to, "trak", [&](const auto in, const auto out) {
+      uint32_t track = 0;
+      FindBox(file, in, out, "tkhd", [&](const auto header, const auto) {
+        track = AfterTimes(file, header);
+        return true;
+      });
+      FindBox(file, in, out, "mdia", [&](const auto media, const auto last) {
+        return FindBox(file, media, last, "mdhd",
+                       [&](const auto header, const auto) {
+                         scales[track] = AfterTimes(file, header);
+                         return true;
+                       });
+      });
+      return false;
+    });
+    return true;
+  });
+  return scales;
+}
+
+// When the part of a piece that is one track's, a traf, ends, in seconds.
+double PieceEnd(std::fstream& file,
+                const std::streamoff from,
+                const std::streamoff to,
+                const std::map<uint32_t, uint32_t>& scales) {
+  uint32_t track = 0;
+  uint64_t time = 0;
+  FindBox(file, from, to, "tfhd", [&](const auto header, const auto) {
+    track = static_cast<uint32_t>(Read(file, header + 4, 4));
+    return true;
+  });
+  FindBox(file, from, to, "tfdt", [&](const auto header, const auto) {
+    time = Read(file, header + 4, Read(file, header, 1) == 1 ? 8 : 4);
+    return true;
+  });
+  FindBox(file, from, to, "trun", [&](const auto header, const auto last) {
+    // What there is of each sample, and before the first.
+    const uint64_t flags = Read(file, header + 1, 3);
+    if ((flags & 0x100) == 0) {
+      return false;  // no durations
+    }
+    std::streamoff step = 0;
+    for (const uint64_t flag : {0x100, 0x200, 0x400, 0x800}) {
+      step += (flags & flag) != 0 ? 4 : 0;
+    }
+    std::streamoff at = header + 8;
+    at += (flags & 0x1) != 0 ? 4 : 0;
+    at += (flags & 0x4) != 0 ? 4 : 0;
+    for (uint64_t n = Read(file, header + 4, 4); n > 0 && at + step <= last;
+         --n, at += step) {
+      time += Read(file, at, 4);
+    }
+    return false;
+  });
+  const auto scale = scales.find(track);
+  return scale == scales.end() || scale->second == 0
+             ? 0
+             : static_cast<double>(time) / scale->second;
+}
+
+// Writes the length of a movie in pieces into its header.
+void WriteLength(std::fstream& file,
+                 const std::streamoff end,
+                 const double seconds) {
+  FindBox(file, 0, end, "moov", [&](const auto from, const auto to) {
+    uint32_t scale = 0;
+    FindBox(file, from, to, "mvhd", [&](const auto header, const auto) {
+      scale = AfterTimes(file, header);
+      return true;
+    });
+    return FindBox(file, from, to, "mvex", [&](const auto in, const auto out) {
+      return FindBox(file, in, out, "mehd", [&](const auto header, const auto) {
+        const auto length =
+            static_cast<uint64_t>(std::llround(seconds * scale));
+        const bool is_long = Read(file, header, 1) == 1;
+        std::array<uint8_t, 8> bytes{};
+        Put32(bytes.data(), static_cast<uint32_t>(length >> 32));
+        Put32(&bytes[4], static_cast<uint32_t>(length));
+        file.seekp(header + 4);
+        file.write(reinterpret_cast<const char*>(&bytes[is_long ? 0 : 4]),
+                   is_long ? 8 : 4);
+        file.flush();
+        return true;
+      });
+    });
+  });
+}
+
 }  // namespace
 
 bool TurnMp4(const std::string& path, const int clockwise) {
@@ -147,6 +267,43 @@ bool TurnMp4(const std::string& path, const int clockwise) {
       return FindBox(file, in, out, "tkhd", turn);
     });
   });
+}
+
+bool TrimMp4(const std::string& path) {
+  std::streamoff whole = 0;
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekg(0, std::ios::end);
+    const std::streamoff end = file.tellg();
+    if (!file) {
+      return false;
+    }
+    const std::map<uint32_t, uint32_t> scales = TrackScales(file, end);
+    double seconds = 0;
+    // Each piece is its index, a moof, and then its data, an mdat.  A box that
+    // is cut short ends the search.
+    FindBox(file, 0, end, "moof", [&](const auto from, const auto to) {
+      const bool has_data =
+          FindBox(file, to, end, "mdat", [&](const auto, const auto data_end) {
+            whole = data_end;
+            return true;
+          });
+      if (has_data) {
+        FindBox(file, from, to, "traf", [&](const auto in, const auto out) {
+          seconds = std::max(seconds, PieceEnd(file, in, out, scales));
+          return false;
+        });
+      }
+      return !has_data;
+    });
+    if (whole == 0) {
+      return false;
+    }
+    WriteLength(file, end, seconds);
+  }
+  std::error_code error;
+  std::filesystem::resize_file(path, static_cast<uintmax_t>(whole), error);
+  return !error;
 }
 
 }  // namespace camera_plugin

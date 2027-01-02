@@ -270,6 +270,8 @@ class CameraHost : public flutter::Plugin, public CameraApi {
   void HandleChanges();
   // Tells the app that a preview has ended by itself.
   void SendEnded(int64_t texture_id, const std::string& why) const;
+  // Sends the app a camera's error event.
+  void SendError(int64_t texture_id, const std::string& description) const;
 
   // Finds this plugin in a posted task, which may outlive it.
   uintptr_t token_{};

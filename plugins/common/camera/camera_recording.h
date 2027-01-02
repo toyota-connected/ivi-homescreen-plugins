@@ -49,8 +49,7 @@ class CameraRecording {
   void Pause();
   void Resume();
   // Stops the sound and writes the file, or deletes it and gives the reason if
-  // there is no whole video in it.  Takes a moment.  Does nothing the second
-  // time.
+  // there is no video in it.  Takes a moment.  Does nothing the second time.
   std::optional<std::string> Finish();
 
   [[nodiscard]] const std::string& path() const { return settings_.path; }

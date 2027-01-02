@@ -21,6 +21,7 @@
 #if defined(CAMERA_GSTREAMER)
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -85,6 +86,10 @@ constexpr GstClockTime kFinishTimeout = 10 * GST_SECOND;
 // Pictures waiting for the encoder: more are left out.
 constexpr int kPicturesWaiting = 15;
 
+// The file is written in pieces of this many ms, each with its index, so that a
+// full disk or a crash costs only the last.  A whole index comes at the end.
+constexpr int kPieceMs = 1000;
+
 // A launch description of |name| with its settings, each encoder its own way.
 std::string VideoEncoder(const std::string& name,
                          const int64_t bitrate,
@@ -102,7 +107,9 @@ std::string VideoEncoder(const std::string& name,
     return name + " bitrate=" + kilobits + " key-int-max=" + key;
   }
   if (name == "x264enc") {
-    return name + " speed-preset=superfast bitrate=" + kilobits +
+    // Pictures in their order: a file in pieces would show them later than
+    // their sound.
+    return name + " speed-preset=superfast bframes=0 bitrate=" + kilobits +
            " key-int-max=" + key;
   }
   if (name == "openh264enc") {
@@ -136,6 +143,18 @@ Ref<GstElement> Launch(const std::string& description, std::string* why) {
   return Ref<GstElement>(GST_ELEMENT(gst_object_ref_sink(pipeline)));
 }
 
+std::string ErrorText(GstMessage* message) {
+  GError* error = nullptr;
+  gst_message_parse_error(message, &error, nullptr);
+  std::string why = error != nullptr ? error->message : "unknown error";
+  g_clear_error(&error);
+  // It is put into sentences.
+  while (!why.empty() && why.back() == '.') {
+    why.pop_back();
+  }
+  return why;
+}
+
 // Waits for the pipeline's end.  Gives the reason if it did not get there.
 std::optional<std::string> WaitForEnd(GstElement* pipeline,
                                       const GstClockTime timeout) {
@@ -149,11 +168,7 @@ std::optional<std::string> WaitForEnd(GstElement* pipeline,
   if (GST_MESSAGE_TYPE(message.get()) == GST_MESSAGE_EOS) {
     return std::nullopt;
   }
-  GError* error = nullptr;
-  gst_message_parse_error(message.get(), &error, nullptr);
-  std::string why = error != nullptr ? error->message : "unknown error";
-  g_clear_error(&error);
-  return why;
+  return ErrorText(message.get());
 }
 
 // Runs a few pictures or some sound through |description|, which an encoder
@@ -200,6 +215,13 @@ struct VideoRecorder::Impl {
   GstVideoInfo info{};
   Ref<GstBuffer> silence;
   int pictures{};
+  // Set on a thread of GStreamer's, without |mutex|.
+  std::atomic<bool> stopped{false};
+
+  // Sees the pipeline's messages as they come.
+  static GstBusSyncReply OnMessage(GstBus* bus,
+                                   GstMessage* message,
+                                   gpointer user_data);
 
   [[nodiscard]] size_t FrameBytes() const {
     return sizeof(int16_t) * static_cast<size_t>(settings.sound_channels);
@@ -211,6 +233,22 @@ struct VideoRecorder::Impl {
   // Puts in |frames| of silence at |time|, a second at a time.
   void AddSilence(int64_t frames, int64_t time) const;
 };
+
+// static
+GstBusSyncReply VideoRecorder::Impl::OnMessage(GstBus* /*bus*/,
+                                               GstMessage* message,
+                                               gpointer user_data) {
+  auto& d = *static_cast<Impl*>(user_data);
+  if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR &&
+      !d.stopped.exchange(true)) {
+    const std::string why = ErrorText(message);
+    ihs::log::error("[VideoRecorder] the recording stopped: {}", why);
+    if (d.settings.on_stopped) {
+      d.settings.on_stopped(why);
+    }
+  }
+  return GST_BUS_PASS;  // for Finish()
+}
 
 bool VideoRecorder::Available() {
   return true;
@@ -302,7 +340,8 @@ std::optional<std::string> VideoRecorder::Begin() {
   }
 
   std::string description =
-      "mp4mux name=mux ! filesink name=file async=false "
+      "mp4mux name=mux fragment-duration=" + std::to_string(kPieceMs) +
+      " ! filesink name=file async=false "
       "appsrc name=video format=time max-bytes=0 max-buffers=" +
       std::to_string(kPicturesWaiting) +
       " leaky-type=upstream ! videoconvert ! " + video +
@@ -345,6 +384,8 @@ std::optional<std::string> VideoRecorder::Begin() {
     d.sound = nullptr;
     return why;
   }
+  const Ref<GstBus> bus(gst_element_get_bus(pipeline.get()));
+  gst_bus_set_sync_handler(bus.get(), &Impl::OnMessage, &d, nullptr);
   d.pipeline = std::move(pipeline);
   return std::nullopt;
 }
@@ -367,7 +408,7 @@ void VideoRecorder::Impl::AddSilence(int64_t frames, int64_t time) const {
 void VideoRecorder::AddPicture(const I420Picture& picture, const int64_t time) {
   Impl& d = *impl_;
   const std::lock_guard lock(d.mutex);
-  if (!d.pipeline) {
+  if (!d.pipeline || d.stopped) {
     return;
   }
   const auto at = d.timeline.Picture(time);
@@ -414,7 +455,8 @@ void VideoRecorder::AddSound(const int16_t* samples,
                              const int64_t time) {
   Impl& d = *impl_;
   const std::lock_guard lock(d.mutex);
-  if (!d.pipeline || !d.sound) {
+  // Once it has stopped, nothing takes the sound away.
+  if (!d.pipeline || !d.sound || d.stopped) {
     return;
   }
   const auto add = d.timeline.AddSound(time, frames, d.settings.sound_rate);
@@ -468,6 +510,10 @@ std::optional<std::string> VideoRecorder::Finish() {
   auto why = pictures == 0 ? std::optional<std::string>("no picture came")
                            : WaitForEnd(pipeline.get(), kFinishTimeout);
   gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+  if (why && TrimMp4(d.settings.path)) {
+    ihs::log::warn("[VideoRecorder] {} ends early: {}", d.settings.path, *why);
+    why.reset();
+  }
   const int clockwise = (360 - d.settings.rotation) % 360;
   if (!why && clockwise != 0 && !TurnMp4(d.settings.path, clockwise)) {
     ihs::log::warn("[VideoRecorder] could not write the turn into {}",
