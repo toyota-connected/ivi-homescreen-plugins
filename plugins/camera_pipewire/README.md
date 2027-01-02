@@ -107,6 +107,10 @@ the camera's dma-bufs where the GPU takes their rows' length; otherwise they are
 copied, as MJPEG is.  The image stream gives I420 in BT.601 video range, from
 YUY2 or NV12 as the camera sends it, or from MJPEG through RGB.
 
+An app that asks for `nv21` or `bgra8888` as its `imageFormatGroup` gets its
+images so, in one plane without padding, if its `camera_linux` is later than
+0.2.0.  They are made from the I420.  All others, `jpeg` too, get I420.
+
 Exposure and focus points are not implemented.
 
 The preview is not turned here but in `camera_linux`, which is told how the

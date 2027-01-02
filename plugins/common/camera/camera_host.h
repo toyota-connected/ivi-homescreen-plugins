@@ -301,25 +301,42 @@ class CameraHost : public flutter::Plugin, public CameraApi {
   // so that cameras can stream at once.  The shared channel is kept for
   // callers that do not know of these.  Used on the platform thread only, but
   // for |listened|, which the camera's thread reads.
+  enum class ImageFormat { kI420, kNv21, kBgra };
+  struct Listened {
+    std::atomic<bool> on{false};
+    // What the app asked for when it listened.
+    std::atomic<ImageFormat> format{ImageFormat::kI420};
+  };
   struct ImageStream {
     std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>> channel;
     std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> sink;
-    std::shared_ptr<std::atomic<bool>> listened;
+    std::shared_ptr<Listened> listened;
   };
   std::map<int64_t, ImageStream> image_streams_;
-  void AddImageStream(int64_t texture_id,
-                      std::shared_ptr<std::atomic<bool>> listened);
+  void AddImageStream(int64_t texture_id, std::shared_ptr<Listened> listened);
+  // The imageFormat of an image stream's listen arguments: I420 if there is
+  // none, or none that is known.
+  static ImageFormat FormatWanted(const flutter::EncodableValue* args);
   void RemoveImageStream(int64_t texture_id);
+  // A frame for the image streams.
+  struct Image {
+    CameraView::I420Frame i420;
+    // For the camera's own stream if |format| is not I420.
+    ImageFormat format{ImageFormat::kI420};
+    std::vector<uint8_t> packed;
+  };
   // Called on the camera's thread: keeps the frame for the platform thread.
-  void OnImageFrame(int64_t texture_id, CameraView::I420Frame frame);
+  void OnImageFrame(int64_t texture_id, Image image);
   static void OnImageTask(void* user_data);
   void SendPendingImages();
   static flutter::EncodableValue EncodeI420Frame(CameraView::I420Frame frame);
+  // Takes |image|'s |packed|.
+  static flutter::EncodableValue EncodePacked(Image& image);
   // The newest frame not yet sent from each camera, by texture id.  A task to
   // send them is posted when there are none, so a frame that comes before it
   // runs takes the place of its camera's last one.
   std::mutex image_mutex_;
-  std::map<int64_t, CameraView::I420Frame> pending_images_;
+  std::map<int64_t, Image> pending_images_;
 };
 }  // namespace camera_plugin
 

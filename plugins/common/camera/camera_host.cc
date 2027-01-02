@@ -35,6 +35,7 @@
 #include "gl/gl_context.h"
 #include "gl/shell_egl.h"
 #include "glib/user_files.h"
+#include "i420.h"
 #include "logging/logging.h"
 #include "time/time_tools.h"
 
@@ -451,7 +452,7 @@ void CameraHost::Create(
     return;
   }
   auto new_camera = MakeView(camera.id, *mode);
-  auto listened = std::make_shared<std::atomic<bool>>(false);
+  auto listened = std::make_shared<Listened>();
   VideoOptions video;
   video.sound = settings.enable_audio();
   if (const int64_t* bitrate = settings.video_bitrate()) {
@@ -462,7 +463,7 @@ void CameraHost::Create(
   }
   const auto wants_images = [this, texture_id = new_camera->texture_id(),
                              listened] {
-    return listened->load() || SharedStreamWants(texture_id);
+    return listened->on || SharedStreamWants(texture_id);
   };
   new_camera->wants_image_frames = [wants_images, slot = video.slot] {
     if (wants_images()) {
@@ -473,7 +474,7 @@ void CameraHost::Create(
   };
 
   new_camera->on_image_frame = [this, texture_id = new_camera->texture_id(),
-                                wants_images, slot = video.slot](
+                                listened, slot = video.slot](
                                    CameraView::I420Frame frame) {
     std::shared_ptr<CameraRecording> recording;
     {
@@ -485,9 +486,24 @@ void CameraHost::Create(
                              frame.y_stride, frame.u_stride, frame.v_stride},
                             frame.time);
     }
-    if (wants_images()) {
-      OnImageFrame(texture_id, std::move(frame));
+    const bool own = listened->on;
+    const bool shared = SharedStreamWants(texture_id);
+    if (!own && !shared) {
+      return;
     }
+    Image image;
+    if (own) {
+      image.format = listened->format;
+      const I420Planes planes{frame.y.data(), frame.u.data(), frame.v.data(),
+                              frame.y_stride, frame.u_stride, frame.v_stride};
+      if (image.format == ImageFormat::kNv21) {
+        image.packed = I420ToNv21(planes, frame.width, frame.height);
+      } else if (image.format == ImageFormat::kBgra) {
+        image.packed = I420ToBgra(planes, frame.width, frame.height);
+      }
+    }
+    image.i420 = std::move(frame);
+    OnImageFrame(texture_id, std::move(image));
   };
 
   if (new_camera->texture_id() < 0) {
@@ -1113,8 +1129,27 @@ void CameraHost::ResumePreview(
   result({});
 }
 
+// static
+CameraHost::ImageFormat CameraHost::FormatWanted(
+    const flutter::EncodableValue* args) {
+  const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+  if (!map) {
+    return ImageFormat::kI420;
+  }
+  const auto it = map->find(flutter::EncodableValue("imageFormat"));
+  const auto* name =
+      it == map->end() ? nullptr : std::get_if<std::string>(&it->second);
+  if (name && *name == "nv21") {
+    return ImageFormat::kNv21;
+  }
+  if (name && *name == "bgra8888") {
+    return ImageFormat::kBgra;
+  }
+  return ImageFormat::kI420;
+}
+
 void CameraHost::AddImageStream(const int64_t texture_id,
-                                std::shared_ptr<std::atomic<bool>> listened) {
+                                std::shared_ptr<Listened> listened) {
   auto& stream = image_streams_[texture_id];
   stream.listened = std::move(listened);
   stream.channel =
@@ -1127,7 +1162,7 @@ void CameraHost::AddImageStream(const int64_t texture_id,
           flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
           /* on_listen */
           [this, texture_id](
-              const flutter::EncodableValue* /*args*/,
+              const flutter::EncodableValue* args,
               std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&&
                   sink)
               -> std::unique_ptr<
@@ -1146,7 +1181,8 @@ void CameraHost::AddImageStream(const int64_t texture_id,
                   "camera_not_found", "No camera for this camera id.", nullptr);
             }
             it->second.sink = std::move(sink);
-            *it->second.listened = true;
+            it->second.listened->format = FormatWanted(args);
+            it->second.listened->on = true;
             return nullptr;
           },
           /* on_cancel */
@@ -1155,7 +1191,7 @@ void CameraHost::AddImageStream(const int64_t texture_id,
                   flutter::StreamHandlerError<flutter::EncodableValue>> {
             if (const auto it = image_streams_.find(texture_id);
                 it != image_streams_.end()) {
-              *it->second.listened = false;
+              it->second.listened->on = false;
               it->second.sink.reset();
             }
             return nullptr;
@@ -1167,7 +1203,7 @@ void CameraHost::RemoveImageStream(const int64_t texture_id) {
   if (it == image_streams_.end()) {
     return;
   }
-  *it->second.listened = false;
+  it->second.listened->on = false;
   if (it->second.sink) {
     it->second.sink->EndOfStream();
   }
@@ -1213,8 +1249,7 @@ bool CameraHost::SharedStreamWants(const int64_t texture_id) const {
   return camera == kAnyCamera || camera == texture_id;
 }
 
-void CameraHost::OnImageFrame(const int64_t texture_id,
-                              CameraView::I420Frame frame) {
+void CameraHost::OnImageFrame(const int64_t texture_id, Image image) {
   if (ihs_pv_post_platform_task == nullptr) {
     return;
   }
@@ -1222,7 +1257,7 @@ void CameraHost::OnImageFrame(const int64_t texture_id,
   {
     const std::lock_guard lock(image_mutex_);
     post = pending_images_.empty();
-    pending_images_.insert_or_assign(texture_id, std::move(frame));
+    pending_images_.insert_or_assign(texture_id, std::move(image));
   }
   if (post) {
     // As in OnChange: the token is not a pointer.
@@ -1248,12 +1283,12 @@ void CameraHost::OnImageTask(void* user_data) {
 }
 
 void CameraHost::SendPendingImages() {
-  std::map<int64_t, CameraView::I420Frame> pending;
+  std::map<int64_t, Image> pending;
   {
     const std::lock_guard lock(image_mutex_);
     pending.swap(pending_images_);
   }
-  for (auto& [texture_id, frame] : pending) {
+  for (auto& [texture_id, image] : pending) {
     // Not from a camera disposed of since.
     if (!FindView(texture_id)) {
       continue;
@@ -1262,15 +1297,21 @@ void CameraHost::SendPendingImages() {
     // listens may have ended since the frame was kept.
     flutter::EventSink<flutter::EncodableValue>* own = nullptr;
     if (const auto it = image_streams_.find(texture_id);
-        it != image_streams_.end() && it->second.listened->load()) {
+        it != image_streams_.end() && it->second.listened->on &&
+        // Listened to again since, for another format.
+        it->second.listened->format == image.format) {
       own = it->second.sink.get();
     }
     flutter::EventSink<flutter::EncodableValue>* shared =
         SharedStreamWants(texture_id) ? image_sink_.get() : nullptr;
+    if (own && image.format != ImageFormat::kI420) {
+      own->Success(EncodePacked(image));
+      own = nullptr;
+    }
     if (!own && !shared) {
       continue;
     }
-    const auto event = EncodeI420Frame(std::move(frame));
+    const auto event = EncodeI420Frame(std::move(image.i420));
     if (own) {
       own->Success(event);
     }
@@ -1278,6 +1319,33 @@ void CameraHost::SendPendingImages() {
       shared->Success(event);
     }
   }
+}
+
+// static
+flutter::EncodableValue CameraHost::EncodePacked(Image& image) {
+  using flutter::EncodableList;
+  using flutter::EncodableMap;
+  using flutter::EncodableValue;
+  const bool bgra = image.format == ImageFormat::kBgra;
+  const int32_t pixel = bgra ? 4 : 1;
+  // As Android gives NV21: in one plane, with the rows of its Y.
+  EncodableList planes;
+  planes.emplace_back(EncodableMap{
+      {EncodableValue("bytes"), EncodableValue(std::move(image.packed))},
+      {EncodableValue("bytesPerRow"),
+       EncodableValue(static_cast<int32_t>(image.i420.width) * pixel)},
+      {EncodableValue("bytesPerPixel"), EncodableValue(pixel)},
+  });
+  return EncodableValue(EncodableMap{
+      {EncodableValue("width"),
+       EncodableValue(static_cast<int32_t>(image.i420.width))},
+      {EncodableValue("height"),
+       EncodableValue(static_cast<int32_t>(image.i420.height))},
+      {EncodableValue("formatGroup"),
+       EncodableValue(bgra ? "bgra8888" : "nv21")},
+      {EncodableValue("raw"), EncodableValue(bgra ? "BGRA" : "NV21")},
+      {EncodableValue("planes"), EncodableValue(std::move(planes))},
+  });
 }
 
 // static

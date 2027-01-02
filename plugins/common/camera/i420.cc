@@ -16,7 +16,9 @@
 
 #include "i420.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 
 namespace camera_plugin {
 
@@ -33,6 +35,10 @@ uint8_t Cb(int r, int g, int b) {
 
 uint8_t Cr(int r, int g, int b) {
   return static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+}
+
+uint8_t Clamp(const int value) {
+  return static_cast<uint8_t>(std::clamp(value, 0, 255));
 }
 
 }  // namespace
@@ -80,6 +86,56 @@ void RgbToI420(const uint8_t* rgb,
       v[i / 2] = Cr(r, g, b);
     }
   }
+}
+
+std::vector<uint8_t> I420ToNv21(const I420Planes& picture,
+                                const int width,
+                                const int height) {
+  const auto luma = static_cast<size_t>(width);
+  const auto pairs = (static_cast<size_t>(width) + 1) / 2;
+  const int chroma_rows = (height + 1) / 2;
+  std::vector<uint8_t> out(luma * static_cast<size_t>(height) +
+                           pairs * 2 * static_cast<size_t>(chroma_rows));
+  uint8_t* to = out.data();
+  for (int j = 0; j < height; ++j, to += luma) {
+    std::memcpy(to, picture.y + static_cast<ptrdiff_t>(j) * picture.y_stride,
+                luma);
+  }
+  for (int j = 0; j < chroma_rows; ++j) {
+    const uint8_t* u = picture.u + static_cast<ptrdiff_t>(j) * picture.u_stride;
+    const uint8_t* v = picture.v + static_cast<ptrdiff_t>(j) * picture.v_stride;
+    for (size_t i = 0; i < pairs; ++i) {
+      *to++ = v[i];
+      *to++ = u[i];
+    }
+  }
+  return out;
+}
+
+std::vector<uint8_t> I420ToBgra(const I420Planes& picture,
+                                const int width,
+                                const int height) {
+  std::vector<uint8_t> out(static_cast<size_t>(width) *
+                           static_cast<size_t>(height) * 4);
+  uint8_t* to = out.data();
+  for (int j = 0; j < height; ++j) {
+    const uint8_t* y = picture.y + static_cast<ptrdiff_t>(j) * picture.y_stride;
+    const uint8_t* u =
+        picture.u + static_cast<ptrdiff_t>(j / 2) * picture.u_stride;
+    const uint8_t* v =
+        picture.v + static_cast<ptrdiff_t>(j / 2) * picture.v_stride;
+    for (int i = 0; i < width; ++i, to += 4) {
+      // 8.8 fixed point.
+      const int luma = 298 * (y[i] - 16) + 128;
+      const int cb = u[i / 2] - 128;
+      const int cr = v[i / 2] - 128;
+      to[0] = Clamp((luma + 516 * cb) >> 8);
+      to[1] = Clamp((luma - 100 * cb - 208 * cr) >> 8);
+      to[2] = Clamp((luma + 409 * cr) >> 8);
+      to[3] = 255;
+    }
+  }
+  return out;
 }
 
 }  // namespace camera_plugin
