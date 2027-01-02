@@ -118,4 +118,48 @@ TEST(RgbToI420, KeepsRowStrides) {
   EXPECT_EQ(planes.v[0], 128);
 }
 
+TEST(I420ToNv21, PutsVBeforeU) {
+  // 3x3 with padded rows.
+  const std::vector<uint8_t> y{1, 2, 3, 99, 4, 5, 6, 99, 7, 8, 9, 99};
+  const std::vector<uint8_t> u{10, 11, 99, 12, 13, 99};
+  const std::vector<uint8_t> v{20, 21, 22, 23};
+  EXPECT_EQ(
+      camera_plugin::I420ToNv21({y.data(), u.data(), v.data(), 4, 3, 2}, 3, 3),
+      (std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 10, 21, 11, 22, 12,
+                            23, 13}));
+}
+
+TEST(I420ToBgra, GivesTheColorsBack) {
+  for (const auto& [rgb, luma, cb, cr] : kColors) {
+    const std::vector<uint8_t> y(8, luma);
+    const std::vector<uint8_t> u(2, cb);
+    const std::vector<uint8_t> v(2, cr);
+    const auto bgra = camera_plugin::I420ToBgra(
+        {y.data(), u.data(), v.data(), 4, 2, 2}, 4, 2);
+    ASSERT_EQ(bgra.size(), 32U);
+    for (size_t i = 0; i < bgra.size(); i += 4) {
+      EXPECT_NEAR(bgra[i], rgb[2], 2);
+      EXPECT_NEAR(bgra[i + 1], rgb[1], 2);
+      EXPECT_NEAR(bgra[i + 2], rgb[0], 2);
+      EXPECT_EQ(bgra[i + 3], 255);
+    }
+  }
+}
+
+TEST(I420ToBgra, ReadsEachPixelsChroma) {
+  // 3x3, padded: only the last column and row are red.
+  const std::vector<uint8_t> y{16, 16, 82, 99, 16, 16, 82, 99, 82, 82, 82, 99};
+  const std::vector<uint8_t> u{128, 90, 99, 90, 90, 99};
+  const std::vector<uint8_t> v{128, 240, 99, 240, 240, 99};
+  const auto bgra =
+      camera_plugin::I420ToBgra({y.data(), u.data(), v.data(), 4, 3, 3}, 3, 3);
+  ASSERT_EQ(bgra.size(), 36U);
+  for (size_t i = 0; i < 9; ++i) {
+    const bool red = i % 3 == 2 || i >= 6;
+    EXPECT_NEAR(bgra[i * 4], 0, 2) << i;
+    EXPECT_NEAR(bgra[i * 4 + 1], 0, 2) << i;
+    EXPECT_NEAR(bgra[i * 4 + 2], red ? 255 : 0, 2) << i;
+  }
+}
+
 }  // namespace

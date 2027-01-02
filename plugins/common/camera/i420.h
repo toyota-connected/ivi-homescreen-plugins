@@ -18,6 +18,7 @@
 #define PLUGINS_COMMON_CAMERA_I420_H
 
 #include <cstdint>
+#include <vector>
 
 namespace camera_plugin {
 
@@ -36,6 +37,28 @@ void RgbToI420(const uint8_t* rgb,
                int u_stride,
                uint8_t* dst_v,
                int v_stride);
+
+// An I420 picture, with U and V in rows of (width + 1) / 2 samples.
+struct I420Planes {
+  const uint8_t* y;
+  const uint8_t* u;
+  const uint8_t* v;
+  int y_stride;
+  int u_stride;
+  int v_stride;
+};
+
+// The picture as NV21, without padding: Y, then V and U by turns, a pair for
+// each two pixels.
+std::vector<uint8_t> I420ToNv21(const I420Planes& picture,
+                                int width,
+                                int height);
+
+// The picture as BGRA, 4 bytes a pixel without padding, opaque.  |picture| is
+// in BT.601 video range.
+std::vector<uint8_t> I420ToBgra(const I420Planes& picture,
+                                int width,
+                                int height);
 
 }  // namespace camera_plugin
 
