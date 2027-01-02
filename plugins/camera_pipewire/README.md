@@ -94,13 +94,18 @@ since version 0.11.3+1 of the package `camera`.
 
 A camera without that size gives the largest that fits in it, or else its
 smallest.  The size counts before the rate: a camera that has 1920x1080 at only 5
-frames a second gives that.  `fps` is 30 if the app does not say.  A picture has
-the size of the preview.  The camera's pictures are taken in YUY2, NV12 or
-MJPEG; at the same size and rate in that order, as MJPEG costs a decode.  YUY2
-and NV12 can be drawn from the camera's dma-bufs where the GPU takes their
-rows' length; otherwise they are copied, as MJPEG is.  The image
-stream gives I420 in BT.601 video range, from YUY2 or NV12 as the camera sends
-it, or from MJPEG through RGB.
+frames a second gives that.  `fps` is 30 if the app does not say.
+
+The preset sets the size of saved pictures as well, as Flutter has it: they have
+the size of the preview.  An app that wants the largest pictures asks for `max`.
+A larger picture than the preview is not offered: a USB camera gives one size at
+a time, so the preview would stop for each, for about 3 seconds with an MX Brio.
+
+The camera's pictures are taken in YUY2, NV12 or MJPEG; at the same size and
+rate in that order, as MJPEG costs a decode.  YUY2 and NV12 can be drawn from
+the camera's dma-bufs where the GPU takes their rows' length; otherwise they are
+copied, as MJPEG is.  The image stream gives I420 in BT.601 video range, from
+YUY2 or NV12 as the camera sends it, or from MJPEG through RGB.
 
 Exposure and focus points are not implemented.
 
