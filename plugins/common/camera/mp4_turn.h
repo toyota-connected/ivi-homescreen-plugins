@@ -27,6 +27,12 @@ namespace camera_plugin {
 // cannot be changed.
 bool TurnMp4(const std::string& path, int clockwise);
 
+// Cuts the MP4 file at |path|, which was written in pieces until something
+// stopped it, after its last whole piece, and writes its length, which comes
+// only at the end otherwise.  False, and the file is as it was, if
+// there is none.
+bool TrimMp4(const std::string& path);
+
 }  // namespace camera_plugin
 
 #endif  // PLUGINS_COMMON_CAMERA_MP4_TURN_H

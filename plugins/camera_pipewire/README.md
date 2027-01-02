@@ -161,6 +161,11 @@ the file.
 - Pictures that the encoder has no time for are left out.
 - Disposing of a camera that is recording ends the recording and keeps the
   file.
+- The file is a fragmented MP4, written in pieces of a second.  If the disk fills
+  up, the app gets a camera error at once, and `stopVideoRecording` gives the
+  video up to the last whole piece.  The camera goes on.  If the app is killed,
+  the file stays playable, but some players show it as a second long, and it
+  doesn't say how to turn it.
 
 Without GStreamer, or without an encoder, `startVideoRecording` fails with
 `not_implemented` or `recording_failed`.

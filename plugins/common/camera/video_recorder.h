@@ -18,6 +18,7 @@
 #define PLUGINS_COMMON_CAMERA_VIDEO_RECORDER_H
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,6 +46,9 @@ class VideoRecorder {
     // GStreamer's names of the H.264 encoders to try, in order.  Empty: those
     // known here, in hardware first.
     std::vector<std::string> encoders;
+    // Called once, with the reason, if the recording stops by itself, as on a
+    // full disk.  On a thread of GStreamer's.  Not after Finish() is back.
+    std::function<void(const std::string& why)> on_stopped;
   };
   // Pictures in BT.601 video range, as the cameras give.
   struct I420Picture {
@@ -77,8 +81,9 @@ class VideoRecorder {
   void Pause(int64_t now);
   void Resume(int64_t now);
 
-  // Writes what is left and closes the file.  Gives the reason if there is no
-  // whole video in it.
+  // Writes what is left and closes the file.  If the recording stopped by
+  // itself, the file has what came before.  Gives the reason if there is no
+  // video in it.
   std::optional<std::string> Finish();
 
  private:

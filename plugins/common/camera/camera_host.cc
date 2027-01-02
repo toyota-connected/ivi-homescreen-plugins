@@ -317,17 +317,25 @@ void CameraHost::HandleChanges() {
   }
 }
 
-void CameraHost::SendEnded(const int64_t texture_id,
-                           const std::string& why) const {
+void CameraHost::SendError(const int64_t texture_id,
+                           const std::string& description) const {
   flutter::MethodChannel<> channel(
       registrar_->messenger(),
       "plugins.flutter.io/camera_linux/camera" + std::to_string(texture_id),
       &flutter::StandardMethodCodec::GetInstance());
   channel.InvokeMethod(
-      "error",
-      std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
-          {flutter::EncodableValue("description"),
-           flutter::EncodableValue("The camera stopped: " + why + ".")}}));
+      "error", std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
+                   {flutter::EncodableValue("description"),
+                    flutter::EncodableValue(description)}}));
+}
+
+void CameraHost::SendEnded(const int64_t texture_id,
+                           const std::string& why) const {
+  SendError(texture_id, "The camera stopped: " + why + ".");
+  flutter::MethodChannel<> channel(
+      registrar_->messenger(),
+      "plugins.flutter.io/camera_linux/camera" + std::to_string(texture_id),
+      &flutter::StandardMethodCodec::GetInstance());
   channel.InvokeMethod("camera_closing", nullptr);
 }
 
@@ -792,6 +800,13 @@ void CameraHost::StartVideoRecording(
   settings.sound = options.sound;
   settings.video_bitrate = options.video_bitrate;
   settings.sound_bitrate = options.sound_bitrate;
+  settings.on_stopped = [this, texture_id](const std::string& why) {
+    Post([this, texture_id, why] {
+      if (FindRecording(texture_id) != nullptr) {
+        SendError(texture_id, "The recording stopped: " + why + ".");
+      }
+    });
+  };
 
   const auto recording = std::make_shared<CameraRecording>(
       std::move(settings), options.sound ? MakeSound() : nullptr);
