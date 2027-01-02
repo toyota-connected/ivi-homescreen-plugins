@@ -277,6 +277,8 @@ class FileLimit {
 TEST_F(VideoRecorderTest, KeepsWhatCameBeforeTheDiskWasFull) {
   settings_.sound = true;
   settings_.sound_bitrate = 128000;
+  // Some need many more bytes for these pictures.
+  settings_.encoders = {"x264enc", "openh264enc", "vah264enc", "v4l2h264enc"};
   settings_.rotation = 90;
   std::atomic<int> stops{0};
   settings_.on_stopped = [&](const std::string& why) {
@@ -288,8 +290,8 @@ TEST_F(VideoRecorderTest, KeepsWhatCameBeforeTheDiskWasFull) {
     GTEST_SKIP() << "no encoder";
   }
   {
-    // The sound alone is 16 KB a second.
-    const FileLimit limit(200'000);
+    // The sound alone is 16 KB a second, so this is full in half the time.
+    const FileLimit limit(100'000);
     Add(recorder, 0, 12000, true);
     EXPECT_EQ(stops, 1);  // before it is asked to finish
     EXPECT_EQ(recorder.Finish(), std::nullopt);
